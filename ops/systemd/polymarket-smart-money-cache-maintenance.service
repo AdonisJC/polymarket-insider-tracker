@@ -1,7 +1,7 @@
-﻿[Unit]
+[Unit]
 Description=Polymarket Smart Money weekly cache database maintenance
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/opt/openclaw/projects/polymarket-smart-money/shared/polymarket-smart-money.env
-ExecStart=/opt/openclaw/projects/polymarket-smart-money/current/scripts/maintain_cache_db.sh
+EnvironmentFile=-/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+ExecStart=/srv/polymarket-insider-tracker/current/scripts/maintain_cache_db.sh

@@ -1,7 +1,7 @@
-﻿"""Unit tests for the smart-money pipeline.
+"""Unit tests for the smart-money pipeline.
 
 Run on VPS:
-  cd /opt/openclaw/projects/polymarket-smart-money/current
+  cd /srv/polymarket-insider-tracker/current
   ./venv/bin/python -m pytest src/tests/ -v
   ./venv/bin/python -m unittest discover src/tests/ -v
 """

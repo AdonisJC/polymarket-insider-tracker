@@ -1,4 +1,4 @@
-﻿"""Scheme E execution controls for SchemeD intents.
+"""Scheme E execution controls for SchemeD intents.
 
 This module deliberately starts after V16/PPI sizing.  It does not decide
 whether a signal has alpha and it does not implement position exit rules.

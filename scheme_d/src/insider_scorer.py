@@ -1,4 +1,4 @@
-﻿"""
+"""
 insider_scorer.py — Warm Layer: 对 signal_queue 中的事件做 insider 评分
 
 每 30 秒被 systemd timer 调用 (oneshot)。

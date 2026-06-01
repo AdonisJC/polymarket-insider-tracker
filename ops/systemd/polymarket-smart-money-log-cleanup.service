@@ -1,7 +1,7 @@
-﻿[Unit]
+[Unit]
 Description=Polymarket Smart Money cleanup old run logs
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/opt/openclaw/projects/polymarket-smart-money/shared/polymarket-smart-money.env
-ExecStart=/opt/openclaw/projects/polymarket-smart-money/current/scripts/cleanup_run_logs.sh
+EnvironmentFile=-/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+ExecStart=/srv/polymarket-insider-tracker/current/scripts/cleanup_run_logs.sh

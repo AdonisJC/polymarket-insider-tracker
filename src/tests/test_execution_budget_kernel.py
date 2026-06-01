@@ -1,4 +1,4 @@
-﻿import unittest
+import unittest
 
 from execution_budget_kernel import ExecutionBudgetKernel
 

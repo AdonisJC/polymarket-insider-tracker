@@ -1,4 +1,4 @@
-﻿[Unit]
+[Unit]
 Description=Polymarket Smart Money on-chain OrderFilled indexer timer
 
 [Timer]

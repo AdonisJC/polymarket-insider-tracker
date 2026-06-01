@@ -1,4 +1,4 @@
-﻿"""Tests for trade executor position ledger and market-level risk guards."""
+"""Tests for trade executor position ledger and market-level risk guards."""
 
 import os
 import sys

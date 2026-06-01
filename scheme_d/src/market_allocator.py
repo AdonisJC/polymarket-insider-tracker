@@ -1,4 +1,4 @@
-﻿"""Market-level capital allocator for SchemeD/V16 intents.
+"""Market-level capital allocator for SchemeD/V16 intents.
 
 The allocator does not decide whether a signal is valid insider alpha. V16
 keeps the entry decision and PPI keeps its local sizing overlay. This layer only

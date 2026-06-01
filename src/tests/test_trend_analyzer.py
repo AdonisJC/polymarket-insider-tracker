@@ -1,4 +1,4 @@
-﻿"""Tests for TrendAnalyzer signal leg extraction."""
+"""Tests for TrendAnalyzer signal leg extraction."""
 
 import os
 import sys

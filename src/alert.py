@@ -1,4 +1,4 @@
-﻿"""Alert and notification system for the smart-money pipeline.
+"""Alert and notification system for the smart-money pipeline.
 
 Sends notifications to configured webhooks (Telegram / Discord / generic)
 when critical events occur:

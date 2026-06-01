@@ -1,7 +1,7 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 set -euo pipefail
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-ENV_FILE="/opt/openclaw/projects/polymarket-smart-money/shared/polymarket-smart-money.env"
+ENV_FILE="/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env"
 if [[ -f "$ENV_FILE" ]]; then
   set -a
   # shellcheck disable=SC1090

@@ -1,8 +1,8 @@
-﻿# Polymarket ?????????
+# Polymarket ?????????
 
-> VPS deployment note (2026-04-07): active path `/opt/openclaw/projects/polymarket-smart-money/current`, scheduler `systemd`, external notification push disabled.
+> VPS deployment note (2026-04-07): active path `/srv/polymarket-insider-tracker/current`, scheduler `systemd`, external notification push disabled.
 
-?????`/opt/openclaw/projects/polymarket-smart-money/current`
+?????`/srv/polymarket-insider-tracker/current`
 
 ???????`2026-04-07`
 

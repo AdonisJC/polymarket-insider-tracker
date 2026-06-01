@@ -1,4 +1,4 @@
-﻿"""Tests for cached market price marks."""
+"""Tests for cached market price marks."""
 
 import os
 import sys

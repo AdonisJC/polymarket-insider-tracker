@@ -1,4 +1,4 @@
-﻿"""Tests for insider signal tradability ranking."""
+"""Tests for insider signal tradability ranking."""
 
 import os
 import sys

@@ -1,4 +1,4 @@
-﻿/* ──────────────────────────────────────────────
+/* ──────────────────────────────────────────────
    Polymarket Smart Money — SPA Application
    Pages: Insider, Positions, Live Positions, Status, Settings
    ────────────────────────────────────────────── */

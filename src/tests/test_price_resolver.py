@@ -1,4 +1,4 @@
-﻿"""Tests for the unified position price resolver."""
+"""Tests for the unified position price resolver."""
 
 import os
 import sys

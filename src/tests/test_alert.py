@@ -1,4 +1,4 @@
-﻿"""Tests for AlertManager."""
+"""Tests for AlertManager."""
 
 import os
 import sys

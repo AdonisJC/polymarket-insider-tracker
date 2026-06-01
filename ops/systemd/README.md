@@ -1,4 +1,4 @@
-﻿# systemd Units
+# systemd Units
 
 This directory mirrors the Ubuntu VPS runtime scheduler.
 

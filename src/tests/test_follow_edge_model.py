@@ -1,4 +1,4 @@
-﻿"""Tests for FollowEdgeModel - the core trading decision model."""
+"""Tests for FollowEdgeModel - the core trading decision model."""
 
 import os
 import sys

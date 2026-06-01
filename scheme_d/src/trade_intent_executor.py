@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 trade_intent_executor.py — SchemeD+PPI 入场意图执行桥
 

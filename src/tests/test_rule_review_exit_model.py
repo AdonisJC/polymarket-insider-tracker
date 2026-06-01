@@ -1,4 +1,4 @@
-﻿"""Tests for the position lifecycle exit model."""
+"""Tests for the position lifecycle exit model."""
 
 import os
 import sys

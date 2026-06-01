@@ -1,4 +1,4 @@
-﻿"""Tests for market topology classification."""
+"""Tests for market topology classification."""
 
 import os
 import sys

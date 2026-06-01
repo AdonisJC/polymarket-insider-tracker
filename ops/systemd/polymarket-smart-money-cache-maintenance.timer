@@ -1,4 +1,4 @@
-﻿[Unit]
+[Unit]
 Description=Polymarket Smart Money weekly cache database maintenance timer
 
 [Timer]

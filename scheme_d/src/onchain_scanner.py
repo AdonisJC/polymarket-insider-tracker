@@ -1,4 +1,4 @@
-﻿"""
+"""
 onchain_scanner.py — Event-Driven Insider Detection (Hot Layer)
 
 每 30 秒被 systemd timer 调用一次 (oneshot)。

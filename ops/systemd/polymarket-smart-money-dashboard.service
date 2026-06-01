@@ -1,13 +1,13 @@
-﻿[Unit]
+[Unit]
 Description=Polymarket Smart Money dashboard
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/openclaw/projects/polymarket-smart-money/current
-EnvironmentFile=-/opt/openclaw/projects/polymarket-smart-money/shared/polymarket-smart-money.env
-ExecStart=/opt/openclaw/projects/polymarket-smart-money/current/scripts/run_dashboard.sh
+WorkingDirectory=/srv/polymarket-insider-tracker/current
+EnvironmentFile=-/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+ExecStart=/srv/polymarket-insider-tracker/current/scripts/run_dashboard.sh
 Restart=always
 RestartSec=5
 User=root

@@ -1,7 +1,7 @@
-﻿# Restore Quickstart
+# Restore Quickstart
 
 1. Create target directories:
-   `/opt/openclaw/projects/polymarket-smart-money/releases` and `/opt/openclaw/projects/polymarket-smart-money/shared`.
+   `/srv/polymarket-insider-tracker/releases` and `/srv/polymarket-insider-tracker/shared`.
 2. Extract this package into a new release directory.
 3. Create a Python venv in `shared/venv`, install dependencies from `requirements.txt` and/or `requirements.freeze`.
 4. Copy `env.example` to `shared/polymarket-smart-money.env`, fill secrets on the target host, keep dry-run enabled for first validation.

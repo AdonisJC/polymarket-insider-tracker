@@ -1,4 +1,4 @@
-﻿import unittest
+import unittest
 
 from edge_allocation_kernel import EdgeAllocationKernel
 

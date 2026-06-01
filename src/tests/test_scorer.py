@@ -1,4 +1,4 @@
-﻿"""Tests for SmartMoneyScorer - the address quality/confidence scoring model."""
+"""Tests for SmartMoneyScorer - the address quality/confidence scoring model."""
 
 import sys
 import os

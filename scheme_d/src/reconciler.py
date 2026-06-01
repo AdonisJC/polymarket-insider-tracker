@@ -1,4 +1,4 @@
-﻿"""
+"""
 reconciler.py — 兜底对账层
 
 每 5 分钟被 systemd timer 调用 (oneshot)。

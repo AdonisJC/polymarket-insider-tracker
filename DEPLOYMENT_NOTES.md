@@ -1,15 +1,15 @@
-﻿# Polymarket Smart Money Deploy Notes
+# Polymarket Smart Money Deploy Notes
 
 Deployment date: `2026-04-07`
 Target host: `Ubuntu 22.04 x64`
 
 ## Layout
 
-- Release directory: `/opt/openclaw/projects/polymarket-smart-money/releases/20260407-initial`
-- Current symlink: `/opt/openclaw/projects/polymarket-smart-money/current`
-- Shared data: `/opt/openclaw/projects/polymarket-smart-money/shared/data`
-- Shared virtualenv: `/opt/openclaw/projects/polymarket-smart-money/shared/venv`
-- Environment file: `/opt/openclaw/projects/polymarket-smart-money/shared/polymarket-smart-money.env`
+- Release directory: `/srv/polymarket-insider-tracker/releases/20260407-initial`
+- Current symlink: `/srv/polymarket-insider-tracker/current`
+- Shared data: `/srv/polymarket-insider-tracker/shared/data`
+- Shared virtualenv: `/srv/polymarket-insider-tracker/shared/venv`
+- Environment file: `/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env`
 
 ## Runtime model
 

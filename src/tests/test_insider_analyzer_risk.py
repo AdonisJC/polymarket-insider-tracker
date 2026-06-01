@@ -1,4 +1,4 @@
-﻿"""Tests for insider-money same-market conflict handling."""
+"""Tests for insider-money same-market conflict handling."""
 
 import os
 import sys

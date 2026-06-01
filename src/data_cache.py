@@ -1,4 +1,4 @@
-﻿"""
+"""
 SQLite cache for raw Polymarket API records.
 
 The cache is deliberately record-oriented: it stores raw trades, per-address

@@ -1,4 +1,4 @@
-﻿"""
+"""
 Polymarket data fetching for the smart money candidate pool.
 
 Layer 1:

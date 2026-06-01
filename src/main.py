@@ -1,4 +1,4 @@
-﻿"""
+"""
 Polymarket smart money pipeline entrypoints.
 """
 

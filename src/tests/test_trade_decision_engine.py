@@ -1,4 +1,4 @@
-﻿"""Tests for production-safe trade decision shadow sizing."""
+"""Tests for production-safe trade decision shadow sizing."""
 
 import os
 import sys

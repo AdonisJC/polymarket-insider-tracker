@@ -1,4 +1,4 @@
-﻿"""Tests for CLOB market order preflight checks."""
+"""Tests for CLOB market order preflight checks."""
 
 import os
 import sys

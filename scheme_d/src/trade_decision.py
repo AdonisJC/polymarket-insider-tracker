@@ -1,4 +1,4 @@
-﻿"""
+"""
 trade_decision.py — 决策消费者
 
 每 30 秒被 systemd timer 调用 (oneshot)。
@@ -207,7 +207,7 @@ class TradeDecision:
 
     # trade-state.json 字段映射 (基于主机实际 schema)
     TRADE_STATE_PATHS = [
-        "/opt/openclaw/projects/polymarket-smart-money/shared/data/trade-state.json",
+        "/srv/polymarket-insider-tracker/shared/data/trade-state.json",
         "./data/trade-state.json",
     ]
     EQUITY_KEY = "last_live_equity_usdc"

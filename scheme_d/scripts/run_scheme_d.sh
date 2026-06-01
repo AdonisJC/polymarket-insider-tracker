@@ -1,10 +1,10 @@
-﻿#!/bin/bash
+#!/bin/bash
 set -euo pipefail
 MODE="${1:-scanner}"
-RELEASE_DIR="/opt/openclaw/projects/polymarket-smart-money/releases/20260522-schemeD"
-CURRENT_SRC="/opt/openclaw/projects/polymarket-smart-money/current/src"
-VENV="/opt/openclaw/projects/polymarket-smart-money/shared/venv/bin/python"
-DATA="/opt/openclaw/projects/polymarket-smart-money/shared/data"
+RELEASE_DIR="/srv/polymarket-insider-tracker/releases/20260522-schemeD"
+CURRENT_SRC="/srv/polymarket-insider-tracker/current/src"
+VENV="/srv/polymarket-insider-tracker/shared/venv/bin/python"
+DATA="/srv/polymarket-insider-tracker/shared/data"
 
 export PYTHONPATH="${RELEASE_DIR}/src:${CURRENT_SRC}:${PYTHONPATH:-}"
 export POLYMARKET_CACHE_DIR="${DATA}/cache"

@@ -1,4 +1,4 @@
-﻿"""
+"""
 Polygon on-chain indexer for Polymarket exchange fills.
 
 This layer is intentionally independent from the Data API cache.  The Data API

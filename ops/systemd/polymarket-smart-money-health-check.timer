@@ -1,4 +1,4 @@
-﻿[Unit]
+[Unit]
 Description=Polymarket Smart Money health-check timer
 
 [Timer]

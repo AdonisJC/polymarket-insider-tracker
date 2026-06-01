@@ -1,4 +1,4 @@
-﻿"""方案 C v16 - Score-Filtered Polymarket Bayesian Kelly
+"""方案 C v16 - Score-Filtered Polymarket Bayesian Kelly
 
 第 16 轮迭代,三位大师的最终共识:
 
@@ -370,16 +370,16 @@ def calc_position_amount(sig: Signal, acct: AccountState,
 # Pool 持久化 (与 v13 一致)
 # =========================================================================
 DEFAULT_TRADE_STATE_PATHS = [
-    "/opt/openclaw/projects/polymarket-smart-money/shared/data/trade-state.json",
-    "/opt/openclaw/projects/polymarket-smart-money/current/data/trade-state.json",
+    "/srv/polymarket-insider-tracker/shared/data/trade-state.json",
+    "/srv/polymarket-insider-tracker/current/data/trade-state.json",
     "./data/trade-state.json",
 ]
 DEFAULT_CLOSED_JSONL_DIRS = [
-    "/opt/openclaw/projects/polymarket-smart-money/shared/data/dry-run-ledger",
-    "/opt/openclaw/projects/polymarket-smart-money/shared/data",
+    "/srv/polymarket-insider-tracker/shared/data/dry-run-ledger",
+    "/srv/polymarket-insider-tracker/shared/data",
     "./data",
 ]
-DEFAULT_POOL_CACHE_PATH = "/opt/openclaw/projects/polymarket-smart-money/shared/data/lean_v16_pool.json"
+DEFAULT_POOL_CACHE_PATH = "/srv/polymarket-insider-tracker/shared/data/lean_v16_pool.json"
 
 
 def _try_load_pool_from_position(cp_dict) -> Optional[str]:

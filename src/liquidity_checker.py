@@ -1,4 +1,4 @@
-﻿"""
+"""
 Liquidity / orderbook depth checker for Polymarket CLOB markets.
 
 Used before finalizing Follow decisions: if the estimated slippage for the
