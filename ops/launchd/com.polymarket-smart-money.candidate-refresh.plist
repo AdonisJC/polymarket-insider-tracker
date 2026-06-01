@@ -1,0 +1,29 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.polymarket-smart-money.candidate-refresh</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>/path/to/polymarket-smart-money/scripts/run_scheduled_job.sh</string>
+    <string>candidate-refresh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/polymarket-smart-money</string>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>5</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/path/to/polymarket-smart-money/data/logs/launchd-candidate-refresh.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/polymarket-smart-money/data/logs/launchd-candidate-refresh.err.log</string>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>

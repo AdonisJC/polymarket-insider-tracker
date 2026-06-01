@@ -1,0 +1,51 @@
+﻿{
+  "template_version": "1.0",
+  "template_name": "趋势交易报告",
+  "sections": {
+    "header": "🔥 趋势交易报告 | {date} {time} UTC",
+    "summary": "📊 统计概览\n趋势信号: {total_signals} | 强趋势: {strong_signals} | 已执行: {executed}",
+    "strong_trends": {
+      "title": "🔥 强趋势已执行 ({count})",
+      "item_format": "{index}. {market} {outcome}\n   信号: {address_short} {direction} {action_count}次\n   强度: {strength} | conviction: {conviction} | 跨度: {time_span}h\n   均价: {avg_price} | 信号总额: ${total_size}K\n   ✅ 已下单: ${executed_amount}\n   交易哈希: {tx_hash_short}\n   建议: 持有{hold_period} | 止损: {stop_loss}"
+    },
+    "observe_trends": {
+      "title": "👀 观察趋势 ({count})",
+      "item_format": "{index}. {market} {outcome}\n   强度: {strength} | {address_short} | 建议{decision}"
+    },
+    "risk_warning": "⚠️ 风险提示\n• 所有交易均为自动化执行，请确保钱包余额充足\n• 严格按建议设置止损，控制风险\n• 趋势信号基于历史数据分析，不构成投资建议\n• 市场有风险，交易需谨慎",
+    "footer": "📎 详情链接\n完整报告: {report_path}\n钱包地址: {wallet_address_short}"
+  },
+  "formatting": {
+    "date_format": "%m-%d",
+    "time_format": "%H:%M",
+    "address_short_length": 10,
+    "tx_hash_short_length": 12,
+    "max_observe_items": 3
+  },
+  "placeholders": {
+    "date": "生成日期",
+    "time": "生成时间",
+    "total_signals": "总趋势信号数",
+    "strong_signals": "强趋势信号数",
+    "executed": "已执行交易数",
+    "count": "该类别数量",
+    "index": "序号",
+    "market": "市场名称",
+    "outcome": "预测结果",
+    "address_short": "地址缩写",
+    "direction": "方向",
+    "action_count": "动作次数",
+    "strength": "趋势强度",
+    "conviction": "conviction级别",
+    "time_span": "时间跨度小时",
+    "avg_price": "平均价格",
+    "total_size": "信号总金额(K)",
+    "executed_amount": "实际执行金额",
+    "tx_hash_short": "交易哈希缩写",
+    "hold_period": "建议持有周期",
+    "stop_loss": "止损条件",
+    "decision": "决策",
+    "report_path": "报告文件路径",
+    "wallet_address_short": "钱包地址缩写"
+  }
+}

@@ -1,0 +1,467 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Polymarket Insider Money</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <!-- Sidebar -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-brand">
+      <span class="sidebar-logo">◆</span>
+      <span class="sidebar-title">Polymarket</span>
+    </div>
+    <div class="sidebar-subtitle">Insider Money Tracker</div>
+
+    <nav class="sidebar-nav">
+      <a href="#insider" class="nav-item active" data-page="insider">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M7 16l4-5 3 2 5-7"/><circle cx="11" cy="11" r="1"/><circle cx="14" cy="13" r="1"/><circle cx="19" cy="6" r="1"/></svg>
+        Polymarket &#20869;&#24149;&#38065;
+      </a>
+      <a href="#positions" class="nav-item" data-page="positions">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M20 12V8H6a2 2 0 0 1-2-2 2 2 0 0 1 2-2h12v4"/><path d="M4 6v12a2 2 0 0 0 2 2h14v-4"/><path d="M18 12a2 2 0 0 0 0 4h4v-4h-4z"/></svg>
+        &#27169;&#25311;&#30424;&#25345;&#20179;&#31649;&#29702;
+      </a>
+      <a href="#live-positions" class="nav-item" data-page="live-positions">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 6h16v12H4z"/><path d="M8 10h8"/><path d="M8 14h5"/><path d="M17 14h.01"/></svg>
+        &#23454;&#30424;&#25345;&#20179;&#31649;&#29702;
+      </a>
+      <a href="#status" class="nav-item" data-page="status">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M4.22 4.22l2.83 2.83M16.95 16.95l2.83 2.83M1 12h4M19 12h4M4.22 19.78l2.83-2.83M16.95 7.05l2.83-2.83"/></svg>
+        运行状态
+      </a>
+      <a href="#settings" class="nav-item" data-page="settings">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        系统设置
+      </a>
+    </nav>
+
+    <div class="sidebar-footer">
+      <button id="refresh-btn" class="sidebar-btn" type="button">
+        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+        手动刷新
+      </button>
+      <div class="control-stack">
+        <button id="pause-trading-btn" class="sidebar-btn danger" type="button">&#19968;&#38190;&#26242;&#20572;&#27169;&#25311;&#30424;</button>
+        <button id="resume-trading-btn" class="sidebar-btn success" type="button">&#19968;&#38190;&#24320;&#21551;&#27169;&#25311;&#30424;</button>
+        <div id="control-status" class="control-status">&#27169;&#25311;&#30424;&#29366;&#24577; --</div>
+        <button id="enable-live-btn" class="sidebar-btn danger" type="button">&#19968;&#38190;&#24320;&#21551;&#23454;&#30424;</button>
+        <button id="disable-live-btn" class="sidebar-btn" type="button">&#19968;&#38190;&#20851;&#38381;&#23454;&#30424;</button>
+        <button id="liquidate-live-btn" class="sidebar-btn danger" type="button">&#23454;&#30424;&#19968;&#38190;&#28165;&#20179;</button>
+        <div id="live-control-status" class="control-status">&#23454;&#30424;&#29366;&#24577; --</div>
+      </div>
+      <div id="last-updated" class="last-updated">--</div>
+      <div id="mode-badge" class="mode-badge">--</div>
+    </div>
+  </aside>
+
+  <!-- Main content -->
+  <main class="main-content" id="main-content">
+
+    <!-- Page: Insider Money -->
+    <div class="page hidden" id="page-insider">
+      <div class="metric-row" id="insider-metrics">
+        <div class="metric-card">
+          <div class="metric-label">V16 &#39640;&#30097;&#20284;</div>
+          <div class="metric-value" id="insider-high">--</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">V16 &#24050;&#29983;&#25104;&#24847;&#22270;</div>
+          <div class="metric-value" id="insider-watch">--</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">&#26368;&#36817;&#20915;&#31574;</div>
+          <div class="metric-value" id="insider-total">--</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">&#26356;&#26032;&#26102;&#38388;</div>
+          <div class="metric-value" id="insider-updated">--</div>
+        </div>
+      </div>
+
+      <div class="table-panel">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <h3 class="table-title">V16 / PPI &#30495;&#23454;&#20915;&#31574;</h3>
+          </div>
+          <div class="toolbar-right">
+            <span id="insider-count" class="toolbar-count"></span>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="insider-table">
+            <thead>
+              <tr>
+                <th>&#24066;&#22330;</th>
+                <th>V16 &#31561;&#32423;</th>
+                <th>&#20998;&#25968;</th>
+                <th>V16 / &#25191;&#34892;&#29366;&#24577;</th>
+                <th>&#26041;&#21521; / &#20837;&#22330;&#20215;</th>
+                <th>&#22522;&#30784;&#20179; / &#26368;&#32456;&#20179;</th>
+                <th>PPI &#35843;&#25972;</th>
+                <th>&#26469;&#28304;&#22320;&#22336;</th>
+                <th>&#26102;&#25928;</th>
+              </tr>
+            </thead>
+            <tbody id="insider-tbody"></tbody>
+          </table>
+        </div>
+        <div id="insider-empty" class="empty-state">&#26242;&#26080; V16 &#20505;&#36873;&#25110;&#20915;&#31574;&#35760;&#24405;&#12290;</div>
+      </div>
+    </div>
+
+
+<!-- Page: Positions -->
+<div class="page hidden" id="page-positions">
+  <div class="page-header">
+    <h2>&#27169;&#25311;&#30424;&#25345;&#20179;&#31649;&#29702;</h2>
+    <p>Dry-run &#36134;&#26412;&#21644;&#34394;&#25311;&#25345;&#20179;&#65292;&#19981;&#20195;&#34920;&#23454;&#30424;&#36164;&#37329;&#25110;&#23454;&#38469;&#25104;&#20132;&#12290;</p>
+  </div>
+  <div class="metric-row" id="pos-metrics">
+    <div class="metric-card">
+      <div class="metric-label">&#36134;&#25143;&#27169;&#24335;</div>
+      <div class="metric-value" id="pos-wallet-mode">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#21021;&#22987;&#36164;&#37329;</div>
+      <div class="metric-value" id="pos-starting-balance">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#21487;&#29992;&#29616;&#37329;</div>
+      <div class="metric-value" id="pos-cash">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#25345;&#20179;&#24066;&#20540;</div>
+      <div class="metric-value" id="pos-market-value">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#24635;&#26435;&#30410;</div>
+      <div class="metric-value" id="pos-equity">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#24635;&#25910;&#30410;&#29575;</div>
+      <div class="metric-value" id="pos-total-return">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#24050;&#23454;&#29616; PnL</div>
+      <div class="metric-value" id="pos-realized">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#26410;&#23454;&#29616; PnL</div>
+      <div class="metric-value" id="pos-unrealized">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#32988;&#29575;</div>
+      <div class="metric-value" id="pos-win-rate">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#24403;&#21069;&#25345;&#20179;</div>
+      <div class="metric-value" id="pos-count">--</div>
+    </div>
+  </div>
+
+  <div class="table-panel">
+    <div class="table-toolbar">
+      <h3 class="table-title">&#24403;&#21069;&#25345;&#20179;</h3>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" id="pos-open-table">
+        <thead>
+          <tr><th>&#26102;&#38388;</th><th>&#24066;&#22330;</th><th>&#26469;&#28304;&#22320;&#22336;</th><th>&#26041;&#21521;</th><th>&#20837;&#22330;</th><th>&#24403;&#21069;/&#20272;&#20540;</th><th>&#28014;&#21160; PnL</th><th>&#29366;&#24577;</th><th>&#22791;&#27880;</th></tr>
+        </thead>
+        <tbody id="pos-open-tbody"></tbody>
+      </table>
+    </div>
+    <div id="pos-open-empty" class="empty-state">&#26242;&#26080;&#24403;&#21069;&#25345;&#20179;</div>
+  </div>
+
+  <div class="table-panel">
+    <div class="table-toolbar">
+      <h3 class="table-title">&#21382;&#21490;&#24179;&#20179;</h3>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" id="pos-closed-table">
+        <thead>
+          <tr><th>&#24179;&#20179;&#26102;&#38388;</th><th>&#24066;&#22330;</th><th>&#26469;&#28304;&#22320;&#22336;</th><th>&#26041;&#21521;</th><th>&#20837;&#22330;</th><th>&#31163;&#22330;</th><th>&#24050;&#23454;&#29616; PnL</th><th>&#29366;&#24577;</th><th>&#21407;&#22240;</th></tr>
+        </thead>
+        <tbody id="pos-closed-tbody"></tbody>
+      </table>
+    </div>
+    <div id="pos-closed-empty" class="empty-state">&#26242;&#26080;&#21382;&#21490;&#24179;&#20179;</div>
+  </div>
+</div>
+
+<!-- Page: Live Positions -->
+<div class="page hidden" id="page-live-positions">
+  <div class="page-header">
+    <h2>&#23454;&#30424;&#25345;&#20179;&#31649;&#29702;</h2>
+    <p>&#23454;&#30424;&#25104;&#20132;&#12289;&#36164;&#37329;&#21644;&#25345;&#20179;&#21333;&#29420;&#23637;&#31034;&#65292;&#19981;&#19982;&#27169;&#25311;&#30424;&#36134;&#26412;&#28151;&#29992;&#12290;</p>
+  </div>
+
+  <div class="metric-row">
+    <div class="metric-card">
+      <div class="metric-label">&#20132;&#26131;&#27169;&#24335;</div>
+      <div class="metric-value" id="live-wallet-mode">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">初始资金</div>
+      <div class="metric-value" id="live-starting-balance">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">USDC &#20313;&#39069;</div>
+      <div class="metric-value" id="live-usdc">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">POL/MATIC &#20313;&#39069;</div>
+      <div class="metric-value" id="live-matic">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#23454;&#30424;&#25345;&#20179;</div>
+      <div class="metric-value" id="live-count">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">实盘胜率</div>
+      <div class="metric-value" id="live-win-rate">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">账本平仓</div>
+      <div class="metric-value" id="live-ledger-closed">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">残留仓</div>
+      <div class="metric-value" id="live-residual-count">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#24635;&#26435;&#30410;</div>
+      <div class="metric-value" id="live-equity">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">总收益率</div>
+      <div class="metric-value" id="live-total-return">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">账户风险仓位</div>
+      <div class="metric-value" id="live-risk-state">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#24050;&#23454;&#29616; PnL</div>
+      <div class="metric-value" id="live-realized">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#26410;&#23454;&#29616; PnL</div>
+      <div class="metric-value" id="live-unrealized">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#23454;&#30424;&#22823;&#25950;&#21475; / &#24453;&#26680; / &#27169;&#25311;&#36951;&#30041;</div>
+      <div class="metric-value" id="live-truth-large">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#24403;&#21069;&#26410;&#24402;&#22240;&#20179;</div>
+      <div class="metric-value" id="live-truth-orphan">--</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">&#24403;&#21069;&#25191;&#34892;&#24322;&#24120;</div>
+      <div class="metric-value" id="live-truth-attention">--</div>
+    </div>
+  </div>
+
+  <div class="table-panel">
+    <div class="table-toolbar">
+      <h3 class="table-title">&#24403;&#21069;&#23454;&#30424;&#25345;&#20179;</h3>
+      <span class="text-muted" id="live-truth-summary">--</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" id="live-open-table">
+        <thead>
+          <tr><th>&#26102;&#38388;</th><th>&#24066;&#22330;</th><th>&#26469;&#28304;&#22320;&#22336;</th><th>&#26041;&#21521;</th><th>&#20837;&#22330;</th><th>&#24403;&#21069;/&#20272;&#20540;</th><th>&#28014;&#21160; PnL</th><th>&#24402;&#22240;</th><th>&#26435;&#30410;&#25950;&#21475;</th><th>&#29366;&#24577;</th><th>&#22791;&#27880;</th></tr>
+        </thead>
+        <tbody id="live-open-tbody"></tbody>
+      </table>
+    </div>
+    <div id="live-open-empty" class="empty-state">&#26242;&#26080;&#30495;&#23454;&#24403;&#21069;&#25345;&#20179;</div>
+  </div>
+
+  <div class="table-panel">
+    <div class="table-toolbar">
+      <h3 class="table-title">&#27531;&#30041;&#12289;&#32456;&#23616;&#12289;&#29366;&#24577;&#24453;&#26680;&#19982;&#27169;&#25311;&#36951;&#30041;&#20179;</h3>
+      <span class="text-muted">&#21482;&#35835;&#20107;&#23454;&#65292;&#19981;&#35302;&#21457;&#33258;&#21160;&#20986;&#22330;</span>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" id="live-residual-table">
+        <thead>
+          <tr><th>&#24066;&#22330;</th><th>&#26041;&#21521;</th><th>&#20837;&#22330;</th><th>&#24403;&#21069;&#20215;&#20540;</th><th>&#24402;&#22240;</th><th>&#29366;&#24577;</th><th>&#21407;&#22240;</th></tr>
+        </thead>
+        <tbody id="live-residual-tbody"></tbody>
+      </table>
+    </div>
+    <div id="live-residual-empty" class="empty-state">&#26242;&#26080;&#27531;&#30041;&#12289;&#32456;&#23616;&#12289;&#29366;&#24577;&#24453;&#26680;&#25110;&#27169;&#25311;&#36951;&#30041;&#20179;</div>
+  </div>
+
+  <div class="table-panel">
+    <div class="table-toolbar">
+      <h3 class="table-title">&#23454;&#30424;&#21382;&#21490;&#24179;&#20179;</h3>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" id="live-closed-table">
+        <thead>
+          <tr><th>&#24179;&#20179;&#26102;&#38388;</th><th>&#24066;&#22330;</th><th>&#26469;&#28304;&#22320;&#22336;</th><th>&#26041;&#21521;</th><th>&#20837;&#22330;</th><th>&#31163;&#22330;</th><th>&#24050;&#23454;&#29616; PnL</th><th>&#29366;&#24577;</th><th>&#21407;&#22240;</th></tr>
+        </thead>
+        <tbody id="live-closed-tbody"></tbody>
+      </table>
+    </div>
+    <div id="live-closed-empty" class="empty-state">&#26242;&#26080;&#30495;&#23454;&#21382;&#21490;&#24179;&#20179;</div>
+  </div>
+</div>
+
+    <!-- Page: Status -->
+    <div class="page hidden" id="page-status">
+      <div class="status-grid">
+        <div class="status-card">
+          <h3>调度状态</h3>
+          <div id="status-tasks" class="status-list"></div>
+        </div>
+        <div class="status-card">
+          <h3>数据新鲜度</h3>
+          <div id="status-freshness" class="status-list"></div>
+        </div>
+        <div class="status-card">
+          <h3>告警</h3>
+          <div id="status-alerts" class="status-list"></div>
+        </div>
+        <div class="status-card">
+          <h3>API 健康</h3>
+          <div id="status-api" class="status-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Page: Settings -->
+    <div class="page hidden" id="page-settings">
+      <form id="settings-form" class="settings-layout" onsubmit="return false;">
+        <!-- Connection -->
+        <div class="settings-group">
+          <h3>连接设置</h3>
+          <div class="settings-fields">
+            <label class="field"><span>钱包地址</span><input id="s-wallet-address" type="text" placeholder="0x..." /></label>
+            <label class="field"><span>Funder 地址</span><input id="s-funder-address" type="text" placeholder="0x..." /></label>
+            <label class="field"><span>Polygon RPC URL</span><input id="s-rpc-url" type="url" placeholder="https://..." /></label>
+            <label class="field"><span>签名类型</span><select id="s-sig-type"><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3 - Proxy / Safe</option></select></label>
+            <label class="field field-wide"><span>钱包助记词</span><textarea id="s-mnemonic" rows="2" placeholder="word1 word2 ..."></textarea></label>
+            <label class="field"><span>CLOB API Key</span><input id="s-clob-api-key" type="password" placeholder="write-only" autocomplete="off" /></label>
+            <label class="field"><span>CLOB API Secret</span><input id="s-clob-api-secret" type="password" placeholder="write-only" autocomplete="off" /></label>
+            <label class="field"><span>CLOB API Passphrase</span><input id="s-clob-api-passphrase" type="password" placeholder="write-only" autocomplete="off" /></label>
+          </div>
+        </div>
+
+        <!-- Risk -->
+        <div class="settings-group">
+          <h3>风控设置</h3>
+          <div class="settings-fields">
+            <label class="field"><span>单笔最大交易额 USDC</span><input id="s-max-single" type="number" min="1" /></label>
+            <label class="field"><span>每日最大交易额 USDC</span><input id="s-max-daily" type="number" min="1" /></label>
+            <label class="field"><span>Dry-run 初始资金 USDC</span><input id="s-dry-starting-balance" type="number" min="1" step="1" placeholder="10000" /></label>
+            <label class="field"><span>最低 USDC 余额</span><input id="s-min-usdc" type="number" min="0" /></label>
+            <label class="field"><span>最低 MATIC/POL 余额</span><input id="s-min-matic" type="number" min="0" step="0.01" /></label>
+          </div>
+        </div>
+
+
+        <!-- Polymarket Insider Money -->
+        <div class="settings-group">
+          <h3>&#36741;&#21161;&#26816;&#27979;&#25253;&#21578; - &#25195;&#25551;&#33539;&#22260;&#65288;&#19981;&#25511;&#21046; V16 &#19979;&#21333;&#65289;</h3>
+          <div class="settings-fields">
+            <label class="field"><span>&#25195;&#25551;&#22238;&#30475;&#23567;&#26102;</span><input id="s-insider-lookback" type="number" min="1" placeholder="48" /></label>
+            <label class="field"><span>&#26368;&#22823;&#35835;&#21462;&#20132;&#26131;&#25968;</span><input id="s-insider-max-trades" type="number" min="100" step="100" placeholder="50000" /></label>
+            <label class="field"><span>&#26368;&#20302;&#21516;&#21521;&#37329;&#39069; USDC</span><input id="s-insider-min-group" type="number" min="1" step="1" placeholder="100" /></label>
+            <label class="field"><span>&#20505;&#36873;&#32452;&#19978;&#38480;</span><input id="s-insider-top-groups" type="number" min="1" placeholder="120" /></label>
+            <label class="field"><span>&#30475;&#26495;&#36755;&#20986;&#19978;&#38480;</span><input id="s-insider-output-limit" type="number" min="1" placeholder="50" /></label>
+            <label class="field"><span>&#26368;&#23569;&#21097;&#20313;&#20998;&#38047;</span><input id="s-insider-min-remaining" type="number" min="1" placeholder="5" /></label>
+            <label class="switch-field"><input id="s-insider-include-expired" type="checkbox" /><span>&#26174;&#31034;&#24050;&#32467;&#26463;&#25110;&#22826;&#26202;&#30340;&#20449;&#21495;</span></label>
+            <label class="switch-field"><input id="s-insider-gamma" type="checkbox" /><span>&#21551;&#29992; Gamma &#32467;&#26463;&#26102;&#38388;&#26597;&#35810;</span></label>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h3>&#36741;&#21161;&#26816;&#27979;&#25253;&#21578; - &#28789;&#25935;&#24230;&#65288;&#19981;&#25511;&#21046; V16 &#19979;&#21333;&#65289;</h3>
+          <div class="settings-fields">
+            <label class="field"><span>&#26222;&#36890;&#24066;&#22330;&#20107;&#20214;&#21069;&#31383;&#21475;&#23567;&#26102;</span><input id="s-insider-event-window" type="number" min="0.1" step="0.1" placeholder="24" /></label>
+            <label class="field"><span>&#24555;&#36895;&#24066;&#22330;&#31383;&#21475;&#20998;&#38047;</span><input id="s-insider-fast-window" type="number" min="1" step="1" placeholder="15" /></label>
+            <label class="field"><span>&#21333;&#21521;&#38598;&#20013;&#27604;&#20363;</span><input id="s-insider-concentration" type="number" min="0.01" max="1" step="0.01" placeholder="0.65" /></label>
+            <label class="field"><span>&#20302;&#21382;&#21490;&#38065;&#21253;&#26368;&#22823;&#20132;&#26131;&#25968;</span><input id="s-insider-low-trades" type="number" min="1" placeholder="4" /></label>
+            <label class="field"><span>&#20302;&#21382;&#21490;&#38065;&#21253;&#26368;&#22823;&#24066;&#22330;&#25968;</span><input id="s-insider-low-markets" type="number" min="1" placeholder="2" /></label>
+            <label class="field"><span>&#24322;&#24120;&#20179;&#20301; USDC</span><input id="s-insider-abnormal-usdc" type="number" min="1" placeholder="1000" /></label>
+            <label class="field"><span>&#24322;&#24120;&#20179;&#20301;&#20493;&#25968;</span><input id="s-insider-abnormal-mult" type="number" min="1" step="0.1" placeholder="8" /></label>
+            <label class="field"><span>&#21327;&#21516;&#26368;&#23569;&#22320;&#22336;&#25968;</span><input id="s-insider-coord-addrs" type="number" min="2" placeholder="3" /></label>
+            <label class="field"><span>&#21327;&#21516;&#31383;&#21475;&#20998;&#38047;</span><input id="s-insider-coord-window" type="number" min="1" placeholder="30" /></label>
+            <label class="field"><span>&#20215;&#26684;&#19981;&#25935;&#24863;&#27874;&#21160;&#38408;&#20540;</span><input id="s-insider-price-range" type="number" min="0.001" max="1" step="0.001" placeholder="0.08" /></label>
+            <label class="field"><span>&#20080;&#20837;&#36861;&#20215;&#38408;&#20540;</span><input id="s-insider-price-push" type="number" min="0.001" max="1" step="0.001" placeholder="0.05" /></label>
+            <label class="field"><span>&#20919;&#38376;&#21069;24h&#26368;&#39640; USDC</span><input id="s-insider-cold-prior" type="number" min="1" placeholder="500" /></label>
+            <label class="field"><span>&#20919;&#38376;&#26368;&#36817;1h&#26368;&#20302; USDC</span><input id="s-insider-cold-recent" type="number" min="1" placeholder="500" /></label>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h3>当前生产决策链（只读）</h3>
+          <div class="settings-fields">
+            <p class="page-note">
+              V16 score / tier / edge 决定是否进场；PPI overlay 只调节 V16 已通过信号的仓位；
+              连续账户风险核只限制账户当前可承受的基础仓容量。此页面不修改上述决策机制，也不修改止盈止损。
+            </p>
+          </div>
+        </div>
+
+        <!-- Advanced -->
+        <div class="settings-group">
+          <h3>高级设置</h3>
+          <div class="settings-fields">
+            <label class="field"><span>请求超时秒数</span><input id="s-timeout" type="number" min="1" /></label>
+            <label class="field"><span>成交轮询次数</span><input id="s-poll-attempts" type="number" min="1" /></label>
+            <label class="field"><span>成交轮询间隔秒</span><input id="s-poll-delay" type="number" min="1" /></label>
+            <label class="field"><span>Admin Token</span><input id="s-admin-token" type="password" placeholder="***" /></label>
+          </div>
+        </div>
+
+        <!-- Switches -->
+        <div class="settings-group">
+          <h3>模式</h3>
+          <div class="settings-fields">
+            <label class="switch-field">
+              <input id="s-dry-run" type="checkbox" checked />
+              <span>Dry-run 模式（只模拟，不真实下单）</span>
+            </label>
+            <label class="switch-field">
+              <input id="s-dry-run-persist" type="checkbox" />
+              <span>保存 dry-run 状态（模拟交易也写入 trade-state）</span>
+            </label>
+            <label class="switch-field">
+              <input id="s-clear-mnemonic" type="checkbox" />
+              <span>清除已保存助记词</span>
+            </label>
+            <label class="switch-field">
+              <input id="s-clear-clob-creds" type="checkbox" />
+              <span>清除已保存 CLOB API credentials</span>
+            </label>
+            <label class="field"><span>关闭 dry-run 确认短语</span><input id="s-live-confirm" type="text" placeholder="ENABLE LIVE TRADING" /></label>
+          </div>
+        </div>
+
+        <!-- Actions -->
+        <div class="settings-actions">
+          <button id="btn-save-settings" type="button" class="btn btn-primary">保存设置</button>
+          <button id="btn-test-wallet" type="button" class="btn btn-secondary">测试钱包</button>
+          <span id="settings-msg" class="settings-msg"></span>
+        </div>
+        <div id="wallet-test-result" class="wallet-test-result"></div>
+      </form>
+    </div>
+
+  </main>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

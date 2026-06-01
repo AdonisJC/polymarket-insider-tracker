@@ -1,0 +1,10 @@
+﻿[Unit]
+Description=Polymarket Smart Money daily log cleanup timer
+
+[Timer]
+OnCalendar=*-*-* 03:20:00
+Persistent=true
+Unit=polymarket-smart-money-log-cleanup.service
+
+[Install]
+WantedBy=timers.target

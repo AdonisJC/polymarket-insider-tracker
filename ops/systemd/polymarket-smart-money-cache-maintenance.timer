@@ -1,0 +1,10 @@
+﻿[Unit]
+Description=Polymarket Smart Money weekly cache database maintenance timer
+
+[Timer]
+OnCalendar=Sun 04:10:00
+Persistent=true
+Unit=polymarket-smart-money-cache-maintenance.service
+
+[Install]
+WantedBy=timers.target

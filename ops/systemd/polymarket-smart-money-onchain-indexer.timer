@@ -1,0 +1,10 @@
+﻿[Unit]
+Description=Polymarket Smart Money on-chain OrderFilled indexer timer
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+Persistent=true
+Unit=polymarket-smart-money@onchain-indexer.service
+
+[Install]
+WantedBy=timers.target

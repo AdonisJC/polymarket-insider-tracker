@@ -1,0 +1,46 @@
+# Python/runtime
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local/runtime data
+data/
+shared/data/
+logs/
+run-logs/
+*.log
+*.pid
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+
+# Secrets and machine-local config
+.env
+*.env
+*.env.*
+!env.example
+polymarket-smart-money.env
+*mnemonic*
+*secret*
+*token*
+
+# Backups and generated archives
+*.bak
+*.backup
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+deploy-backups/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

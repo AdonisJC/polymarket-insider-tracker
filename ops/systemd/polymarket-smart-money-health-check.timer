@@ -1,0 +1,10 @@
+﻿[Unit]
+Description=Polymarket Smart Money health-check timer
+
+[Timer]
+OnCalendar=*-*-* *:12:00
+Persistent=true
+Unit=polymarket-smart-money@health-check.service
+
+[Install]
+WantedBy=timers.target

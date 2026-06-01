@@ -1,0 +1,10 @@
+﻿[Unit]
+Description=Polymarket Smart Money global trades refresh timer
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+Persistent=true
+Unit=polymarket-smart-money@global-trades-refresh.service
+
+[Install]
+WantedBy=timers.target

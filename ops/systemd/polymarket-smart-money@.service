@@ -1,0 +1,15 @@
+﻿[Unit]
+Description=Polymarket Smart Money task (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/openclaw/projects/polymarket-smart-money/current
+EnvironmentFile=-/opt/openclaw/projects/polymarket-smart-money/shared/polymarket-smart-money.env
+ExecStart=/opt/openclaw/projects/polymarket-smart-money/current/scripts/run_scheduled_job.sh %i
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target
