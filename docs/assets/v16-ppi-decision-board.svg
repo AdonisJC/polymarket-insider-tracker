@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1634" height="780" viewBox="0 0 1634 780" role="img" aria-label="V16 and PPI decision board screenshot recreation">
+  <rect width="1634" height="780" fill="#07080a"/>
+  <style>
+    .card{fill:#101114;stroke:#2a2d34;stroke-width:1.2}
+    .label{font:13px Arial,Helvetica,sans-serif;fill:#8b98aa}
+    .value{font:700 26px Arial,Helvetica,sans-serif;fill:#f8fafc}
+    .title{font:700 16px Arial,Helvetica,sans-serif;fill:#f8fafc}
+    .th{font:12px Arial,Helvetica,sans-serif;fill:#8b98aa}
+    .td{font:13px Arial,Helvetica,sans-serif;fill:#c8d4e4}
+    .market{font:700 14px Arial,Helvetica,sans-serif;fill:#ffffff}
+    .green{fill:#00e676}
+    .red{fill:#ff5555}
+    .muted{fill:#8b98aa}
+    .pill-green{fill:#0b3320}
+    .pill-red{fill:#3a1010}
+    .line{stroke:#24272d;stroke-width:1}
+  </style>
+
+  <g transform="translate(15 4)">
+    <rect class="card" x="0" y="0" width="394" height="106" rx="10"/>
+    <text x="18" y="34" class="label">V16 高疑似</text>
+    <text x="18" y="74" class="value">50</text>
+  </g>
+  <g transform="translate(426 4)">
+    <rect class="card" x="0" y="0" width="394" height="106" rx="10"/>
+    <text x="18" y="34" class="label">V16 已生成意图</text>
+    <text x="18" y="74" class="value">6</text>
+  </g>
+  <g transform="translate(836 4)">
+    <rect class="card" x="0" y="0" width="394" height="106" rx="10"/>
+    <text x="18" y="34" class="label">最近决策</text>
+    <text x="18" y="74" class="value">50</text>
+  </g>
+  <g transform="translate(1247 4)">
+    <rect class="card" x="0" y="0" width="372" height="106" rx="10"/>
+    <text x="18" y="34" class="label">更新时间</text>
+    <text x="18" y="74" class="value">0s 前</text>
+  </g>
+
+  <rect class="card" x="15" y="130" width="1604" height="640" rx="8"/>
+  <text x="32" y="163" class="title">V16 / PPI 真实决策</text>
+  <text x="1592" y="163" class="label">50 项</text>
+  <line class="line" x1="15" y1="185" x2="1619" y2="185"/>
+
+  <text x="32" y="210" class="th">市场</text>
+  <text x="384" y="210" class="th">V16 等级</text>
+  <text x="478" y="210" class="th">分数</text>
+  <text x="530" y="210" class="th">V16 / 执行状态</text>
+  <text x="972" y="210" class="th">方向 / 入场价</text>
+  <text x="1158" y="210" class="th">基础仓 / 最终仓</text>
+  <text x="1280" y="210" class="th">PPI 调整</text>
+  <text x="1528" y="210" class="th">来源地址</text>
+  <text x="1582" y="210" class="th">时效</text>
+  <line class="line" x1="15" y1="226" x2="1619" y2="226"/>
+
+  <g transform="translate(0 0)">
+    <text x="32" y="264" class="market">Spread: Milwaukee Brewers (-1.5)</text>
+    <rect x="384" y="242" width="58" height="38" rx="6" class="pill-green"/><text x="391" y="258" class="td green">高度疑</text><text x="391" y="274" class="td green">似</text>
+    <text x="478" y="264" class="td">100</text>
+    <rect x="530" y="242" width="58" height="20" rx="5" class="pill-red"/><text x="538" y="257" class="td red">V16 拒绝</text><text x="530" y="276" class="td muted">no_edge</text>
+    <text x="972" y="258" class="td">BUY Milwaukee Brewers</text><text x="972" y="278" class="td muted">0.999</text>
+    <text x="1200" y="264" class="td">$0 / $0</text>
+    <text x="1280" y="264" class="td">1 / x1 ppi_audit_high</text>
+    <text x="1532" y="264" class="td">10</text><text x="1588" y="264" class="td green">9m</text>
+  </g>
+  <line class="line" x1="15" y1="292" x2="1619" y2="292"/>
+
+  <g transform="translate(0 66)">
+    <text x="32" y="264" class="market">Chicago Cubs vs. St. Louis Cardinals</text>
+    <rect x="384" y="242" width="58" height="38" rx="6" class="pill-green"/><text x="391" y="258" class="td green">高度疑</text><text x="391" y="274" class="td green">似</text>
+    <text x="478" y="264" class="td">100</text>
+    <rect x="530" y="242" width="58" height="20" rx="5" class="pill-red"/><text x="538" y="257" class="td red">执行跳过</text><text x="530" y="276" class="td muted">Trade amount $200.00 exceeds effective single-trade cap $150.00</text>
+    <text x="972" y="258" class="td">BUY Chicago Cubs</text><text x="972" y="278" class="td muted">0.64</text>
+    <text x="1170" y="264" class="td">$200 / $200</text>
+    <text x="1280" y="264" class="td">-1 / x1 ppi_audit_negative</text>
+    <text x="1532" y="264" class="td">10</text><text x="1588" y="264" class="td green">16m</text>
+  </g>
+  <line class="line" x1="15" y1="358" x2="1619" y2="358"/>
+
+  <g transform="translate(0 132)">
+    <text x="32" y="264" class="market">Chicago Cubs vs. St. Louis Cardinals: O/U 8.5</text>
+    <rect x="384" y="242" width="58" height="38" rx="6" class="pill-green"/><text x="391" y="258" class="td green">高度疑</text><text x="391" y="274" class="td green">似</text>
+    <text x="478" y="264" class="td">100</text>
+    <rect x="530" y="242" width="58" height="20" rx="5" class="pill-red"/><text x="538" y="257" class="td red">不可交易</text><text x="530" y="276" class="td muted">Market is not currently accepting orders</text>
+    <text x="972" y="258" class="td">BUY Under</text><text x="972" y="278" class="td muted">0.56</text>
+    <text x="1170" y="264" class="td">$200 / $200</text>
+    <text x="1280" y="264" class="td">1 / x1 ppi_audit_high</text>
+    <text x="1532" y="264" class="td">10</text><text x="1588" y="264" class="td green">19m</text>
+  </g>
+  <line class="line" x1="15" y1="424" x2="1619" y2="424"/>
+
+  <g transform="translate(0 198)">
+    <text x="32" y="264" class="market">Chicago Cubs vs. St. Louis Cardinals</text>
+    <rect x="384" y="242" width="58" height="38" rx="6" class="pill-green"/><text x="391" y="258" class="td green">高度疑</text><text x="391" y="274" class="td green">似</text>
+    <text x="478" y="264" class="td">105</text>
+    <rect x="530" y="242" width="58" height="20" rx="5" class="pill-red"/><text x="538" y="257" class="td red">执行跳过</text><text x="530" y="276" class="td muted">Trade amount $200.00 exceeds effective single-trade cap $150.00</text>
+    <text x="972" y="258" class="td">BUY St. Louis Cardinals</text><text x="972" y="278" class="td muted">0.74</text>
+    <text x="1170" y="264" class="td">$200 / $200</text>
+    <text x="1280" y="264" class="td">1 / x1 ppi_audit_high</text>
+    <text x="1532" y="264" class="td">10</text><text x="1588" y="264" class="td green">22m</text>
+  </g>
+  <line class="line" x1="15" y1="490" x2="1619" y2="490"/>
+
+  <g transform="translate(0 264)">
+    <text x="32" y="264" class="market">Will Red Bull Bragantino win on 2026-05-31?</text>
+    <rect x="384" y="242" width="58" height="38" rx="6" class="pill-green"/><text x="391" y="258" class="td green">高度疑</text><text x="391" y="274" class="td green">似</text>
+    <text x="478" y="264" class="td">100</text>
+    <rect x="530" y="242" width="58" height="20" rx="5" class="pill-red"/><text x="538" y="257" class="td red">V16 拒绝</text><text x="530" y="276" class="td muted">no_edge</text>
+    <text x="972" y="258" class="td">BUY Yes</text><text x="972" y="278" class="td muted">0.999</text>
+    <text x="1200" y="264" class="td">$0 / $0</text>
+    <text x="1280" y="264" class="td">1 / x1 ppi_audit_high</text>
+    <text x="1532" y="264" class="td">10</text><text x="1588" y="264" class="td green">34m</text>
+  </g>
+  <line class="line" x1="15" y1="556" x2="1619" y2="556"/>
+
+  <g transform="translate(0 330)">
+    <text x="32" y="264" class="market">Chicago Cubs vs. St. Louis Cardinals: O/U 7.5</text>
+    <rect x="384" y="242" width="58" height="38" rx="6" class="pill-green"/><text x="391" y="258" class="td green">高度疑</text><text x="391" y="274" class="td green">似</text>
+    <text x="478" y="264" class="td">100</text>
+    <rect x="530" y="242" width="58" height="20" rx="5" class="pill-red"/><text x="538" y="257" class="td red">V16 拒绝</text><text x="530" y="276" class="td muted">market_allocator_below_min_order</text>
+    <text x="972" y="258" class="td">BUY Under</text><text x="972" y="278" class="td muted">0.53</text>
+    <text x="1170" y="264" class="td">$2.81 / $0</text>
+    <text x="1280" y="264" class="td">0.2 / x1 ppi_audit_neutral</text>
+    <text x="1532" y="264" class="td">10</text><text x="1588" y="264" class="td green">49m</text>
+  </g>
+</svg>

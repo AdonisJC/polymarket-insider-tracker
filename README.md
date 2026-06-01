@@ -1,103 +1,116 @@
 # Polymarket Insider Money Tracker
 
-> Event-driven Polymarket insider-flow tracker with V16 signal filtering, market evidence allocation, execution lifecycle control, and dry-run/live account dashboards.
+> A V16 Polymarket insider-flow tracking system for detecting suspicious money, routing high-quality signals, simulating execution, and auditing the full trading lifecycle.
 
-[中文](#中文) · [English](#english) · [日本語](#日本語)
+<p>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white">
+  <img alt="Polymarket" src="https://img.shields.io/badge/Polymarket-Insider%20Flow-00C853?style=for-the-badge">
+  <img alt="Mode" src="https://img.shields.io/badge/Dry--Run%20Ready-%2410k%20%E2%86%92%20%2428k-00C853?style=for-the-badge">
+  <img alt="License" src="https://img.shields.io/badge/Research-Risk%20Managed-111827?style=for-the-badge">
+</p>
+
+[中文](#中文) · [English](#english) · [日本語](#日本語) · [Screenshots](#screenshots) · [Quick Start](#quick-start)
 
 ---
 
+## Highlights
+
+- Tracks suspicious Polymarket flow before events move.
+- Filters signals through the V16 score / tier / edge decision layer.
+- Uses market evidence allocation to route capital toward markets that actually perform.
+- Supports dry-run and live execution modes with separate account state.
+- Maintains trade intents, position lifecycle state, account truth, closed-ledger history, and dashboard views.
+- Ships with Linux systemd templates, cache maintenance, health checks, log cleanup, and safe environment templates.
+
 ## Dry-run Scorecard
 
-This project was built around one practical question: can suspicious, time-sensitive Polymarket flow be converted into a repeatable trading workflow?
-
-A historical dry-run account snapshot recorded:
+The dry-run account snapshot below is the kind of chart a trading system should be able to show before anyone trusts it with real money.
 
 | Metric | Result |
 |---|---:|
 | Initial capital | `$10,000` |
 | Ending cash / equity | `$28,063` |
-| Total profit | `+$18,063` |
+| Realized PnL | `+$18,063` |
 | Total return | `+180.63%` |
 | Win rate | `46.2%` |
 | Open positions at snapshot | `0` |
 
-This is **dry-run performance**, not live-trading proof. It is still worth showing because it demonstrates the system's complete loop: signal discovery, filtering, sizing, entry, lifecycle management, exit, ledger accounting, and dashboard reporting.
+This is dry-run performance, not a live-profit promise. It does show that the full loop can work end to end: signal discovery, V16 filtering, sizing, entry, lifecycle management, exit, ledger accounting, and UI reporting.
+
+## Screenshots
+
+### Dry-run Account Dashboard
+
+![Dry-run account dashboard](docs/assets/dry-run-account-dashboard.svg)
+
+### V16 / PPI Decision Board
+
+![V16 PPI decision board](docs/assets/v16-ppi-decision-board.svg)
 
 ---
 
 ## 中文
 
-**Polymarket Insider Money Tracker** 是一个用于追踪 Polymarket 异常资金流和疑似内幕钱行为的自动化系统。
+**Polymarket Insider Money Tracker** 是一个面向 Polymarket 的内幕钱 / 异常资金流追踪系统。
 
-它不是简单的钱包监控脚本，而是一套完整的事件驱动交易研究系统：从链上成交与市场数据中发现异常资金，经过 V16 质量过滤、市场证据分配、执行前校验、仓位生命周期管理，再把模拟盘或实盘结果写入账本和 UI。
+它不是简单的钱包监控脚本，而是一套完整的事件驱动研究与执行框架：从市场与链上数据里发现异常资金流，经过 V16 信号质量过滤、市场证据分配、执行前校验、仓位生命周期管理，再把结果写入账本和 UI。
 
-核心能力：
+这个项目重点解决三个问题：
 
-- 追踪事件前短窗口进场、单向集中押注、新钱包/低历史钱包、异常仓位、多地址协同等内幕钱结构。
-- 使用 V16 score / tier / edge 机制判断是否值得入场。
-- 使用 Market Evidence Allocator 根据市场历史表现动态调整仓位表达。
-- 支持 dry-run 模拟盘和 live 实盘两套运行模式。
-- 提供持仓、历史平仓、账户权益、PnL、系统状态和交易设置 UI。
-- 内置执行控制层，处理可交易性检查、经济最小单、幂等执行、状态恢复和账户事实同步。
-- 支持 systemd 定时任务、缓存维护、日志清理和账户 truth 快照。
+- **谁在动？** 识别事件前短窗口进场、单向集中押注、新钱包/低历史钱包、异常仓位、多地址协同、共享资金源或出金口等结构。
+- **值不值得跟？** 通过 V16 score / tier / edge 判断信号是否有交易价值。
+- **交易后是否可解释？** 每一笔交易都进入 intent、持仓、平仓、账户 truth 和 UI 闭环，方便复盘和审计。
 
-模拟盘曾跑出一段非常漂亮的曲线：`$10,000 → $28,063`，总收益 `+180.63%`，已实现 PnL `+$18,063`。这不是用来承诺收益，而是说明系统的闭环能力确实跑通过，并且能在特定市场阶段捕捉到高弹性的资金流机会。
-
----
+模拟盘曾跑出 `$10,000 → $28,063`，总收益率 `+180.63%`，已实现 PnL `+$18,063`。这不是收益承诺，但足够说明系统在特定市场阶段具备捕捉高弹性资金流机会的能力。
 
 ## English
 
-**Polymarket Insider Money Tracker** is an automated research and execution system for detecting suspicious Polymarket flow and possible insider-style positioning.
+**Polymarket Insider Money Tracker** is an automated research and execution system for suspicious Polymarket flow and insider-style positioning.
 
-It is not just a wallet watcher. It is a full event-driven trading pipeline: ingest market and on-chain activity, score suspicious flow, filter it through V16 quality gates, allocate capital by market evidence, execute through a controlled intent pipeline, manage the full position lifecycle, and publish account/ledger state to a dashboard.
+It is not just a wallet watcher. It is a full event-driven pipeline: ingest market and on-chain activity, score suspicious flow, filter it through V16 quality gates, allocate capital by market evidence, execute through an intent pipeline, manage position lifecycle state, and publish account/ledger truth to a dashboard.
 
-Key capabilities:
+The system is built around three practical questions:
 
-- Detects short-window pre-event entries, one-sided concentration, new/low-history wallets, unusually large sizing, shared funding/exit patterns, and multi-wallet coordination.
-- Uses V16 score / tier / edge logic to decide whether a signal is tradable.
-- Uses a Market Evidence Allocator to scale exposure based on observed market-category performance.
-- Supports both dry-run simulation and live trading modes.
-- Provides dashboard views for positions, closed trades, account equity, PnL, system health, and trading settings.
-- Includes an execution control plane for actionability checks, economic order gates, idempotent intent execution, recovery, and account truth projection.
-- Ships with systemd timers, cache maintenance, log cleanup, and account-truth publishing.
+- **Who is moving?** Detect short-window pre-event entries, one-sided concentration, new or low-history wallets, unusually large sizing, multi-wallet coordination, and shared funding or exit patterns.
+- **Is it worth following?** Use V16 score / tier / edge logic to decide whether a signal is tradable.
+- **Can it be audited later?** Keep intent, position, close, account-truth, and dashboard state connected end to end.
 
-One dry-run snapshot reached `$28,063` from a `$10,000` starting balance: `+180.63%` total return and `+$18,063` realized PnL. This is not a live-profit guarantee; it is evidence that the research loop, simulation ledger, and execution workflow can operate end to end.
-
----
+One dry-run snapshot reached `$28,063` from a `$10,000` starting balance: `+180.63%` total return and `+$18,063` realized PnL. This is not live-profit proof, but it demonstrates that the full trading workflow can operate as a complete system.
 
 ## 日本語
 
-**Polymarket Insider Money Tracker** は、Polymarket 上の不自然な資金フローやインサイダー的なポジション形成を検出するための、自動化されたリサーチ・実行システムです。
+**Polymarket Insider Money Tracker** は、Polymarket 上の不自然な資金フローやインサイダー的なポジション形成を追跡するための自動化システムです。
 
-単なるウォレット監視ツールではありません。マーケットデータとオンチェーン取引を取り込み、疑わしいフローをスコアリングし、V16 の品質フィルターで選別し、マーケット証拠に基づいてポジションサイズを調整し、意図キューを通じて実行し、ポジションのライフサイクルを管理し、結果を台帳とダッシュボードに反映します。
+単なるウォレット監視ツールではありません。市場データとオンチェーン取引を取り込み、疑わしいフローをスコアリングし、V16 の品質フィルターで選別し、マーケット証拠に基づいて資金配分を行い、意図キューを通じて実行し、ポジションのライフサイクルと口座 truth をダッシュボードに反映します。
 
-主な機能：
+このシステムは次の三つの問いを中心に設計されています。
 
-- イベント直前の短時間エントリー、一方向への集中、低履歴ウォレット、大きすぎるポジション、資金源/出金先の共有、複数ウォレットの協調行動を検出。
-- V16 の score / tier / edge ロジックでエントリー可否を判断。
-- Market Evidence Allocator により、市場カテゴリごとの実績に応じてポジションサイズを調整。
-- dry-run シミュレーションと live 実行の両モードをサポート。
-- ポジション、決済履歴、口座資産、PnL、システム状態、取引設定を UI で確認可能。
-- 取引可能性チェック、最小経済注文、冪等実行、状態復旧、アカウント truth 投影を含む実行制御レイヤーを搭載。
+- **誰が動いているのか？** イベント直前の短時間エントリー、一方向への集中、低履歴ウォレット、大きすぎるポジション、複数ウォレットの協調、資金源や出金先の共有を検出します。
+- **追随する価値があるのか？** V16 の score / tier / edge ロジックで、取引可能なシグナルかどうかを判断します。
+- **後から検証できるのか？** intent、ポジション、決済、口座 truth、ダッシュボードを一つの流れとして保持します。
 
-dry-run のあるスナップショットでは、初期資金 `$10,000` から `$28,063` まで増加し、総収益率は `+180.63%`、実現 PnL は `+$18,063` でした。これはライブ取引の利益保証ではありませんが、シグナル検出から台帳・UI までの完全なループが機能することを示しています。
+dry-run のスナップショットでは、初期資金 `$10,000` から `$28,063` まで増加し、総収益率は `+180.63%`、実現 PnL は `+$18,063` でした。ライブ取引の利益保証ではありませんが、シグナル検出から台帳・UI までの完全なループが機能することを示しています。
 
 ---
 
-## Project Layout
+## Architecture
 
-Use a generic deployment root such as:
-
-```bash
-<project-root>
-# example: /srv/polymarket-insider-tracker
+```text
+Data ingestion
+  -> insider signal scoring
+  -> V16 decision layer
+  -> market evidence allocation
+  -> trade intent queue
+  -> execution control plane
+  -> position lifecycle
+  -> account truth + dashboard
 ```
 
-Important paths:
+Key directories:
 
 ```text
 src/                 Core runtime, dashboard, executor, lifecycle, account truth
-scheme_d/src/        Event-driven scanner/scorer/decision/intent execution chain
+scheme_d/src/        Scanner, scorer, decision, allocator, intent execution
 dashboard/           Web UI assets
 ops/systemd/         Linux service and timer templates
 scripts/             Runtime helpers
@@ -105,9 +118,12 @@ docs/                Architecture and workflow notes
 env.example          Safe environment template without secrets
 ```
 
-Do not commit runtime data, ledgers, SQLite caches, wallet credentials, API keys, RPC keys, or machine-specific IP addresses.
+Use a generic deployment root:
 
----
+```bash
+<project-root>
+# example: /srv/polymarket-insider-tracker
+```
 
 ## Quick Start
 
@@ -133,12 +149,8 @@ python src/main.py --mode health-check
 python -m compileall -q src scheme_d/src
 ```
 
-For live trading, configure secrets only in your private runtime environment file. Start with `POLYMARKET_DRY_RUN=1`, validate the full loop, then enable live mode only after wallet, CLOB, RPC, and order execution checks pass.
-
----
-
 ## Safety
 
-This repository is published without private runtime data. See [SECURITY.md](SECURITY.md).
+This public repository intentionally excludes runtime ledgers, SQLite caches, API keys, wallet credentials, RPC keys, private IP addresses, and machine-specific configuration.
 
-Live trading is risky. Dry-run performance can overstate real-world results because live execution has slippage, fill uncertainty, latency, market closure risk, and account synchronization edge cases.
+Live trading is risky. Dry-run performance can overstate real-world results because live execution has slippage, fill uncertainty, latency, market closure risk, and account synchronization edge cases. See [SECURITY.md](SECURITY.md).
