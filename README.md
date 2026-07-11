@@ -43,7 +43,7 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 | `maker_gate.py` | Maker 专用 fail-closed 实盘闸门与资金预算 |
 | `maker_admission.py` | Shadow 前向收益、置信下界与回撤准入 |
 | `market_universe.py` | Gamma API 市场发现（带重试 + 超时保护） |
-| `venues.py` | ShadowVenue（模拟）/ PyClobVenue（实盘 GTC POST_ONLY） |
+| `venues.py` | Shadow 下单适配 / PyClobVenue（实盘 GTC POST_ONLY） |
 | `client_builder.py` | py-clob-client 认证客户端构建 |
 | `accounting.py` | 不可变双重记账（hash 链 + 密封触发器） |
 | `dashboard_api.py` | Dashboard API server（读取 trading-core-v2 SQLite） |
@@ -56,7 +56,8 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 - `shadow / live` 永久隔离，不允许样本不足时跨模式回退。
 - PnL 只能由 Fill、费用、返利和实时库存估值派生；Shadow Fill 明确标记其队列模型版本。
 - Live 必须同时满足：`mode=live`、全局开关、Maker 专用开关、有效 Maker Admission、完整新鲜数据水位、认证用户频道、最新账户真值、无未解释差异、短时数据库 arm。
-- POST_ONLY 确保做市单永远不会意外吃单——穿越中间价时订单被拒绝而非变成 taker 单。
+- POST_ONLY 确保做市单不会意外吃单——会穿越对手最优价时订单被拒绝而非变成 taker 单。
+- POST_ONLY 只保证订单身份，不保证成交、价差收入或盈利；库存重估、逆向选择、费用和排队失败仍可能令净 PnL 为负。
 - Reconciliation break 不可删除或覆盖；只有时间更晚且状态为 OK 的快照可作为解决证据。
 
 ## 快速开始
@@ -114,6 +115,8 @@ python -m trading_core.dashboard_api
 ## 实盘边界
 
 系统无法保证盈利，也不会声称任何 shadow 结果证明未来收益。做市策略的 edge 来自提供流动性获得的价格补偿，但库存风险可能导致净 PnL 为负。
+
+截至 `maker-production-r19` 的已验证生产状态：系统已经具备可长期收集真实行情与保守 Shadow Fill 证据的生产能力，但尚未取得盈利准入。当前 Admission 为失败状态（样本期和 Fill 数不足，尚无可验证净 PnL）；历史导入的可赎回持仓仍使系统审计以 `unlinked_positions` fail-closed。因而当前结论是“可投产运行 Shadow”，不是“可投真实资金 Live”。
 
 Live arm 只是一把短时操作钥匙，不会绕过准入门。首次 Live 之前还必须启动 `maker-user-stream`，并显式设置 `POLYMARKET_CORE_MAKER_LIVE_READY=1`：
 

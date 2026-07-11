@@ -8,9 +8,9 @@
 
 ## 1. 系统定位
 
-本系统是一个 Polymarket CLOB 做市系统。它不预测价格方向，而是通过双边挂 POST_ONLY 限价单赚取 spread。
+本系统是一个 Polymarket CLOB 做市系统。它不把方向预测作为主要收益来源，而是通过双边 POST_ONLY 限价单争取价差补偿、返利和流动性奖励。
 
-核心假设：做市的 edge 不来自"比市场更准"，而是来自提供流动性获得的价格补偿。做市商在 bid 和 ask 两侧挂限价单，每被吃一次就赚半个 spread。风险是库存风险——可能在错误方向积累仓位。
+核心假设：潜在 edge 来自提供流动性获得的价格补偿，而不是“挂单必赚”。单边成交只会改变现金与库存；只有后续反向成交或结算、扣除费用并按真实价格重估后，才知道是否产生净收益。排队、逆向选择和库存风险都可能使 PnL 为负。
 
 ---
 
@@ -44,10 +44,10 @@ ask_price = reservation_price + half_spread
 
 每个周期：
 1. 读取目标 token 列表（从 active-token-ids.txt）
-2. 通过 REST API 拉取盘口快照（60s 间隔，用于初始化和校正）
-3. 对每个 token，读取 LiveOrderBookManager 中的实时盘口
+2. 从持久化的近期 WebSocket 事件恢复盘口；仅对缺失盘口使用 REST fallback
+3. 对每个 token，读取 LiveOrderBookManager 中的实时盘口并校验新鲜度
 4. 计算 Avellaneda-Stoikov 报价
-5. 撤销旧挂单，提交新 POST_ONLY 限价单
+5. 报价不变时保留原单和队列位置；价格或风险改变时才撤旧并提交新 POST_ONLY 限价单
 6. 将状态写入 `data/runtime/maker-state.json`（供 Dashboard 读取）
 
 ### 2.3 实时盘口维护
@@ -128,8 +128,8 @@ PROPOSED → RISK_RESERVED → PREFLIGHT_OK → SUBMITTING
 ### 5.3 POST_ONLY 保证
 
 所有做市订单使用 `post_only=True`：
-- 如果挂单价会穿过中间价（变成 taker 单），订单被拒绝。
-- 确保做市商永远是 maker（赚 spread）而非 taker（付 spread）。
+- 如果挂单价会穿越对手最优价（变成 taker 单），订单被拒绝。
+- 确保被交易所接受的订单保持 maker 身份，而不是意外成为 taker；这不保证订单会成交，更不保证最终盈利。
 
 ---
 
@@ -170,6 +170,7 @@ PROPOSED → RISK_RESERVED → PREFLIGHT_OK → SUBMITTING
 | polymarket-trading-core-clob | 常驻 | CLOB WebSocket 盘口流 |
 | polymarket-smart-money-dashboard | 常驻 | Dashboard API server |
 | polymarket-trading-core-maker | 常驻（已启用） | 做市 worker（shadow 生产模式） |
+| polymarket-trading-core-maker-user | 常驻（Shadow 停用） | Live 认证 CONFIRMED Fill 用户流 |
 
 ### 7.2 定时器
 
@@ -180,6 +181,7 @@ PROPOSED → RISK_RESERVED → PREFLIGHT_OK → SUBMITTING
 | polymarket-trading-core-account | 每 5 分钟 | 账户真值同步 |
 | polymarket-trading-core-audit | 每 5 分钟 | 系统审计 |
 | polymarket-trading-core-universe | 每 15 分钟 | 市场宇宙刷新 |
+| polymarket-trading-core-maker-admission | 每天 | 发布 Maker 前向统计准入 |
 | polymarket-smart-money-onchain-indexer | 每 3 分钟 | Polygon OrderFilled 索引 |
 | polymarket-smart-money-account-truth | 每 5 分钟 | 账户真值发布 |
 | polymarket-smart-money-log-cleanup | 每天 | 日志清理 |
@@ -213,7 +215,7 @@ POLYMARKET_CORE_MAKER_MIN_SPREAD=0.02 # 最小 spread（2 分钱）
 POLYMARKET_CORE_MAKER_MAX_SPREAD=0.15 # 最大 spread
 POLYMARKET_CORE_MAKER_ORDER_SIZE_USDC=5.0  # 单笔挂单金额
 POLYMARKET_CORE_MAKER_MAX_INVENTORY_USDC=50.0  # 最大库存
-POLYMARKET_CORE_MAKER_REQUOTE_SECONDS=30  # 重新报价间隔
+POLYMARKET_CORE_MAKER_REQUOTE_SECONDS=5   # 循环检查间隔；不变报价不会撤单
 POLYMARKET_CORE_MAKER_MIN_MARKETS=3  # 最少做市市场数
 POLYMARKET_CORE_MAKER_MAX_MARKETS=20 # 最多做市市场数
 ```
@@ -235,3 +237,12 @@ python scripts/trading_core.py market-make-once
 # Dashboard API 测试
 curl http://localhost:8787/api/overview
 ```
+
+## 10. r19 当前结论
+
+- 生产运行：CLOB、Dashboard、Maker Shadow 正常常驻，Maker Admission 定时器已启用；认证 Maker User Stream 在 Shadow 阶段按设计停用。
+- Shadow 行为：使用真实公开成交、下单时队列前置量和严格价格穿透规则生成 `trade-through-queue-v1` Fill；不是“挂单即成交”。
+- 性能与稳定性：近期 WebSocket 事件可用于冷重启恢复；REST 仅补缺失盘口；稳定报价保留队列位置。实测稳态循环约 `0.23s`，默认每 `5s` 发起下一次检查。
+- 安全状态：Live 开关关闭，真实 Maker 订单、有效 arm、`ACK_UNKNOWN` 均为零；风险预算不超过 `100 USDC`。
+- 当前阻断：Maker Admission 尚无足够的 28 天/500 Fill 前向样本，也没有正净 PnL 与正的单侧 95% 日 PnL 置信下界；历史导入的 33 个可赎回持仓仍触发 `unlinked_positions`。
+- 直接判断：r19 已是可长期运行的 Shadow 生产系统，但尚无证据称其“真正能赚钱”，也不允许直接切换 Live。

@@ -9,7 +9,8 @@
 6. Initialize the core database: `scripts/run_trading_core.sh init`.
 7. Install systemd units from `ops/systemd`, run `systemctl daemon-reload`, enable timers/services.
 8. Verify: `curl http://HOST:8787/api/overview` should return JSON with `mode: shadow`.
-9. Run tests: `python -m unittest discover -s src/tests` (92 tests should pass).
-10. For live market making, run shadow validation for 4-12 weeks first, confirm PnL > 0, then enable `polymarket-trading-core-maker.service` and configure live credentials.
+9. Run tests: `python -m unittest discover -s src/tests -v` (98 tests should pass for r19).
+10. Enable the Maker service in `shadow` together with `polymarket-trading-core-maker-admission.timer`; do not enable the authenticated Maker User Stream in Shadow.
+11. Live is a separate tiny-canary stage. It requires at least 28 days and 500 conservative Shadow fills, positive net MTM PnL, a positive one-sided 95% daily-PnL lower bound, acceptable drawdown, a clean audit/account truth, fresh public and authenticated user streams, all Live flags, and an unexpired capped arm. Never switch Live merely because services and tests pass.
 
 See `docs/主机部署与使用说明.md` for the full deployment guide.

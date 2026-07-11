@@ -17,7 +17,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - Scheduling uses `systemd` timers + long-running services
 - Unified entrypoint: `scripts/run_trading_core.sh <mode>`
 - Dashboard entrypoint: `scripts/run_trading_core.sh dashboard`
-- Default mode: `shadow` (ShadowVenue simulates quotes, no real orders)
+- Default mode: `shadow` (real public books/trades, persistent simulated orders and conservative queue-based fills; no exchange orders)
 
 ## Active services
 
@@ -70,7 +70,10 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - Stable Shadow quotes retain queue priority; verified active risk is below the configured 100 USDC cap.
 - Live maker orders, active arms, and `ACK_UNKNOWN` maker orders are all zero.
 - Maker Admission is fail-closed until at least 28 days, 500 fills, positive net PnL, positive daily-PnL lower confidence bound, and acceptable drawdown.
-- System audit currently blocks Live on the imported historical redeemable positions. Redemption is a separate real-money operation and was not executed during deployment.
+- System audit currently blocks Live on 33 imported historical redeemable positions (`unlinked_positions`). Redemption is a separate real-money operation and was not executed during deployment.
+- The verified snapshot had 19 resting Shadow orders and approximately 95.019 USDC active risk under the 100 USDC cap; these counts are observations, not fixed configuration or profitability evidence.
+- A steady Maker cycle was observed at approximately 0.23 seconds. The configured 5-second interval controls when the next check begins; unchanged quotes are retained rather than canceled and recreated.
+- Pre-r19 database backup: `/srv/polymarket-insider-tracker/shared/backups/trading-core-v2-pre-r19.sqlite3`.
 
 ## CLI commands
 

@@ -30,7 +30,10 @@
 
 | 模块 | 职责 |
 |---|---|
-| `venues.py` | ShadowVenue（模拟）/ PyClobVenue（GTC POST_ONLY 限价单 + 撤单） |
+| `venues.py` | Shadow 下单适配 / PyClobVenue（GTC POST_ONLY 限价单 + 撤单） |
+| `maker_store.py` | 持久化订单事件、不可变 Fill、库存与 MTM PnL 投影 |
+| `maker_user_stream.py` | Live 认证用户流；只接纳 CONFIRMED 成交 |
+| `maker_gate.py` | Maker 专用 fail-closed 风险与实盘门 |
 | `execution.py` | 意图状态机（PROPOSED → ... → RESTING → FILLED → RECONCILED） |
 | `client_builder.py` | py-clob-client 认证客户端构建 |
 | `risk.py` | 组合风险服务 |
@@ -60,7 +63,7 @@ Gamma API ──────→ ActiveMarketUniverse ──→ token list ──
 Polygon OrderFilled ──→ onchain-cache bridge ──→ canonical_event
                                                            ↓
                                                     POST_ONLY 限价单
-                                                    (ShadowVenue / PyClobVenue)
+                                              (Shadow queue model / PyClobVenue)
                                                            ↓
                                                     AccountingLedger
                                                     (不可变双重账本)
@@ -78,18 +81,18 @@ Polygon OrderFilled ──→ onchain-cache bridge ──→ canonical_event
 
 旧链（Scheme D + V16 + insider_analyzer）的 dry-run 结果为 -13.44% ROI（100 笔交易，统计显著为负）。"跟随聪明钱"策略在 Polymarket 上已被证伪——链上 OrderFilled 数据不包含额外信息量。
 
-做市策略的 edge 来自提供流动性获得的价格补偿，不需要预测价格方向。冷启动时模型默认返回市场中间价，但作为 maker（挂单在 mid 附近），edge = 0 而非 -spread/2（taker 的数学必然）。
+做市策略争取的 edge 来自提供流动性的价格补偿，而不是必须预测方向。它仍暴露于排队、逆向选择、费用与库存重估风险；冷启动能生成报价不等于冷启动已有可验证 edge。
 
 ### 为什么用 Avellaneda-Stoikov
 
-- 解析解，不需要训练数据，冷启动即可运行
+- 解析解，不需要训练数据即可生成初始报价；盈利能力仍必须用前向数据验证
 - 参数（gamma / sigma / k）有物理含义，可用简单统计估算
 - 库存自动偏移：库存越多，报价越偏向卖出方向
 - 代码量小（~165 行），易于验证和维护
 
 ### 为什么 POST_ONLY
 
-确保做市单永远不会意外吃单。如果挂单价穿过中间价（变成 taker 单），订单被拒绝。这保证了做市商永远是 maker（赚 spread）而非 taker（付 spread）。py_clob_client 0.34.6 已支持 `post_order(order, OrderType.GTC, post_only=True)`。
+确保做市单不会意外吃单。如果挂单价会穿越对手最优价（变成 taker 单），订单应被拒绝。它只保证 maker 身份，不保证成交或盈利。py_clob_client 0.34.6 支持 `post_order(order, OrderType.GTC, post_only=True)`。
 
 ### 为什么新建 maker_worker.py 而非改 pipeline.py
 
@@ -100,7 +103,8 @@ pipeline.py 为方向性交易设计（候选事件 → 特征 → 模型 → si
 - `config.py`：CoreConfig dataclass，所有参数从环境变量加载
 - 做市参数：gamma / min_spread / max_spread / order_size / max_inventory / requote_interval
 - 风控参数：max_single_risk_pct / max_event_risk_pct / max_total_open_risk_pct
-- 准入参数：min_shadow_positions (300) / min_shadow_days (84) / min_profit_factor_lcb (1.10)
+- Maker 准入参数：min_admission_fills (500) / min_admission_days (28) / max_drawdown_usdc (25)
+- 收益门：净 MTM PnL > 0，且单侧 95% 日 PnL 置信下界 > 0
 
 ## 安全边界
 
@@ -108,7 +112,7 @@ pipeline.py 为方向性交易设计（候选事件 → 特征 → 模型 → si
 2. **时间防泄漏**：event_time / available_at / ingested_at / decision_at 四个时间戳
 3. **模式隔离**：shadow / live 永久隔离，不允许跨模式回退
 4. **PnL 只能从事实派生**：Fill / fee / cash flow / redeem，不允许估计
-5. **Live 多重门**：mode=live + 静态开关 + admission + 数据水位 + 账户真值 + 无未解释差异 + 数据库 arm
+5. **Live 多重门**：mode=live + 全局/Maker 静态开关 + admission + 数据水位 + 认证用户流 + 账户真值 + 无未解释差异 + 数据库 arm
 6. **POST_ONLY 保证**：做市单永远不会变成 taker 单
 7. **对账 append-only**：break 不可删除或覆盖，只有更新的 OK 快照可解决
 
@@ -118,3 +122,9 @@ pipeline.py 为方向性交易设计（候选事件 → 特征 → 模型 → si
 - 旧链服务（reconciler / sentinel / global-trades-refresh）已停止 + 禁用
 - `src/` 中的旧文件（fetcher.py / trade_executor.py / insider_analyzer.py 等）保留但不再被新系统调用
 - Dashboard 已完全重写，不再引用旧链数据源
+
+## r19 审查结论
+
+`maker-production-r19` 已闭合“真实市场目录/盘口/公开成交 → 持久化 Shadow 订单 → 保守队列 Fill → 库存与净 MTM PnL → 统计准入 → Live fail-closed”的主链。稳定报价不会周期性全撤，冷重启可从近期 WS 事件恢复，缺失盘口才回退 REST。
+
+当前系统适合正式运行 Shadow 以积累盈利证据，但尚不具备 Live 准入：Admission 尚无足够样本或正收益证据，且 33 个历史导入可赎回持仓仍触发 `unlinked_positions` 审计失败。该状态是安全阻断，不是可绕过的部署故障。
