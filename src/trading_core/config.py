@@ -58,6 +58,28 @@ class CoreConfig:
     max_censored_ratio: float = 0.01
     max_reconciliation_abs_usdc: float = 0.10
     max_reconciliation_relative: float = 0.001
+    maker_gamma: float = 0.1
+    maker_min_spread: float = 0.01
+    maker_max_spread: float = 0.15
+    maker_order_size_usdc: float = 5.0
+    maker_max_inventory_usdc: float = 50.0
+    maker_requote_interval_seconds: int = 5
+    maker_min_markets: int = 3
+    maker_max_markets: int = 20
+    maker_min_market_liquidity_usdc: float = 10000.0
+    maker_min_time_to_resolution_seconds: int = 86400
+    maker_strategy_version: str = "maker-as-v2"
+    maker_market_catalog_path: str = "data/runtime/active-markets.json"
+    maker_book_stale_seconds: int = 90
+    maker_event_poll_seconds: float = 1.0
+    maker_min_book_depth_usdc: float = 100.0
+    maker_max_total_exposure_usdc: float = 100.0
+    maker_shadow_queue_fraction: float = 1.0
+    maker_min_admission_fills: int = 500
+    maker_min_admission_days: int = 28
+    maker_max_drawdown_usdc: float = 25.0
+    maker_min_probability: float = 0.05
+    maker_require_ws: bool = True
 
     @classmethod
     def from_env(cls) -> "CoreConfig":
@@ -90,6 +112,30 @@ class CoreConfig:
             max_censored_ratio=_float("POLYMARKET_CORE_MAX_CENSORED_RATIO", 0.01),
             max_reconciliation_abs_usdc=_float("POLYMARKET_CORE_MAX_RECONCILIATION_USDC", 0.10),
             max_reconciliation_relative=_float("POLYMARKET_CORE_MAX_RECONCILIATION_REL", 0.001),
+            maker_gamma=_float("POLYMARKET_CORE_MAKER_GAMMA", 0.1),
+            maker_min_spread=_float("POLYMARKET_CORE_MAKER_MIN_SPREAD", 0.01),
+            maker_max_spread=_float("POLYMARKET_CORE_MAKER_MAX_SPREAD", 0.15),
+            maker_order_size_usdc=_float("POLYMARKET_CORE_MAKER_ORDER_SIZE_USDC", 5.0),
+            maker_max_inventory_usdc=_float("POLYMARKET_CORE_MAKER_MAX_INVENTORY_USDC", 50.0),
+            maker_requote_interval_seconds=_int("POLYMARKET_CORE_MAKER_REQUOTE_SECONDS", 5),
+            maker_min_markets=_int("POLYMARKET_CORE_MAKER_MIN_MARKETS", 3),
+            maker_max_markets=_int("POLYMARKET_CORE_MAKER_MAX_MARKETS", 20),
+            maker_min_market_liquidity_usdc=_float("POLYMARKET_CORE_MAKER_MIN_LIQUIDITY", 10000.0),
+            maker_min_time_to_resolution_seconds=_int("POLYMARKET_CORE_MAKER_MIN_TTR_SECONDS", 86400),
+            maker_strategy_version=os.getenv("POLYMARKET_CORE_MAKER_STRATEGY_VERSION", "maker-as-v2"),
+            maker_market_catalog_path=os.getenv(
+                "POLYMARKET_CORE_MARKET_CATALOG", "data/runtime/active-markets.json"
+            ),
+            maker_book_stale_seconds=_int("POLYMARKET_CORE_MAKER_BOOK_STALE_SECONDS", 90),
+            maker_event_poll_seconds=_float("POLYMARKET_CORE_MAKER_EVENT_POLL_SECONDS", 1.0),
+            maker_min_book_depth_usdc=_float("POLYMARKET_CORE_MAKER_MIN_DEPTH_USDC", 100.0),
+            maker_max_total_exposure_usdc=_float("POLYMARKET_CORE_MAKER_MAX_TOTAL_EXPOSURE_USDC", 100.0),
+            maker_shadow_queue_fraction=_float("POLYMARKET_CORE_MAKER_SHADOW_QUEUE_FRACTION", 1.0),
+            maker_min_admission_fills=_int("POLYMARKET_CORE_MAKER_MIN_ADMISSION_FILLS", 500),
+            maker_min_admission_days=_int("POLYMARKET_CORE_MAKER_MIN_ADMISSION_DAYS", 28),
+            maker_max_drawdown_usdc=_float("POLYMARKET_CORE_MAKER_MAX_DRAWDOWN_USDC", 25.0),
+            maker_min_probability=_float("POLYMARKET_CORE_MAKER_MIN_PROBABILITY", 0.05),
+            maker_require_ws=_bool("POLYMARKET_CORE_MAKER_REQUIRE_WS", True),
         )
         config.validate()
         return config
@@ -116,3 +162,13 @@ class CoreConfig:
             raise ContractError("edge probability threshold must be in (0.5, 1)")
         if self.research_ticket_usdc <= 0 or self.clob_min_order_usdc <= 0:
             raise ContractError("ticket and exchange minimum must be positive")
+        if self.maker_min_spread <= 0 or self.maker_max_spread < self.maker_min_spread:
+            raise ContractError("maker spread bounds are invalid")
+        if self.maker_requote_interval_seconds <= 0 or self.maker_book_stale_seconds <= 0:
+            raise ContractError("maker timing must be positive")
+        if not 0 <= self.maker_shadow_queue_fraction <= 5:
+            raise ContractError("maker shadow queue fraction must be within [0,5]")
+        if self.maker_max_total_exposure_usdc < self.maker_max_inventory_usdc:
+            raise ContractError("maker total exposure must cover per-token inventory")
+        if not 0 < self.maker_min_probability < 0.5:
+            raise ContractError("maker minimum probability must be within (0,0.5)")

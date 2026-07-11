@@ -167,6 +167,79 @@ def command_resolve_break(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_import_external_positions(args: argparse.Namespace) -> int:
+    from .accounting import (
+        AccountingLedger,
+        CASH_ACCOUNT,
+        EXTERNAL_CAPITAL_ACCOUNT,
+        POSITION_COST_PREFIX,
+    )
+    from .contracts import ExecutionMode, LedgerLine
+    from .event_store import EventStore
+
+    db = _database(args.db)
+    ledger = AccountingLedger(db, migrate=False)
+    conn = db.connect()
+    try:
+        positions = conn.execute(
+            """SELECT root_position_id, token_id, cost_basis_usdc, shares
+               FROM root_position
+               WHERE strategy_version='external_unlinked'
+               AND cost_basis_usdc > 0"""
+        ).fetchall()
+        snapshot = conn.execute(
+            "SELECT cash_usdc, observed_at FROM account_snapshot ORDER BY observed_at DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if not positions and not snapshot:
+        print(json.dumps({"imported": 0, "reason": "no external positions or snapshots found"}, indent=2))
+        return 0
+
+    imported = 0
+    occurred_at = utc_now()
+    mode = ExecutionMode.LIVE
+
+    for pos in positions:
+        cost = float(pos["cost_basis_usdc"])
+        token_id = str(pos["token_id"])
+        position_account = POSITION_COST_PREFIX + token_id
+        external_ref = f"external_import:{pos['root_position_id']}"
+        lines = [
+            LedgerLine(position_account, token_id, debit=cost, valuation_usdc=cost, memo="external position import"),
+            LedgerLine(EXTERNAL_CAPITAL_ACCOUNT, "USDC", credit=cost, valuation_usdc=cost, memo="external capital adoption"),
+        ]
+        ledger.post_batch(
+            external_ref=external_ref,
+            event_type="EXTERNAL_POSITION_IMPORT",
+            occurred_at=occurred_at,
+            mode=mode,
+            lines=lines,
+            root_position_id=str(pos["root_position_id"]),
+        )
+        imported += 1
+
+    if snapshot and float(snapshot["cash_usdc"]) > 0:
+        cash = float(snapshot["cash_usdc"])
+        external_ref = "external_import:cash_balance"
+        lines = [
+            LedgerLine(CASH_ACCOUNT, "USDC", debit=cash, valuation_usdc=cash, memo="external cash adoption"),
+            LedgerLine(EXTERNAL_CAPITAL_ACCOUNT, "USDC", credit=cash, valuation_usdc=cash, memo="external capital adoption"),
+        ]
+        ledger.post_batch(
+            external_ref=external_ref,
+            event_type="EXTERNAL_CASH_IMPORT",
+            occurred_at=occurred_at,
+            mode=mode,
+            lines=lines,
+        )
+        imported += 1
+
+    print(json.dumps({"imported": imported, "positions": len(positions)}, indent=2))
+    return 0
+
+
 def command_sync_account(args: argparse.Namespace) -> int:
     from .account_sync import OfficialAccountSync
     from .accounting import AccountingLedger
@@ -283,6 +356,79 @@ def command_refresh_universe(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_market_make_once(args: argparse.Namespace) -> int:
+    from .book_builder import LiveOrderBookManager
+    from .maker_worker import MarketMakerWorker, build_venue
+
+    config = CoreConfig.from_env()
+    db = _database(args.db)
+    venue = build_venue(config)
+    worker = MarketMakerWorker(
+        config,
+        venue,
+        db=db,
+        book_manager=LiveOrderBookManager(),
+        token_file=args.token_file,
+        catalog_file=args.catalog_file,
+        state_file=args.state_file,
+    )
+    result = worker.run_once()
+    worker._write_state(result)
+    print(json.dumps({
+        "timestamp": result.timestamp,
+        "tokens_evaluated": result.tokens_evaluated,
+        "orders_submitted": result.orders_submitted,
+        "orders_canceled": result.orders_canceled,
+        "resting_count": result.resting_count,
+        "errors": result.errors,
+        "inventory_total_usdc": result.inventory_total_usdc,
+        "details": result.details,
+    }, indent=2, ensure_ascii=False))
+    return 0 if not result.errors else 2
+
+
+def command_market_make(args: argparse.Namespace) -> int:
+    import time
+    from .book_builder import LiveOrderBookManager
+    from .maker_worker import MarketMakerWorker, build_venue
+
+    config = CoreConfig.from_env()
+    db = _database(args.db)
+    venue = build_venue(config)
+    worker = MarketMakerWorker(
+        config,
+        venue,
+        db=db,
+        book_manager=LiveOrderBookManager(),
+        token_file=args.token_file,
+        catalog_file=args.catalog_file,
+        state_file=args.state_file,
+    )
+    interval = args.interval or config.maker_requote_interval_seconds
+    print(json.dumps({"status": "starting", "interval_seconds": interval, "mode": config.mode.value}, indent=2))
+    worker.run_loop(interval_seconds=interval)
+    return 0
+
+
+def command_maker_admission(args: argparse.Namespace) -> int:
+    from .maker_admission import MakerAdmissionService
+
+    config = CoreConfig.from_env()
+    result = MakerAdmissionService(_database(args.db), config).run()
+    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+    return 0 if result["passed"] else 2
+
+
+def command_maker_user_stream(args: argparse.Namespace) -> int:
+    from .maker_user_stream import MakerUserStream
+
+    config = CoreConfig.from_env()
+    if config.mode is not ExecutionMode.LIVE:
+        raise SystemExit("maker-user-stream only runs in live mode")
+    asyncio.run(MakerUserStream(_database(args.db), config.maker_market_catalog_path).run())
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Evidence-gated Polymarket trading core")
     result.add_argument("--db", help="override POLYMARKET_CORE_DB")
@@ -317,6 +463,11 @@ def parser() -> argparse.ArgumentParser:
     resolve_break.add_argument("--snapshot-id", required=True)
     resolve_break.add_argument("--explanation", required=True)
     resolve_break.set_defaults(func=command_resolve_break)
+    import_external = subcommands.add_parser(
+        "import-external-positions",
+        help="adopt external_unlinked positions and cash into the ledger to resolve reconciliation breaks",
+    )
+    import_external.set_defaults(func=command_import_external_positions)
     sync_account = subcommands.add_parser("sync-account", help="fully paginate official activity and account truth")
     sync_account.add_argument("--address")
     sync_account.set_defaults(func=command_sync_account)
@@ -377,6 +528,25 @@ def parser() -> argparse.ArgumentParser:
     arm.set_defaults(func=command_arm)
     revoke = subcommands.add_parser("revoke-live")
     revoke.set_defaults(func=command_revoke)
+    market_make_once = subcommands.add_parser("market-make-once", help="execute one market-maker quote cycle")
+    market_make_once.add_argument("--token-file")
+    market_make_once.add_argument("--catalog-file")
+    market_make_once.add_argument("--state-file")
+    market_make_once.set_defaults(func=command_market_make_once)
+    market_make = subcommands.add_parser("market-make", help="run the market-maker loop (blocking)")
+    market_make.add_argument("--token-file")
+    market_make.add_argument("--catalog-file")
+    market_make.add_argument("--state-file")
+    market_make.add_argument("--interval", type=int)
+    market_make.set_defaults(func=command_market_make)
+    maker_admission = subcommands.add_parser(
+        "maker-admission", help="publish a fail-closed maker shadow admission report"
+    )
+    maker_admission.set_defaults(func=command_maker_admission)
+    maker_user = subcommands.add_parser(
+        "maker-user-stream", help="ingest authenticated confirmed maker fills"
+    )
+    maker_user.set_defaults(func=command_maker_user_stream)
     return result
 
 

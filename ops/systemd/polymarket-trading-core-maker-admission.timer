@@ -1,0 +1,11 @@
+[Unit]
+Description=Evaluate maker shadow admission daily
+
+[Timer]
+OnCalendar=*-*-* 00:20:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+Unit=polymarket-trading-core-maker-admission.service
+
+[Install]
+WantedBy=timers.target

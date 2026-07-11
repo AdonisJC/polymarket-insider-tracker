@@ -351,6 +351,114 @@ MIGRATIONS: tuple[str, ...] = (
         SELECT RAISE(ABORT, 'history rebuild reports are immutable');
     END;
     """,
+    """
+    CREATE TABLE IF NOT EXISTS maker_order (
+        order_id TEXT PRIMARY KEY,
+        client_order_id TEXT NOT NULL UNIQUE,
+        exchange_order_id TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+        strategy_version TEXT NOT NULL,
+        market_id TEXT NOT NULL,
+        token_id TEXT NOT NULL,
+        complement_token_id TEXT NOT NULL DEFAULT '',
+        side TEXT NOT NULL CHECK(side IN ('BUY','SELL')),
+        price REAL NOT NULL CHECK(price > 0 AND price < 1),
+        size REAL NOT NULL CHECK(size > 0),
+        filled_size REAL NOT NULL DEFAULT 0 CHECK(filled_size >= 0),
+        queue_ahead REAL NOT NULL DEFAULT 0 CHECK(queue_ahead >= 0),
+        status TEXT NOT NULL CHECK(status IN (
+            'PENDING','RESTING','PARTIAL','FILLED','CANCEL_PENDING','CANCELED',
+            'REJECTED','ACK_UNKNOWN','EXPIRED'
+        )),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_error TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_order_active
+        ON maker_order(mode,status,token_id,created_at);
+    CREATE INDEX IF NOT EXISTS idx_maker_exchange_order
+        ON maker_order(exchange_order_id);
+
+    CREATE TABLE IF NOT EXISTS maker_order_event (
+        event_id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL REFERENCES maker_order(order_id),
+        from_status TEXT,
+        to_status TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_order_event
+        ON maker_order_event(order_id,occurred_at);
+
+    CREATE TABLE IF NOT EXISTS maker_fill (
+        fill_id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL REFERENCES maker_order(order_id),
+        exchange_trade_id TEXT NOT NULL DEFAULT '',
+        source_event_id TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+        market_id TEXT NOT NULL,
+        token_id TEXT NOT NULL,
+        side TEXT NOT NULL CHECK(side IN ('BUY','SELL')),
+        price REAL NOT NULL CHECK(price >= 0 AND price <= 1),
+        size REAL NOT NULL CHECK(size > 0),
+        fee_usdc REAL NOT NULL DEFAULT 0 CHECK(fee_usdc >= 0),
+        rebate_usdc REAL NOT NULL DEFAULT 0 CHECK(rebate_usdc >= 0),
+        occurred_at TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        UNIQUE(order_id,source_event_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_fill_time
+        ON maker_fill(mode,occurred_at,token_id);
+
+    CREATE TABLE IF NOT EXISTS maker_inventory (
+        mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+        token_id TEXT NOT NULL,
+        shares REAL NOT NULL DEFAULT 0,
+        cost_basis_usdc REAL NOT NULL DEFAULT 0,
+        realized_pnl_usdc REAL NOT NULL DEFAULT 0,
+        fee_usdc REAL NOT NULL DEFAULT 0,
+        rebate_usdc REAL NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(mode,token_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS maker_metric_snapshot (
+        snapshot_id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+        observed_at TEXT NOT NULL,
+        cash_reserved_usdc REAL NOT NULL,
+        inventory_value_usdc REAL NOT NULL,
+        realized_pnl_usdc REAL NOT NULL,
+        unrealized_pnl_usdc REAL NOT NULL,
+        fee_usdc REAL NOT NULL,
+        rebate_usdc REAL NOT NULL,
+        fill_count INTEGER NOT NULL CHECK(fill_count >= 0),
+        payload_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_metric_time
+        ON maker_metric_snapshot(mode,observed_at);
+
+    CREATE TABLE IF NOT EXISTS maker_worker_cursor (
+        worker_name TEXT PRIMARY KEY,
+        event_rowid INTEGER NOT NULL DEFAULT 0 CHECK(event_rowid >= 0),
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_maker_fill_no_update
+    BEFORE UPDATE ON maker_fill BEGIN SELECT RAISE(ABORT, 'maker fills are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_fill_no_delete
+    BEFORE DELETE ON maker_fill BEGIN SELECT RAISE(ABORT, 'maker fills are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_order_event_no_update
+    BEFORE UPDATE ON maker_order_event BEGIN SELECT RAISE(ABORT, 'maker order events are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_order_event_no_delete
+    BEFORE DELETE ON maker_order_event BEGIN SELECT RAISE(ABORT, 'maker order events are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_metric_no_update
+    BEFORE UPDATE ON maker_metric_snapshot BEGIN SELECT RAISE(ABORT, 'maker metrics are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_metric_no_delete
+    BEFORE DELETE ON maker_metric_snapshot BEGIN SELECT RAISE(ABORT, 'maker metrics are immutable'); END;
+    """,
 )
 
 

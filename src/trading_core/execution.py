@@ -241,7 +241,10 @@ INTENT_TRANSITIONS = {
     IntentStatus.RISK_RESERVED: frozenset({IntentStatus.PREFLIGHT_OK, IntentStatus.REJECTED, IntentStatus.EXPIRED}),
     IntentStatus.PREFLIGHT_OK: frozenset({IntentStatus.SUBMITTING, IntentStatus.REJECTED, IntentStatus.EXPIRED}),
     IntentStatus.SUBMITTING: frozenset(
-        {IntentStatus.ACKNOWLEDGED, IntentStatus.ACK_UNKNOWN, IntentStatus.PARTIAL, IntentStatus.FILLED, IntentStatus.REJECTED}
+        {IntentStatus.RESTING, IntentStatus.ACKNOWLEDGED, IntentStatus.ACK_UNKNOWN, IntentStatus.PARTIAL, IntentStatus.FILLED, IntentStatus.REJECTED}
+    ),
+    IntentStatus.RESTING: frozenset(
+        {IntentStatus.PARTIAL, IntentStatus.FILLED, IntentStatus.CANCELED, IntentStatus.ACK_UNKNOWN, IntentStatus.REJECTED}
     ),
     IntentStatus.ACKNOWLEDGED: frozenset(
         {IntentStatus.PARTIAL, IntentStatus.FILLED, IntentStatus.ACK_UNKNOWN, IntentStatus.CANCELED, IntentStatus.REJECTED}

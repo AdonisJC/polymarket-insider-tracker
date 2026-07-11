@@ -1,11 +1,14 @@
 # Trading Core 运行手册
 
+> 最后更新：2026-07-11
+> 当前版本：maker-production-r19（持久化订单与保守 Shadow Fill）
+
 ## 安全默认值
 
 ```bash
 POLYMARKET_CORE_MODE=shadow
 POLYMARKET_CORE_LIVE_ENABLED=0
-POLYMARKET_CORE_DB=data/trading-core.sqlite3
+POLYMARKET_CORE_DB=/srv/polymarket-insider-tracker/shared/data/trading-core/trading-core-v2.sqlite3
 ```
 
 初始化与检查：
@@ -24,9 +27,13 @@ python scripts/trading_core.py sync-account --address 0x...
 python scripts/trading_core.py sync-onchain-cache
 ```
 
-命令会完整分页 activity、positions 和 closed positions；只有空终止页才证明分页结束。官方 accounting ZIP 必须同时包含 `positions.csv` 和 `equity.csv`。
+首次导入的真实仓位没有新内核 Fill 血缘，会进入 `EXTERNAL_UNLINKED`。使用 `import-external-positions` 命令将其导入账本：
 
-首次导入的真实仓位没有新内核 Fill 血缘，会进入 `EXTERNAL_UNLINKED`，随后被置为 exit-only 或 redeemable，并阻断 live。
+```bash
+python scripts/trading_core.py import-external-positions
+```
+
+这会为每个 external_unlinked 持仓和现金余额创建对应的 ledger batch（借记 POSITION_COST / CASH，贷记 EXTERNAL_CAPITAL）。
 
 ## 抵押品资金流
 
@@ -34,52 +41,64 @@ python scripts/trading_core.py sync-onchain-cache
 python scripts/trading_core.py sync-collateral \
   --address 0x... \
   --start-block 12345678
-```
-
-只有已经独立证明 start block 位于账户第一笔 pUSD 资金变化之前，才允许增加 `--lifetime-start-confirmed`。否则历史报告会保留 `cashflow_complete=false`。
-
-```bash
 python scripts/trading_core.py rebuild-history
 ```
 
-报告会给出 BUY、SELL、REDEEM、残余库存、最低资本需求、外部净资本及当前权益。资金流不完整时不会计算终身 PnL。
-
 ## CLOB 数据流
-
-把要观察的 token ID 每行一个写入运行时文件：
 
 ```bash
 python scripts/trading_core.py stream-clob --token-file data/runtime/active-token-ids.txt
 ```
 
-订阅官方 public market channel，保存 book、book delta、last trade、best bid/ask、tick size 和 resolution。价格档变更不是成交，不会被误当资金流。
+订阅官方 public market channel，保存 BOOK_SNAPSHOT、BOOK_DELTA、BEST_BID_ASK、CLOB_TRADE 和 TICK_SIZE_CHANGE。指数退避重连（1s → 10s max）。
 
-默认 universe 是未来 7 天内、事件流动性至少 100,000 USDC、单市场流动性至少 10,000 USDC，并且正在接受订单的市场。这是明确的可交易研究边界，不是把数万低流动性 token 伪装成“覆盖更全面”。
+## 市场宇宙刷新
+
+```bash
+python scripts/trading_core.py refresh-universe
+```
+
+通过 Gamma API 分页获取活跃市场。默认筛选条件：事件流动性 >= 100000 USDC、单市场流动性 >= 10000 USDC、距结算 <= 7 天、正在接受订单的二元市场。3 次重试 + 60s 超时。
+
+## 做市
+
+### 单次报价测试
+
+```bash
+python scripts/trading_core.py market-make-once
+```
+
+执行一个完整的报价周期：加载 token → 拉取盘口 → 计算 A-S 报价 → 提交（shadow 模式模拟）→ 写 maker-state.json。
+
+### 持续做市
+
+```bash
+python scripts/trading_core.py market-make
+```
+
+阻塞式循环，默认每 5 秒（可配置 `--interval`）检查一次；报价不变时保留原单和队列优先级。
+
+### 做市参数
+
+```bash
+POLYMARKET_CORE_MAKER_GAMMA=0.1           # 风险厌恶系数
+POLYMARKET_CORE_MAKER_MIN_SPREAD=0.02     # 最小 spread（2 分钱）
+POLYMARKET_CORE_MAKER_MAX_SPREAD=0.15     # 最大 spread
+POLYMARKET_CORE_MAKER_ORDER_SIZE_USDC=5.0 # 单笔挂单金额
+POLYMARKET_CORE_MAKER_MAX_INVENTORY_USDC=50.0  # 最大库存
+POLYMARKET_CORE_MAKER_REQUOTE_SECONDS=30 # 重新报价间隔
+POLYMARKET_CORE_MAKER_MIN_MARKETS=3      # 最少做市市场数
+POLYMARKET_CORE_MAKER_MAX_MARKETS=20     # 最多做市市场数
+```
 
 ## 链上钱包热层
 
-`sync-onchain-cache` 从现有 Polygon `OrderFilled` 确认块缓存增量读取事实，
-把 maker 与 taker 归一化成方向相反、身份明确的两条事件。默认仅引入最近
-900 秒且名义金额不少于 100 USDC 的热数据；影子候选边界仍为 500 USDC。
-这避免复制 300 万条冷历史，同时保留实时聪明钱识别所需的身份和市场映射。
+`sync-onchain-cache` 从 Polygon `OrderFilled` 确认块缓存增量读取事实。默认仅引入最近 900 秒且名义金额不少于 100 USDC 的热数据。
 
 ```bash
 POLYMARKET_CACHE_DB=data/cache/polymarket_cache.sqlite \
 python scripts/trading_core.py sync-onchain-cache
 ```
-
-## 模型与准入
-
-模型工件为不可变 JSON，禁止 pickle。模型或特征变化必须生成新版本并重新开始 forward shadow。
-
-```bash
-python scripts/trading_core.py admit \
-  --model-version market-anchor-v1 \
-  --feature-version causal-features-v1 \
-  --initial-equity 10000
-```
-
-失败报告会列出具体门槛；不允许人工改写为通过。
 
 ## 对账异常
 
@@ -112,10 +131,19 @@ python scripts/trading_core.py arm-live \
 python scripts/trading_core.py revoke-live
 ```
 
+## Dashboard
+
+```bash
+python -m trading_core.dashboard_api
+# 默认监听 0.0.0.0:8787
+```
+
+通过 Tailscale 访问 `http://<主机IP>:8787`。
+
 ## 验证
 
 ```bash
-python -m unittest discover -s src/tests -v
-python -m compileall -q src scheme_d/src scripts/trading_core.py
+python -m unittest discover -s src/tests -v   # 98 tests
+python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```

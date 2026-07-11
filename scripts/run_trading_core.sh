@@ -27,5 +27,11 @@ case "${MODE}" in
   clob-stream) exec "${PYTHON}" scripts/trading_core.py stream-clob ;;
   shadow-once) exec "${PYTHON}" scripts/trading_core.py shadow-once ;;
   refresh-universe) exec "${PYTHON}" scripts/trading_core.py refresh-universe ;;
+  import-external-positions) exec "${PYTHON}" scripts/trading_core.py import-external-positions ;;
+  market-make-once) exec "${PYTHON}" scripts/trading_core.py market-make-once ;;
+  market-make) exec "${PYTHON}" scripts/trading_core.py market-make ;;
+  maker-admission) exec "${PYTHON}" scripts/trading_core.py maker-admission ;;
+  maker-user-stream) exec "${PYTHON}" scripts/trading_core.py maker-user-stream ;;
+  dashboard) exec "${PYTHON}" -m trading_core.dashboard_api ;;
   *) echo "unknown trading core mode: ${MODE}" >&2; exit 2 ;;
 esac

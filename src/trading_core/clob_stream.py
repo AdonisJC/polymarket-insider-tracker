@@ -173,6 +173,8 @@ class CLOBMarketStream:
                     open_timeout=30,
                     max_size=8 * 1024 * 1024,
                 ) as socket:
+                    # Reconnect starts a fresh continuous window: the server
+                    # will send a BOOK_SNAPSHOT that re-syncs the book state.
                     continuous_from = utc_now()
                     await socket.send(json.dumps({
                         "assets_ids": list(tokens),
@@ -259,7 +261,7 @@ class CLOBMarketStream:
                 )
                 self._refresh_aggregate(generation, shard_count)
                 await asyncio.sleep(backoff + min(2.0, shard_index * 0.25))
-                backoff = min(30.0, backoff * 2)
+                backoff = min(10.0, backoff * 2)
         return received
 
     def _refresh_aggregate(self, generation: str, shard_count: int) -> None:

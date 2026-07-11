@@ -1,5 +1,5 @@
 [Unit]
-Description=Polymarket Smart Money dashboard
+Description=Polymarket trading-core dashboard API
 After=network-online.target
 Wants=network-online.target
 
@@ -7,11 +7,13 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/srv/polymarket-insider-tracker/current
 EnvironmentFile=-/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
-ExecStart=/srv/polymarket-insider-tracker/current/scripts/run_dashboard.sh
+ExecStart=/srv/polymarket-insider-tracker/current/scripts/run_trading_core.sh dashboard
 Restart=always
 RestartSec=5
 User=root
 Group=root
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

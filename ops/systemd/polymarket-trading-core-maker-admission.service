@@ -1,0 +1,14 @@
+[Unit]
+Description=Polymarket maker forward-performance admission
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/srv/polymarket-insider-tracker/current
+EnvironmentFile=/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+ExecStart=/srv/polymarket-insider-tracker/current/scripts/run_trading_core.sh maker-admission
+SuccessExitStatus=2
+NoNewPrivileges=true
+PrivateTmp=true

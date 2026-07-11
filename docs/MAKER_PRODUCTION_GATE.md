@@ -1,0 +1,57 @@
+# Maker 生产门与盈利证据规范
+
+## 当前生产阶段
+
+`shadow` 是正式生产阶段，不是演示模式。它消费真实 Gamma 市场目录、CLOB WebSocket 盘口和公开成交，但不会向交易所提交订单。
+
+Shadow Fill 采用 `trade-through-queue-v1`：同价成交先消耗下单时看到的队列前置量；市场成交价格严格穿过报价时，按价格优先规则成交剩余挂单。该模型有意不假设“挂单就成交”。
+
+## 数据闭环
+
+1. `active-markets.json` 保留 condition、YES/NO 配对、流动性、结算时间、费用和奖励字段。
+2. `maker_order` 保存每一张报价；`maker_order_event` 保存完整状态迁移。
+3. `maker_fill` 是不可更新、不可删除的成交事实。
+4. `maker_inventory` 从 Fill 投影签名库存、成本、费用、返利和已实现 PnL。
+5. `maker_metric_snapshot` 保存资金占用、库存估值和净 PnL 曲线。
+6. Live 只接受认证 User WebSocket 的 `CONFIRMED` 成交。
+
+## Live 必须同时满足
+
+- `POLYMARKET_CORE_MODE=live`
+- `POLYMARKET_CORE_LIVE_ENABLED=1`
+- `POLYMARKET_CORE_MAKER_LIVE_READY=1`
+- 最近 24 小时内存在 `maker-as-v2` 的通过型 Shadow Admission
+- Shadow 至少达到配置的天数与 Fill 数
+- 净 mark-to-market PnL 大于零
+- 日 PnL 单侧 95% 置信下界大于零
+- 最大回撤不超过配置
+- CLOB 市场流、认证用户流和全部必要数据水位新鲜完整
+- 最新账户真值不超过十分钟
+- 无未解释对账差异、未知订单结果或隔离持仓
+- 存在未过期、金额受限的数据库 Live arm
+- 已确认自由现金覆盖 BUY；已确认 Maker 库存覆盖 SELL
+
+任一条件失败，系统拒绝新订单。提交结果或撤单结果不确定时，订单进入 `ACK_UNKNOWN`，触发 kill switch，并阻止后续 Live。
+
+## 投产顺序
+
+```bash
+# 1. 永远先部署 Shadow
+export POLYMARKET_CORE_MODE=shadow
+export POLYMARKET_CORE_LIVE_ENABLED=0
+export POLYMARKET_CORE_MAKER_LIVE_READY=0
+scripts/run_trading_core.sh refresh-universe
+scripts/run_trading_core.sh market-make-once
+sudo systemctl enable --now polymarket-trading-core-maker.service
+sudo systemctl enable --now polymarket-trading-core-maker-admission.timer
+
+# 2. 查看证据；退出码 2 表示尚未达到准入，不是程序故障
+scripts/run_trading_core.sh maker-admission
+
+# 3. 只有准入通过后，单独安排 tiny-live canary
+#    Live 切换必须同时启用 maker-user-stream，随后短时 arm。
+```
+
+## “赚钱”的判定
+
+测试通过、服务在线、成功挂单都不是盈利证据。只有经过足够市场状态的前向 Fill 样本，在库存按真实中间价计价、费用与返利入账后，净收益和置信下界仍为正，才允许称为存在可投产 edge。Live 仍从极小额度 canary 开始，不能将历史或 Shadow 收益解释为未来保证。

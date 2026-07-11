@@ -64,6 +64,10 @@ class SystemAuditor:
                 "SELECT COUNT(*) FROM core_trade_intent WHERE status='ACK_UNKNOWN'"
             ).fetchone()[0]
             checks.append(AuditCheck("ack_unknown_intents", ack_unknown == 0, ack_unknown, "0"))
+            maker_unknown = conn.execute(
+                "SELECT COUNT(*) FROM maker_order WHERE status='ACK_UNKNOWN'"
+            ).fetchone()[0]
+            checks.append(AuditCheck("ack_unknown_maker_orders", maker_unknown == 0, maker_unknown, "0"))
 
             blocking_statuses = tuple(status.value for status in LIVE_BLOCKING_POSITION_STATUSES)
             unlinked = conn.execute(
@@ -126,6 +130,7 @@ class SystemAuditor:
             "unsealed_ledger_batches",
             "open_reconciliation_breaks",
             "ack_unknown_intents",
+            "ack_unknown_maker_orders",
             "unlinked_positions",
             "duplicate_source_events",
             "incomplete_watermarks",

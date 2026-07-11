@@ -1,576 +1,237 @@
-# Polymarket ?????????
+# Polymarket 做市系统项目指南
 
-> VPS deployment note (2026-04-07): active path `/srv/polymarket-insider-tracker/current`, scheduler `systemd`, external notification push disabled.
-
-?????`/srv/polymarket-insider-tracker/current`
-
-???????`2026-04-07`
-
-????????? Ubuntu VPS ?????????????????????????
+> 最后更新：2026-07-11
+> 适用部署：神舟主机 `/srv/polymarket-insider-tracker`
+> 当前版本：maker-production-r19（持久化订单与保守 Shadow Fill）
 
 ---
 
-## 1. ????????
+## 1. 系统定位
 
-?????????????????????
+本系统是一个 Polymarket CLOB 做市系统。它不预测价格方向，而是通过双边挂 POST_ONLY 限价单赚取 spread。
 
-1. ??? Polymarket ????????????????????????????
-2. ?????????????
-3. ?????????? 48 ??????????
-4. ?????????????????
-5. ??????????????????
-6. ??????????
-7. ??????????????????????
-8. ??????????????????
-
-?????????????? -> ?? -> ?? -> ?? -> ?? -> ???? -> ?? -> ?????????
+核心假设：做市的 edge 不来自"比市场更准"，而是来自提供流动性获得的价格补偿。做市商在 bid 和 ask 两侧挂限价单，每被吃一次就赚半个 spread。风险是库存风险——可能在错误方向积累仓位。
 
 ---
 
-## 2. ??????
+## 2. 策略层
 
-?????????
+### 2.1 Avellaneda-Stoikov 报价模型
 
-`candidate-refresh`
--> `tracking-refresh`
--> `rule-review`
--> `trend-analysis`
--> `TradeExecutor`
--> `open_positions / closed_positions`
--> `Notification summary?????????`
--> `health-check`
+文件：`src/trading_core/market_maker.py`
 
-????????????? `trend-analysis`??? `rule-review` ?????????
+报价公式（简化版）：
 
----
+```
+reservation_price = mid_price - gamma * inventory_shares * sigma^2 / 2
+half_spread = gamma * sigma^2 / 2 + (1 / gamma) * ln(1 + gamma / k)
 
-## 3. ??????
+bid_price = reservation_price - half_spread
+ask_price = reservation_price + half_spread
+```
 
-?? `2026-04-07`??? Ubuntu VPS ????? `systemd` ?????? 5 ??
+其中：
+- `gamma` = 风险厌恶系数（配置：`POLYMARKET_CORE_MAKER_GAMMA`，默认 0.1）
+- `sigma` = 近期价格波动率（从 CLOB_TRADE 事件估算）
+- `k` = 订单到达率参数（默认 1.5）
+- `inventory` = 当前持仓量（正=多头，负=空头）
 
-- `polymarket-smart-money-candidate-refresh.timer`
-- `polymarket-smart-money-tracking-refresh.timer`
-- `polymarket-smart-money-rule-review.timer`
-- `polymarket-smart-money-trend-analysis.timer`
-- `polymarket-smart-money-health-check.timer`
+当库存超过 `max_inventory_usdc` 时，策略自动进入库存减少模式——只挂减仓方向的订单。
 
-???????????
+### 2.2 做市 Worker
 
-- `data/candidate-pool-20260407.json`
-- `data/core-watchlist-20260407.json`
-- `data/recent-actions-20260407.json`
-- `data/trend-report-20260407-084558.md`
-- `data/rule-review-20260407-084556.md`
+文件：`src/trading_core/maker_worker.py`
 
-?????
+每个周期：
+1. 读取目标 token 列表（从 active-token-ids.txt）
+2. 通过 REST API 拉取盘口快照（60s 间隔，用于初始化和校正）
+3. 对每个 token，读取 LiveOrderBookManager 中的实时盘口
+4. 计算 Avellaneda-Stoikov 报价
+5. 撤销旧挂单，提交新 POST_ONLY 限价单
+6. 将状态写入 `data/runtime/maker-state.json`（供 Dashboard 读取）
 
-- ????????`24`
-- ?? systemd ??????? VPS ?????
-- `candidate-refresh`?`tracking-refresh`?`rule-review`?`health-check` ?????????
-- `trend-analysis` ??? `POLYMARKET_DRY_RUN=1` ????
-- ?? `data/trade-state.json`????
+### 2.3 实时盘口维护
 
-????????????????????????????????? + ????? + ????????????????
+文件：`src/trading_core/book_builder.py`
 
----
+从 CLOB WebSocket 事件维护内存中的实时订单簿：
+- `BOOK_SNAPSHOT` → 全量替换
+- `BOOK_DELTA` → 增量更新（添加/修改/删除价格档）
+- `BEST_BID_ASK` → 更新最优买卖价
 
-## 4. 当前核心地址池
-
-当前版本已经不再只盯 `12` 个地址，而是扩展为 `24` 个核心地址，并增加了主题分散控制。
-
-当前主题分布如下：
-
-- `Fed/Macro`: 6
-- `Politics/Elections`: 5
-- `Geopolitics`: 5
-- `Sports`: 4
-- `General`: 2
-- `Tech/AI`: 1
-- `Crypto`: 1
-
-当前较常见的风格标签：
-
-- `broad-scanner`
-- `high-conviction`
-- `high-frequency`
-- `diversified`
-- `signal-anchor`
-
-这意味着系统当前追踪到的不是单一赛道玩家，而是一批跨主题、高活跃、具备一定市场覆盖面的地址。
+也支持通过 REST API `/book` 端点校正盘口（`reconcile_from_rest`）。
 
 ---
 
-## 5. 核心模块
+## 3. 数据层
 
-### 5.1 主入口
+### 3.1 数据源
 
-文件：
+| 数据源 | 用途 | 频率 |
+|---|---|---|
+| CLOB WebSocket | 实时盘口（BOOK_SNAPSHOT / BOOK_DELTA / BEST_BID_ASK） | 持续 |
+| Gamma API | 市场发现（活跃 token universe） | 每 15 分钟 |
+| Polygon OrderFilled | 链上成交（onchain-indexer → onchain-cache bridge） | 每分钟 |
+| Polymarket Data API | 账户事实（positions / cash / equity） | 每 5 分钟 |
 
-- `src/main.py`
-- `scripts/run_scheduled_job.sh`
+### 3.2 数据库
 
-职责：
+| 数据库 | 位置 | 内容 |
+|---|---|---|
+| trading-core-v2.sqlite3 | shared/data/trading-core/ | 核心数据库（事件、账本、持仓、信号、审计、对账） |
+| polymarket_cache.sqlite | shared/data/cache/ | 链上成交缓存（onchain_indexer 写入） |
 
-- 统一调度各模式运行。
-- 统一输出日志到 `data/logs/`。
-- ? `systemd` ?????
-- 抽取 `Notification summary`。
-- ????????????
+### 3.3 数据新鲜度
 
-支持模式：
-
-- `candidate-refresh`
-- `tracking-refresh`
-- `rule-review`
-- `trend-analysis`
-- `health-check`
-- `full`
-
-### 5.2 地址发现与数据抓取
-
-文件：
-
-- `src/fetcher.py`
-
-职责：
-
-- 从 Goldsky PNL / Polymarket 数据接口抓取地址与历史交易数据。
-- 做 Layer 1 候选发现。
-- 做 Layer 2 90 天深度分析。
-
-### 5.3 地址评分
-
-文件：
-
-- `src/scorer.py`
-
-职责：
-
-- 基于盈利率、胜率、收益风险比、月度稳定性、回撤、Sharpe 等指标评分。
-- 生成：
-  - `quality_score`
-  - `confidence_score`
-  - `total_score`
-
-### 5.4 核心地址追踪层
-
-文件：
-
-- `src/tracker.py`
-
-职责：
-
-- 从评分后的地址中生成核心追踪名单。
-- 计算 `tracking_priority`。
-- 根据历史市场分布推断：
-  - `primary_theme`
-  - `secondary_themes`
-  - `style_tags`
-  - `style_profile`
-- 当前默认构建 `24` 个核心地址，而不是旧版本的 `12` 个。
-- 对核心地址抓取最近 48 小时动作。
-- 生成 `core-watchlist` 和 `recent-actions` 两类产物。
-
-### 5.5 趋势分析主引擎
-
-文件：
-
-- `src/trend_analyzer.py`
-
-职责：
-
-- 从 `recent-actions` 中识别可交易的趋势候选。
-- 做动作过滤、分组、评分。
-- 区分三层信号模型。
-- 调用规则复核进行第二层复核。
-- 满足条件时调用 `TradeExecutor` 自动下单。
-- 每轮同时巡检已有持仓。
-- ??????????????
-
-### 5.6 规则复核与决策层
-
-文件：
-
-- `src/rule_review_analyzer.py`
-
-职责：
-
-- 独立输出 `rule-review` 辅助报告。
-- 在 `trend-analysis` 中作为实时决策层参与：
-  - 是否现在进场
-  - 价格是否太高
-  - 仓位倍率
-  - 最大允许追价
-  - 止损价格
-  - 止盈价格
-  - 持仓是否继续持有或退出
-
-当前版本里，规则复核已经不是旁路报告，而是主闭环中的真实决策参与者。
-
-### 5.7 交易执行与持仓状态
-
-文件：
-
-- `src/trade_executor.py`
-
-职责：
-
-- 使用 `py-clob-client` 连接 Polymarket CLOB。
-- 解析 `market_slug`，定位市场和 outcome token。
-- 在满足条件时发送真实下单请求。
-- 记录：
-  - `open_positions`
-  - `closed_positions`
-  - `daily_traded`
-- 状态文件为 `data/trade-state.json`。
-
-当前没有 `trade-state.json`，说明当前没有持久化中的持仓状态。
-
-### 5.8 通用工具层
-
-文件：
-
-- `src/pipeline_utils.py`
-
-职责：
-
-- 加载最新 JSON 快照。
-- 展平 `recent-actions` 结构。
-- 统一动作字段。
-- 提供地址缩写、数值安全转换等辅助函数。
+`source_watermark` 表记录每个数据源的覆盖窗口和完整性。Dashboard 实时展示水位状态。
 
 ---
 
-## 6. 数据产物
+## 4. 账本与对账
 
-### 6.1 核心名单
+### 4.1 不可变双重记账
 
-文件：
+文件：`src/trading_core/accounting.py`
 
-- `data/core-watchlist-YYYYMMDD.json`
-- `data/core-watchlist.md`
+- 每个批次（ledger_batch）包含至少 2 行分录（ledger_line），借方总额 = 贷方总额。
+- 批次通过 hash 链链接（previous_hash → batch_hash）。
+- 密封触发器（ledger_seal_validate）在 INSERT 时验证借贷平衡。
+- 所有账本表（batch / line / seal）都有 `no_update` / `no_delete` 触发器，强制 append-only。
 
-用途：
+### 4.2 对账
 
-- 保存当前核心追踪地址池。
-- 同时兼容 `addresses` 和 `candidates` 两个顶层字段。
-
-### 6.2 最近动作
-
-文件：
-
-- `data/recent-actions-YYYYMMDD.json`
-- `data/recent-actions.md`
-
-用途：
-
-- 保存核心地址最近 48 小时动作。
-- 顶层包含：
-  - `window_hours`
-  - `tracked_addresses`
-  - `active_addresses`
-  - `total_actions`
-  - `addresses`
-  - `actions`
-
-### 6.3 趋势报告
-
-文件：
-
-- `data/trend-report-YYYYMMDD-HHMMSS.md`
-
-用途：
-
-- 保存每轮趋势分析、执行结果和持仓巡检结果。
-
-### 6.4 规则复核报告
-
-文件：
-
-- `data/rule-review-YYYYMMDD-HHMMSS.md`
-
-用途：
-
-- 保存规则复核对近期动作的独立辅助判断。
-
-### 6.5 持仓状态
-
-文件：
-
-- `data/trade-state.json`
-
-用途：
-
-- 保存交易状态与持仓生命周期。
-
-当前状态：
-
-- 此文件当前不存在。
+- `account_snapshot` 表记录外部账户真值（cash / positions_value / equity）。
+- `reconciliation_break` 表记录内部账本与外部真值的差异。
+- `reconciliation_break_resolution` 表记录差异解决证据。
+- 导入外部持仓命令：`import-external-positions`（为每个 external_unlinked 持仓和现金创建账本批次）。
 
 ---
 
-## 7. 三层信号模型
+## 5. 执行层
 
-这是当前版本相较旧版最重要的变化之一。
+### 5.1 执行模式
 
-### 7.1 multi_address_resonance
+| 模式 | 说明 | Venue |
+|---|---|---|
+| shadow | 真实行情、保守队列成交模型，不提交真实订单 | trade-through-queue-v1 |
+| live | 真实做市，提交 GTC POST_ONLY 限价单 | PyClobVenue（py-clob-client） |
 
-定义：
+### 5.2 意图状态机
 
-- 至少 `2` 个核心地址在同一市场、同一 outcome、同一方向形成一致动作。
-- 组内总规模至少 `8000` 美元。
+```
+PROPOSED → RISK_RESERVED → PREFLIGHT_OK → SUBMITTING
+  → RESTING（做市新增：挂单等待成交）
+  → PARTIAL / FILLED / CANCELED / REJECTED
+  → RECONCILED（最终状态）
+```
 
-含义：
+### 5.3 POST_ONLY 保证
 
-- 表示多个核心地址形成方向共振。
-- 这是系统优先级最高的信号层。
-
-### 7.2 single_address_conviction
-
-定义：
-
-- 只有 `1` 个核心地址参与。
-- 至少 `3` 次连续同向加仓。
-- 总规模至少 `6000` 美元。
-
-含义：
-
-- 表示单个地址的强 conviction。
-- 可以进入候选，但比多地址共振更保守。
-
-### 7.3 noise_probe
-
-定义：
-
-- 不满足上面两类标准的早期动作或弱动作。
-
-含义：
-
-- 仅作为观察上下文保留。
-- 不作为自动交易候选。
+所有做市订单使用 `post_only=True`：
+- 如果挂单价会穿过中间价（变成 taker 单），订单被拒绝。
+- 确保做市商永远是 maker（赚 spread）而非 taker（付 spread）。
 
 ---
 
-## 8. 当前过滤规则
+## 6. Dashboard
 
-当前趋势分析过滤规则如下：
+### 6.1 API Server
 
-- 中性价格区间：`0.49 ~ 0.51`
-- 最小动作金额：`$1000`
-- 同市场混合买卖方向的高频 churn 窗口：`12h`
-- 同 outcome 快速反向进出：`2h`
-- 不同 outcome 快速切换：`1.5h`
+文件：`src/trading_core/dashboard_api.py`
 
-这些规则的目标是：
+端口：8787（通过 Tailscale 访问 `http://<主机IP>:8787`）
 
-- 保留真实加仓/跟随行为
-- 减少中性仓、来回扫单、噪音套利行为
+| 端点 | 数据源 | 用途 |
+|---|---|---|
+| /api/overview | trading-core-v2.sqlite3 | 系统概览（模式/权益/持仓/断裂/账本/信号/Token） |
+| /api/account | account_snapshot + reconciliation_break | 账户与对账 |
+| /api/positions | root_position | 持仓管理 |
+| /api/ledger | ledger_batch + ledger_line | 账本流水 |
+| /api/signals | signal_decision | 信号决策 |
+| /api/watermarks | source_watermark | 数据新鲜度 |
+| /api/audit | audit-state.json | 审计结果 |
+| /api/services | systemctl | 服务状态 |
+| /api/maker | maker-state.json | 做市状态 |
 
-当前版本已经不再把“单地址连续同向加仓”直接视为套利噪音。
+### 6.2 前端
 
----
-
-## 9. 价格位置与赔率性价比
-
-当前版本的另一项关键变化，是把“价格位置”和“赔率性价比”提升到了比旧版更高的优先级。
-
-系统不会因为趋势存在就直接追。
-
-当前规则倾向于：
-
-- `0.20 ~ 0.50`：赔率和价格位置更友好
-- `0.50 ~ 0.72`：可以观察或谨慎跟随
-- `0.82` 以上：显著偏向“太贵”
-- `0.90 ~ 1.00`：通常会被判为不值得追高
-
-因此，当前系统会出现一种很正常的情况：
-
-- 已经识别到趋势信号
-- 但因为价格过高，规则复核仍然给出 `skip`
-
-这是当前版本有意保留的风险控制行为。
+- `dashboard/index.html` — 7 个页面：概览、做市、账户与对账、持仓、账本、信号、服务
+- `dashboard/assets/app.js` — 前端逻辑（10s 自动刷新，消费 /api/all）
+- `dashboard/assets/style.css` — 深色主题设计系统
 
 ---
 
-## 10. 规则复核在系统中的职责
+## 7. 系统服务
 
-当前版本中，规则复核参与的是“分析 + 决策 + 风控 + 持仓管理”。
+### 7.1 运行中的服务
 
-具体包括：
+| 服务 | 类型 | 说明 |
+|---|---|---|
+| polymarket-trading-core-clob | 常驻 | CLOB WebSocket 盘口流 |
+| polymarket-smart-money-dashboard | 常驻 | Dashboard API server |
+| polymarket-trading-core-maker | 常驻（已启用） | 做市 worker（shadow 生产模式） |
 
-- 对趋势候选做二次打分
-- 区分多地址共振和单地址高 conviction
-- 判断是：
-  - `enter_now`
-  - `observe`
-  - `skip`
-- 给出：
-  - `position_multiplier`
-  - `max_entry_price`
-  - `stop_loss_price`
-  - `take_profit_price`
-- 对已有持仓做：
-  - 继续持有
-  - 止损退出
-  - 止盈退出
-  - 趋势失效退出
+### 7.2 定时器
 
-当前规则复核已经是主闭环的一部分，不再只是旁路说明。
+| 定时器 | 频率 | 说明 |
+|---|---|---|
+| polymarket-trading-core-onchain-cache | 每分钟 | 链上成交桥接 |
+| polymarket-trading-core-shadow | 每 30 秒 | Shadow 决策 worker |
+| polymarket-trading-core-account | 每 5 分钟 | 账户真值同步 |
+| polymarket-trading-core-audit | 每 5 分钟 | 系统审计 |
+| polymarket-trading-core-universe | 每 15 分钟 | 市场宇宙刷新 |
+| polymarket-smart-money-onchain-indexer | 每 3 分钟 | Polygon OrderFilled 索引 |
+| polymarket-smart-money-account-truth | 每 5 分钟 | 账户真值发布 |
+| polymarket-smart-money-log-cleanup | 每天 | 日志清理 |
+| polymarket-smart-money-cache-maintenance | 每周 | 缓存维护 |
 
----
+### 7.3 已停服务（旧链）
 
-## 11. 自动交易逻辑
+以下服务已停止并禁用，不再运行：
 
-当前自动交易路径如下：
+- `polymarket-smart-money-reconciler.timer`
+- `polymarket-smart-money-live-position-sentinel.timer`
+- `polymarket-smart-money-global-trades-refresh.timer`
 
-1. `trend-analysis` 识别趋势信号。
-2. 先生成 `base_decision`。
-3. 再由规则复核。
-4. 只有当：
-   - 趋势层允许
-   - 规则复核给出 `enter_now`
-   - 价格没有超过 `max_entry_price`
-   - 钱包余额、授权、市场状态满足要求
-5. 才会进入真实下单。
-
-下单后：
-
-- 持仓写入 `open_positions`
-- 后续每轮 `trend-analysis` 会巡检
-- 满足条件时走退出流程
-- 最终转入 `closed_positions`
+旧链代码（scheme_d/）已归档到 `archives/scheme_d-archived-20260711/`。
 
 ---
 
-## 12. 持仓巡检与退出逻辑
+## 8. 配置
 
-当前退出逻辑包括：
+环境变量（`polymarket-smart-money.env`）：
 
-- 触及止损价
-- 触及止盈价
-- 趋势不再被当前分析支持
-- 没有新鲜确认且利润可兑现
-- 没有新鲜确认且亏损恶化
-- 持仓过久但已有利润
+```bash
+# 核心模式
+POLYMARKET_CORE_MODE=shadow          # shadow | live
+POLYMARKET_CORE_LIVE_ENABLED=0       # 1 时允许 live
+POLYMARKET_CORE_DB=...               # trading-core SQLite 路径
 
-如果巡检触发 `exit_now`，系统会走真实 `SELL` 路径。
-
----
-
-## 13. ????
-
-????????????
-
-????????????????? `Notification summary`??????
-
-- ??????
-- ???????
-- ??????
-- ??????
-- ????
-- ??????
-
-????????????????????????
+# 做市参数
+POLYMARKET_CORE_MAKER_GAMMA=0.1       # 风险厌恶系数
+POLYMARKET_CORE_MAKER_MIN_SPREAD=0.02 # 最小 spread（2 分钱）
+POLYMARKET_CORE_MAKER_MAX_SPREAD=0.15 # 最大 spread
+POLYMARKET_CORE_MAKER_ORDER_SIZE_USDC=5.0  # 单笔挂单金额
+POLYMARKET_CORE_MAKER_MAX_INVENTORY_USDC=50.0  # 最大库存
+POLYMARKET_CORE_MAKER_REQUOTE_SECONDS=30  # 重新报价间隔
+POLYMARKET_CORE_MAKER_MIN_MARKETS=3  # 最少做市市场数
+POLYMARKET_CORE_MAKER_MAX_MARKETS=20 # 最多做市市场数
+```
 
 ---
 
-## 14. ????
+## 9. 验证
 
-### 14.1 candidate-refresh
+```bash
+# 测试
+python -m unittest discover -s src/tests -v   # 98 tests
 
-- ????`ops/systemd/polymarket-smart-money-candidate-refresh.timer`
-- ????? `05:00 UTC`
+# 审计
+python scripts/trading_core.py audit
 
-### 14.2 tracking-refresh
+# 做市单次测试
+python scripts/trading_core.py market-make-once
 
-- ????`ops/systemd/polymarket-smart-money-tracking-refresh.timer`
-- ?????? `:10 UTC`
-
-### 14.3 rule-review
-
-- ????`ops/systemd/polymarket-smart-money-rule-review.timer`
-- ?????? `:20 UTC`
-
-### 14.4 trend-analysis
-
-- ????`ops/systemd/polymarket-smart-money-trend-analysis.timer`
-- ?????? `:30 UTC`
-
-### 14.5 health-check
-
-- ????`ops/systemd/polymarket-smart-money-health-check.timer`
-- ???
-  - `01:50 UTC`
-  - `07:50 UTC`
-  - `13:50 UTC`
-  - `19:50 UTC`
-
-> `ops/launchd/` ????????????? Mac ????????
-
----
-
-## 15. ?? 2026-04-07 ???????
-
-???????
-
-- ?? `systemd` ?????????
-- `candidate-refresh`?`tracking-refresh`?`rule-review`?`health-check` ?? VPS ????????
-- `trend-analysis` ?? `POLYMARKET_DRY_RUN=1` ???????
-- ?????????? `24`?
-- ????????????????
-- ???????????????????????????
-- ???? `trade-state.json`?????????????????
-
-???????????? Mac ??? Ubuntu VPS ?????????????????????????
-
----
-
-## 16. 当前系统的优势
-
-相较旧版，当前版本的主要改进如下：
-
-- 核心追踪地址池从 `12` 扩到 `24`
-- 增加主题分散控制
-- 趋势分析从旧版较慢节奏调整到每小时一轮
-- 明确区分：
-  - 多地址共振
-  - 单地址强 conviction
-  - 噪音试探
-- 提高价格位置与赔率性价比的重要性
-- 规则复核已真实进入主闭环
-- 交易执行、持仓巡检、退出逻辑已连通
-
----
-
-## 17. 当前仍然存在的现实限制
-
-需要明确几点：
-
-- 这不是“保证赚钱”的系统。
-- 它更像一套聪明钱跟随与纪律执行系统。
-- 是否会真实下单，仍然取决于：
-  - 是否出现足够好的信号
-  - 当前价格位置是否合适
-  - 钱包余额是否充足
-  - 市场状态是否允许下单
-
-当前没有 `trade-state.json`，意味着当前阶段还没有留下正式持仓状态。
-
----
-
-## 18. ??
-
-???? Ubuntu VPS ?? Polymarket ?????????????????????????????????????????????
-
-???????????
-
-- ????????????
-- ?????????
-- ?????????
-- ??????????
-- ???????????
-- ????????????
-- ????????????????
-
-???????????????????????
-??????????????????????????
+# Dashboard API 测试
+curl http://localhost:8787/api/overview
+```

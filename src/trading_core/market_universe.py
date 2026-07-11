@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 from typing import Any, Mapping
 
 import requests
@@ -32,10 +33,34 @@ def _tokens(value: Any) -> tuple[str, ...]:
 
 
 class ActiveMarketUniverse:
-    def __init__(self, events: EventStore, session: requests.Session | None = None, timeout: float = 20):
+    def __init__(self, events: EventStore, session: requests.Session | None = None, timeout: float = 60):
         self.events = events
         self.session = session or requests.Session()
         self.timeout = timeout
+
+    def _get_with_retry(self, url: str, params: dict, *, max_retries: int = 3) -> requests.Response:
+        last_exc: Exception | None = None
+        for attempt in range(max_retries):
+            try:
+                response = self.session.get(url, params=params, timeout=self.timeout)
+                response.raise_for_status()
+                return response
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                last_exc = exc
+                if attempt < max_retries - 1:
+                    wait = 2.0 * (2 ** attempt)
+                    time.sleep(wait)
+                    continue
+                raise
+            except requests.exceptions.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else 0
+                if 500 <= status < 600 and attempt < max_retries - 1:
+                    last_exc = exc
+                    wait = 2.0 * (2 ** attempt)
+                    time.sleep(wait)
+                    continue
+                raise
+        raise last_exc if last_exc else RuntimeError("retry loop exhausted")
 
     def refresh(
         self,
@@ -62,10 +87,9 @@ class ActiveMarketUniverse:
             }
             if cursor:
                 params["after_cursor"] = cursor
-            response = self.session.get(
+            response = self._get_with_retry(
                 f"{GAMMA_API}/events/keyset",
                 params=params,
-                timeout=self.timeout,
             )
             response.raise_for_status()
             payload = response.json()
@@ -86,6 +110,7 @@ class ActiveMarketUniverse:
             cursor = next_cursor
 
         token_ids = set()
+        market_catalog: list[dict[str, Any]] = []
         canonical = []
         for event in all_events:
             if not isinstance(event, Mapping) or event.get("active") is False:
@@ -119,6 +144,25 @@ class ActiveMarketUniverse:
                 if len(market_tokens) != 2:
                     continue
                 token_ids.update(market_tokens)
+                market_id = str(
+                    market.get("conditionId") or market.get("condition_id") or market.get("id") or ""
+                )
+                market_catalog.append({
+                    "market_id": market_id,
+                    "event_id": str(event.get("id") or ""),
+                    "event_slug": str(event.get("slug") or ""),
+                    "question": str(market.get("question") or event.get("title") or ""),
+                    "token_ids": list(market_tokens),
+                    "liquidity_usdc": liquidity,
+                    "end_date": str(market.get("endDate") or event.get("endDate") or ""),
+                    "game_start_time": str(market.get("gameStartTime") or ""),
+                    "fees_enabled": bool(market.get("feesEnabled")),
+                    "fee_schedule": market.get("feeSchedule") or {},
+                    "neg_risk": bool(market.get("negRisk")),
+                    "min_incentive_size": float(market.get("rewardsMinSize") or market.get("minIncentiveSize") or 0),
+                    "max_incentive_spread": float(market.get("rewardsMaxSpread") or market.get("maxIncentiveSpread") or 0),
+                    "reward_pool_usdc": float(market.get("rewardsDailyRate") or market.get("rewardPool") or 0),
+                })
                 market_metadata = {
                     key: market.get(key)
                     for key in (
@@ -142,7 +186,7 @@ class ActiveMarketUniverse:
                         available_at=observed_at,
                         ingested_at=observed_at,
                         event_type="MARKET_METADATA_SNAPSHOT",
-                        market_id=str(market.get("conditionId") or market.get("condition_id") or market.get("id") or ""),
+                        market_id=market_id,
                         token_id=market_tokens[0] if len(market_tokens) == 1 else "",
                         normalizer_version="gamma-active-v1",
                         quality="complete",
@@ -168,6 +212,13 @@ class ActiveMarketUniverse:
             },
         )
         self._write_tokens(Path(output_path), sorted(token_ids))
+        catalog_path = Path(
+            os.getenv(
+                "POLYMARKET_CORE_MARKET_CATALOG",
+                str(Path(output_path).with_name("active-markets.json")),
+            )
+        )
+        self._write_catalog(catalog_path, market_catalog, observed_at)
         return {
             "event_count": len(all_events),
             "token_count": len(token_ids),
@@ -177,6 +228,8 @@ class ActiveMarketUniverse:
             "market_liquidity_min": market_liquidity_min,
             "horizon_days": horizon_days,
             "output_path": str(output_path),
+            "catalog_path": str(catalog_path),
+            "market_count": len(market_catalog),
         }
 
     @staticmethod
@@ -187,6 +240,34 @@ class ActiveMarketUniverse:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 for token in tokens:
                     handle.write(token + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    @staticmethod
+    def _write_catalog(path: Path, markets: list[dict[str, Any]], observed_at) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ranked = sorted(
+            markets,
+            key=lambda row: (
+                -float(row.get("reward_pool_usdc") or 0),
+                -float(row.get("liquidity_usdc") or 0),
+                str(row.get("market_id") or ""),
+            ),
+        )
+        payload = {
+            "schema_version": 1,
+            "generated_at": observed_at.isoformat(),
+            "markets": ranked,
+        }
+        fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
