@@ -1,0 +1,11 @@
+[Unit]
+Description=Polymarket Insider Scorer timer
+
+[Timer]
+OnCalendar=*-*-* *:*:15/30
+AccuracySec=5s
+Persistent=true
+Unit=polymarket-smart-money@scorer.service
+
+[Install]
+WantedBy=timers.target

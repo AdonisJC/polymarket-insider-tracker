@@ -1,0 +1,11 @@
+[Unit]
+Description=Polymarket Trade Intent Executor timer
+
+[Timer]
+OnCalendar=*-*-* *:*:28/30
+AccuracySec=5s
+Persistent=true
+Unit=polymarket-smart-money@trade-intent-executor.service
+
+[Install]
+WantedBy=timers.target

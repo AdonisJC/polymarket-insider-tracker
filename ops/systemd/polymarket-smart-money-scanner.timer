@@ -1,0 +1,11 @@
+[Unit]
+Description=Polymarket Event-Driven Scanner timer
+
+[Timer]
+OnCalendar=*-*-* *:*:00/30
+AccuracySec=5s
+Persistent=true
+Unit=polymarket-smart-money@scanner.service
+
+[Install]
+WantedBy=timers.target

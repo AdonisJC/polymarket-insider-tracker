@@ -1,0 +1,13 @@
+[Unit]
+Description=Polymarket V16 Trade Decision
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/polymarket-insider-tracker/current
+EnvironmentFile=-/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+ExecStart=/srv/polymarket-insider-tracker/current/scheme_d/scripts/run_scheme_d.sh trade-decision
+User=root
+Group=root
+TimeoutStartSec=120

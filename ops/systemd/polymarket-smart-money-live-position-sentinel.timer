@@ -1,0 +1,11 @@
+[Unit]
+Description=Polymarket Live Position Sentinel timer
+
+[Timer]
+OnCalendar=*-*-* *:*:30
+AccuracySec=5s
+Persistent=true
+Unit=polymarket-smart-money@live-position-sentinel.service
+
+[Install]
+WantedBy=timers.target

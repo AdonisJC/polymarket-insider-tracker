@@ -1,0 +1,12 @@
+[Unit]
+Description=Polymarket Account Truth Publisher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/polymarket-insider-tracker/current
+EnvironmentFile=-/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+ExecStart=/srv/polymarket-insider-tracker/current/venv/bin/python /srv/polymarket-insider-tracker/current/src/publish_account_truth.py --project-root /srv/polymarket-insider-tracker/current
+User=root
+Group=root

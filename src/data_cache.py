@@ -553,6 +553,43 @@ class PolymarketDataCache:
                 (name, str(value), int(time.time())),
             )
 
+    def summarize_onchain_order_fills(
+        self,
+        from_block: int,
+        to_block: int,
+        min_buy_usdc: float = 100.0,
+    ) -> Dict[str, object]:
+        """Return cached fill volume and newly relevant BUY assets for a block range."""
+        lower = max(0, int(from_block))
+        upper = max(lower, int(to_block))
+        with self._lock, self._connect() as conn:
+            fill_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM onchain_order_fills
+                    WHERE block_number BETWEEN ? AND ?
+                    """,
+                    (lower, upper),
+                ).fetchone()[0]
+                or 0
+            )
+            rows = conn.execute(
+                """
+                SELECT DISTINCT asset_id
+                FROM onchain_order_fills
+                WHERE block_number BETWEEN ? AND ?
+                  AND side = 'BUY'
+                  AND usdc_size > ?
+                  AND asset_id != ''
+                """,
+                (lower, upper, float(min_buy_usdc)),
+            ).fetchall()
+        return {
+            "fill_count": fill_count,
+            "asset_ids": [str(row[0]) for row in rows if row[0]],
+        }
+
     def upsert_token_map(self, records: Iterable[Dict]) -> int:
         rows = []
         now_ts = int(time.time())

@@ -10,9 +10,11 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -612,6 +614,9 @@ class DashboardDataLoader:
         self.logs_dir = os.path.join(self.data_dir, "logs")
         self.env_path = self._env_path()
         self.follow_edge_model = FollowEdgeModel()
+        self._live_positions_cache: Optional[Dict] = None
+        self._live_positions_cache_at = 0.0
+        self._live_positions_lock = threading.Lock()
 
     def _artifact_info(self, path: Optional[str]) -> Dict:
         if not path or not os.path.exists(path):
@@ -2179,7 +2184,7 @@ class DashboardDataLoader:
 
     def _data_api_list(self, path: str, params: Dict[str, Any], limit: int = 100) -> Tuple[List[Dict], str]:
         try:
-            timeout = max(5, safe_int(os.getenv("POLYMARKET_DATA_API_TIMEOUT_SECONDS", "30"), 30))
+            timeout = max(3, safe_int(os.getenv("POLYMARKET_DATA_API_TIMEOUT_SECONDS", "8"), 8))
             response = requests.get(
                 f"{DATA_API}/{path.lstrip('/')}",
                 params=params,
@@ -2787,9 +2792,62 @@ class DashboardDataLoader:
             "sizing_owner": "scheme_d_v16_ppi",
         }
 
-    def load_live_positions_payload(self) -> Dict:
+    def load_live_positions_payload(self, publish_account_truth: bool = False) -> Dict:
+        if publish_account_truth:
+            return self._build_live_positions_payload(publish_account_truth=True)
+        ttl = max(5, safe_int(os.getenv("POLYMARKET_DASHBOARD_LIVE_CACHE_SECONDS", "30"), 30))
+        now = time.monotonic()
+        if self._live_positions_cache is not None:
+            if now - self._live_positions_cache_at >= ttl:
+                self.prewarm_live_positions()
+            return self._live_positions_cache
+        with self._live_positions_lock:
+            if self._live_positions_cache is not None:
+                return self._live_positions_cache
+            payload = self._build_live_positions_payload()
+            self._live_positions_cache = payload
+            self._live_positions_cache_at = time.monotonic()
+            return payload
+
+    def prewarm_live_positions(self) -> None:
+        def refresh() -> None:
+            if not self._live_positions_lock.acquire(blocking=False):
+                return
+            try:
+                payload = self._build_live_positions_payload()
+                self._live_positions_cache = payload
+                self._live_positions_cache_at = time.monotonic()
+            except Exception as exc:
+                print(f"[dashboard] live positions refresh failed: {exc}")
+            finally:
+                self._live_positions_lock.release()
+
+        threading.Thread(target=refresh, name="live-positions-refresh", daemon=True).start()
+
+    def _build_live_positions_payload(self, publish_account_truth: bool = False) -> Dict:
         settings = self.load_trading_settings()
-        wallet = self._wallet_summary(settings, include_balances=True)
+        wallet = self._wallet_summary(settings, include_balances=False)
+        published_truth = load_json_if_exists(
+            os.path.join(self.data_dir, "account-truth", "latest.json")
+        ) or {}
+        published_at = str(published_truth.get("generated_at") or "")
+        published_age = None
+        if published_at:
+            published_ts = self._iso_timestamp_value(published_at)
+            if published_ts > 0:
+                published_age = max(0.0, datetime.now(timezone.utc).timestamp() - published_ts)
+        published_account = (
+            published_truth.get("account")
+            if isinstance(published_truth.get("account"), dict)
+            else {}
+        )
+        if published_age is not None and published_age <= 300 and published_account.get("cash_usdc") is not None:
+            wallet["usdc"] = safe_float(published_account.get("cash_usdc"))
+            wallet["pusd"] = wallet["usdc"]
+            wallet["balance_source"] = "account_truth_snapshot"
+            wallet["balance_snapshot_at"] = published_at
+        else:
+            wallet = self._wallet_summary(settings, include_balances=True)
         address = str(wallet.get("trading_address") or wallet.get("address") or "").strip().lower()
         errors: List[str] = []
         positions: List[Dict] = []
@@ -2798,23 +2856,47 @@ class DashboardDataLoader:
         residual_rows: List[Dict] = []
         activity_rows: List[Dict] = []
         if address:
-            positions, error = self._data_api_list(
-                "positions", {"user": address, "limit": 100, "offset": 0, "sizeThreshold": 0}, 100
-            )
+            requests_to_make = {
+                "positions": (
+                    "positions",
+                    {"user": address, "limit": 100, "offset": 0, "sizeThreshold": 0},
+                ),
+                "closed-positions": (
+                    "closed-positions",
+                    {
+                        "user": address,
+                        "limit": 100,
+                        "offset": 0,
+                        "sortBy": "TIMESTAMP",
+                        "sortDirection": "DESC",
+                    },
+                ),
+                "activity": (
+                    "activity",
+                    {
+                        "user": address,
+                        "limit": 100,
+                        "offset": 0,
+                        "sortBy": "TIMESTAMP",
+                        "sortDirection": "DESC",
+                    },
+                ),
+            }
+            with ThreadPoolExecutor(max_workers=len(requests_to_make)) as pool:
+                futures = {
+                    name: pool.submit(self._data_api_list, path, params, 100)
+                    for name, (path, params) in requests_to_make.items()
+                }
+                positions, positions_error = futures["positions"].result()
+                closed, closed_error = futures["closed-positions"].result()
+                activity_rows, activity_error = futures["activity"].result()
+            error = positions_error
             if error:
                 errors.append(f"positions: {error}")
-            closed, error = self._data_api_list(
-                "closed-positions",
-                {"user": address, "limit": 100, "offset": 0, "sortBy": "TIMESTAMP", "sortDirection": "DESC"},
-                100,
-            )
+            error = closed_error
             if error:
                 errors.append(f"closed-positions: {error}")
-            activity_rows, error = self._data_api_list(
-                "activity",
-                {"user": address, "limit": 100, "offset": 0, "sortBy": "TIMESTAMP", "sortDirection": "DESC"},
-                100,
-            )
+            error = activity_error
             if error:
                 errors.append(f"activity: {error}")
             positions = self._attach_live_entry_timestamps(positions, activity_rows)
@@ -3025,17 +3107,22 @@ class DashboardDataLoader:
             open_rows = account_truth_plane.get("current_positions", open_rows)
             residual_rows = account_truth_plane.get("residual_positions", residual_rows)
             truth_output_dir = os.path.join(self.data_dir, "account-truth")
-            position_fetch_failed = any(str(error).startswith("positions:") for error in errors)
-            if address and usdc is not None and not position_fetch_failed and not account_truth_plane.get("errors"):
-                account_truth_output = truth_plane.publish(
-                    account_truth_plane,
-                    output_dir=truth_output_dir,
-                    account_truth=account_truth,
-                )
+            if publish_account_truth:
+                position_fetch_failed = any(str(error).startswith("positions:") for error in errors)
+                if address and usdc is not None and not position_fetch_failed and not account_truth_plane.get("errors"):
+                    account_truth_output = truth_plane.publish(
+                        account_truth_plane,
+                        output_dir=truth_output_dir,
+                        account_truth=account_truth,
+                    )
+                else:
+                    account_truth_output = truth_plane.load_published_status(truth_output_dir)
+                    account_truth_output["published"] = False
+                    account_truth_output["publish_reason"] = "live position or cash truth is unavailable"
             else:
                 account_truth_output = truth_plane.load_published_status(truth_output_dir)
-                account_truth_output["published"] = False
-                account_truth_output["publish_reason"] = "live position or cash truth is unavailable"
+                account_truth_output["published_by_dashboard"] = False
+                account_truth_output["publish_reason"] = "dedicated account-truth publisher owns writes"
         except Exception as exc:
             errors.append(f"account-truth-plane: {exc}")
         return {
@@ -3744,6 +3831,7 @@ def main() -> None:
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     static_root = os.path.join(project_root, "dashboard")
     loader = DashboardDataLoader(project_root=project_root)
+    loader.prewarm_live_positions()
     handler = make_handler(loader, static_root)
     server = ThreadingHTTPServer((args.host, args.port), handler)
     print(f"[dashboard] serving {project_root} on http://{args.host}:{args.port}")

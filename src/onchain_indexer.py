@@ -36,8 +36,8 @@ DEFAULT_EXCHANGE_ADDRESSES = ",".join(
 
 DEFAULT_RPC_URLS = [
     "https://polygon-bor-rpc.publicnode.com",
-    "https://polygon.drpc.org",
-    "https://1rpc.io/matic",
+    "https://polygon.api.onfinality.io/public",
+    "https://polygon.publicnode.com",
 ]
 
 

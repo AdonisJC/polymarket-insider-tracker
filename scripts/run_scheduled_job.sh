@@ -68,6 +68,14 @@ if ! flock -n 9; then
   exit 0
 fi
 
+if [[ "$MODE" == "onchain-indexer" ]]; then
+  exec 8>"/run/polymarket-smart-money.onchain-rpc.lock"
+  if ! flock -w 25 8; then
+    echo "[skip] shared on-chain RPC worker is busy; next timer run will retry"
+    exit 0
+  fi
+fi
+
 set +e
 "$PYTHON_BIN" "src/main.py" --mode "$MODE" >"$TMP_OUTPUT" 2>&1
 STATUS=$?

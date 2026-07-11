@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh Polymarket Account Truth
+
+[Timer]
+OnCalendar=*-*-* *:00/2:45
+AccuracySec=5s
+RandomizedDelaySec=0
+Persistent=true
+Unit=polymarket-smart-money-account-truth.service
+
+[Install]
+WantedBy=timers.target

@@ -265,9 +265,16 @@ class OnchainScanner:
         """主入口。返回扫描统计。"""
         ensure_signal_queue(self.cache)
 
-        # 1. 确定扫描范围
-        latest = _hex_to_int(self.rpc.call("eth_blockNumber", []))
-        safe_latest = max(0, latest - self.confirmations)
+        # The indexer owns Polygon RPC ingestion. Scanner consumes its durable cache,
+        # avoiding duplicate archive-range requests and keeping one source of truth.
+        indexer_state = self.cache.get_state("onchain:last_scanned_block")
+        cache_backed = indexer_state is not None
+        if cache_backed:
+            safe_latest = max(0, int(indexer_state))
+            latest = safe_latest
+        else:
+            latest = _hex_to_int(self.rpc.call("eth_blockNumber", []))
+            safe_latest = max(0, latest - self.confirmations)
 
         last_state = self.cache.get_state(SCANNER_STATE_KEY)
         if last_state:
@@ -290,20 +297,32 @@ class OnchainScanner:
         # 这样长断后能逐步追赶上来, 而不是永远 4 块/次
         to_block = min(safe_latest, from_block + self.max_blocks_per_run - 1)
 
-        # 2. 拉取 + 解码 OrderFilled logs
-        logs = self._get_order_filled_logs(from_block, to_block)
-        fills = self._decode_logs(logs)
+        # 2. Consume indexed fills. RPC remains a cold-start fallback only when the
+        # upstream indexer has not published a cursor yet.
+        if cache_backed:
+            summary = self.cache.summarize_onchain_order_fills(from_block, to_block)
+            fill_count = int(summary.get("fill_count") or 0)
+            new_assets = set(summary.get("asset_ids") or [])
+            decoded = fill_count
+            stored = 0
+            data_source = "onchain_indexer_cache"
+        else:
+            logs = self._get_order_filled_logs(from_block, to_block)
+            fills = self._decode_logs(logs)
+            stored = self.cache.store_onchain_order_fills(fills) if fills else 0
+            fill_count = len(logs)
+            decoded = len(fills)
+            new_assets = {
+                str(fill.get("asset_id"))
+                for fill in fills
+                if fill.get("asset_id")
+                and fill.get("side") == "BUY"
+                and (fill.get("usdc_size") or 0) > 100
+            }
+            data_source = "rpc_fallback"
 
-        # 3. 存储 (复用 data_cache 的 store_onchain_order_fills)
-        stored = self.cache.store_onchain_order_fills(fills) if fills else 0
+        # 3. Advance only after the entire range is available and processed.
         self.cache.set_state(SCANNER_STATE_KEY, str(to_block))
-
-        # 4. 找出本次新增的 asset_id
-        new_assets: Set[str] = set()
-        for fill in fills:
-            aid = fill.get("asset_id") or ""
-            if aid and fill.get("side") == "BUY" and (fill.get("usdc_size") or 0) > 100:
-                new_assets.add(aid)
 
         # 5. 对每个新 asset_id 做聚合 + 触发判定
         triggers_total = 0
@@ -327,8 +346,8 @@ class OnchainScanner:
 
         result = {
             "scanned_blocks": max(0, to_block - from_block + 1),
-            "logs": len(logs),
-            "decoded": len(fills),
+            "logs": fill_count,
+            "decoded": decoded,
             "stored": stored,
             "new_assets": len(new_assets),
             "triggers": triggers_total,
@@ -337,6 +356,7 @@ class OnchainScanner:
             "from_block": from_block,
             "to_block": to_block,
             "latest_block": latest,
+            "data_source": data_source,
             "status": "ok",
         }
         return result

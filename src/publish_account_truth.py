@@ -19,7 +19,9 @@ def main() -> int:
     args = parser.parse_args()
     last_result = {}
     for attempt in range(1, 4):
-        payload = DashboardDataLoader(os.path.abspath(args.project_root)).load_live_positions_payload()
+        payload = DashboardDataLoader(os.path.abspath(args.project_root)).load_live_positions_payload(
+            publish_account_truth=True
+        )
         output = payload.get("account_truth_output") or {}
         summary = (payload.get("account_truth_plane") or {}).get("snapshot") or {}
         last_result = {

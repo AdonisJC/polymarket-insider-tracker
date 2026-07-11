@@ -1,0 +1,10 @@
+[Unit]
+Description=Polymarket Insider Money scan timer
+
+[Timer]
+OnCalendar=*-*-* *:02,17,32,47:00
+Persistent=true
+Unit=polymarket-smart-money@insider-scan.service
+
+[Install]
+WantedBy=timers.target

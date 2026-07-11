@@ -1,0 +1,11 @@
+[Unit]
+Description=Polymarket V16 Trade Decision timer
+
+[Timer]
+OnCalendar=*-*-* *:*:25/30
+AccuracySec=5s
+Persistent=true
+Unit=polymarket-smart-money@trade-decision-d.service
+
+[Install]
+WantedBy=timers.target

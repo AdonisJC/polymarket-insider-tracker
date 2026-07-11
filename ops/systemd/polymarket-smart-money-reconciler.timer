@@ -1,0 +1,11 @@
+[Unit]
+Description=Polymarket Account Reconciler timer
+
+[Timer]
+OnCalendar=*-*-* *:02/5:00
+AccuracySec=10s
+Persistent=true
+Unit=polymarket-smart-money@reconciler.service
+
+[Install]
+WantedBy=timers.target
