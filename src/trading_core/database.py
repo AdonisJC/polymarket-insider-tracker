@@ -1,0 +1,404 @@
+"""SQLite runtime store for the evidence-gated trading core."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+import sqlite3
+from typing import Iterator
+
+
+MIGRATIONS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS core_schema_version (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS canonical_event (
+        event_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        event_time TEXT NOT NULL,
+        available_at TEXT NOT NULL,
+        ingested_at TEXT NOT NULL,
+        market_id TEXT NOT NULL DEFAULT '',
+        token_id TEXT NOT NULL DEFAULT '',
+        actor TEXT NOT NULL DEFAULT '',
+        actor_role TEXT NOT NULL DEFAULT 'unknown',
+        economic_side TEXT NOT NULL DEFAULT '',
+        shares REAL NOT NULL DEFAULT 0 CHECK(shares >= 0),
+        notional_usdc REAL NOT NULL DEFAULT 0 CHECK(notional_usdc >= 0),
+        price REAL,
+        block_number INTEGER,
+        tx_hash TEXT NOT NULL DEFAULT '',
+        log_index INTEGER,
+        normalizer_version TEXT NOT NULL,
+        quality TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        schema_version INTEGER NOT NULL,
+        UNIQUE(source, source_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_core_event_time ON canonical_event(event_time, event_id);
+    CREATE INDEX IF NOT EXISTS idx_core_available ON canonical_event(available_at, event_id);
+    CREATE INDEX IF NOT EXISTS idx_core_market ON canonical_event(market_id, token_id, event_time);
+
+    CREATE TABLE IF NOT EXISTS source_watermark (
+        source TEXT NOT NULL,
+        stream TEXT NOT NULL,
+        covered_from TEXT NOT NULL,
+        covered_until TEXT NOT NULL,
+        observed_count INTEGER NOT NULL CHECK(observed_count >= 0),
+        cursor TEXT NOT NULL DEFAULT '',
+        complete INTEGER NOT NULL CHECK(complete IN (0, 1)),
+        checked_at TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY(source, stream)
+    );
+
+    CREATE TABLE IF NOT EXISTS feature_snapshot (
+        snapshot_id TEXT PRIMARY KEY,
+        as_of TEXT NOT NULL,
+        market_id TEXT NOT NULL,
+        token_id TEXT NOT NULL,
+        feature_version TEXT NOT NULL,
+        inputs_hash TEXT NOT NULL,
+        features_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS signal_decision (
+        signal_id TEXT PRIMARY KEY,
+        snapshot_id TEXT NOT NULL REFERENCES feature_snapshot(snapshot_id),
+        model_version TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('dry_run','shadow','live')),
+        decision TEXT NOT NULL CHECK(decision IN ('TRADE','ABSTAIN')),
+        event_cluster_id TEXT NOT NULL DEFAULT '',
+        as_of TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS intention_to_trade (
+        candidate_id TEXT PRIMARY KEY,
+        signal_id TEXT,
+        mode TEXT NOT NULL CHECK(mode IN ('dry_run','shadow','live')),
+        outcome TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}'
+    );
+
+    CREATE TABLE IF NOT EXISTS risk_reservation (
+        reservation_id TEXT PRIMARY KEY,
+        signal_id TEXT NOT NULL,
+        event_cluster_id TEXT NOT NULL,
+        amount_usdc REAL NOT NULL CHECK(amount_usdc > 0),
+        max_loss_usdc REAL NOT NULL CHECK(max_loss_usdc > 0),
+        status TEXT NOT NULL CHECK(status IN ('ACTIVE','CONSUMED','RELEASED','EXPIRED')),
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        released_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_risk_active ON risk_reservation(status, expires_at, event_cluster_id);
+
+    CREATE TABLE IF NOT EXISTS core_trade_intent (
+        intent_id TEXT PRIMARY KEY,
+        signal_id TEXT NOT NULL,
+        reservation_id TEXT NOT NULL REFERENCES risk_reservation(reservation_id),
+        idempotency_key TEXT NOT NULL UNIQUE,
+        mode TEXT NOT NULL CHECK(mode IN ('dry_run','shadow','live')),
+        status TEXT NOT NULL,
+        market_id TEXT NOT NULL,
+        token_id TEXT NOT NULL,
+        event_cluster_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS intent_transition (
+        transition_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        intent_id TEXT NOT NULL REFERENCES core_trade_intent(intent_id),
+        from_status TEXT,
+        to_status TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_intent_transition ON intent_transition(intent_id, transition_id);
+    CREATE TABLE IF NOT EXISTS core_fill (
+        fill_id TEXT PRIMARY KEY,
+        intent_id TEXT NOT NULL REFERENCES core_trade_intent(intent_id),
+        order_attempt_id TEXT NOT NULL,
+        exchange_order_id TEXT NOT NULL,
+        token_id TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        UNIQUE(exchange_order_id, fill_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS root_position (
+        root_position_id TEXT PRIMARY KEY,
+        strategy_version TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('dry_run','shadow','live')),
+        market_id TEXT NOT NULL,
+        token_id TEXT NOT NULL,
+        event_cluster_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        opened_at TEXT,
+        closed_at TEXT,
+        shares REAL NOT NULL DEFAULT 0,
+        cost_basis_usdc REAL NOT NULL DEFAULT 0,
+        realized_pnl_usdc REAL,
+        censored_reason TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS position_event (
+        position_event_id TEXT PRIMARY KEY,
+        root_position_id TEXT NOT NULL REFERENCES root_position(root_position_id),
+        event_type TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        external_ref TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ledger_batch (
+        batch_id TEXT PRIMARY KEY,
+        external_ref TEXT NOT NULL UNIQUE,
+        event_type TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('dry_run','shadow','live')),
+        root_position_id TEXT,
+        created_at TEXT NOT NULL,
+        previous_hash TEXT NOT NULL,
+        batch_hash TEXT NOT NULL UNIQUE,
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE TABLE IF NOT EXISTS ledger_line (
+        line_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT NOT NULL REFERENCES ledger_batch(batch_id),
+        account TEXT NOT NULL,
+        asset TEXT NOT NULL,
+        debit REAL NOT NULL DEFAULT 0 CHECK(debit >= 0),
+        credit REAL NOT NULL DEFAULT 0 CHECK(credit >= 0),
+        valuation_usdc REAL NOT NULL,
+        memo TEXT NOT NULL DEFAULT '',
+        CHECK((debit > 0 AND credit = 0) OR (credit > 0 AND debit = 0))
+    );
+    CREATE INDEX IF NOT EXISTS idx_ledger_position ON ledger_batch(root_position_id, occurred_at);
+
+    CREATE TABLE IF NOT EXISTS account_snapshot (
+        snapshot_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        observed_at TEXT NOT NULL,
+        cash_usdc REAL NOT NULL,
+        positions_value_usdc REAL NOT NULL,
+        equity_usdc REAL NOT NULL,
+        payload_json TEXT NOT NULL,
+        source_hash TEXT NOT NULL UNIQUE
+    );
+    CREATE TABLE IF NOT EXISTS reconciliation_break (
+        break_id TEXT PRIMARY KEY,
+        snapshot_id TEXT NOT NULL REFERENCES account_snapshot(snapshot_id),
+        severity TEXT NOT NULL,
+        difference_usdc REAL NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('OPEN','EXPLAINED','RESOLVED')),
+        detected_at TEXT NOT NULL,
+        resolved_at TEXT,
+        explanation TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS live_arm (
+        arm_id TEXT PRIMARY KEY,
+        issued_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        max_total_usdc REAL NOT NULL CHECK(max_total_usdc > 0),
+        max_order_usdc REAL NOT NULL CHECK(max_order_usdc > 0),
+        consumed_usdc REAL NOT NULL DEFAULT 0 CHECK(consumed_usdc >= 0),
+        revoked_at TEXT,
+        operator_hash TEXT NOT NULL,
+        reason TEXT NOT NULL
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS evaluation_record (
+        root_position_id TEXT PRIMARY KEY REFERENCES root_position(root_position_id),
+        strategy_version TEXT NOT NULL,
+        feature_version TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('dry_run','shadow','live')),
+        market_id TEXT NOT NULL,
+        market_cohort TEXT NOT NULL,
+        event_cluster_id TEXT NOT NULL,
+        event_time TEXT NOT NULL,
+        decision_at TEXT NOT NULL,
+        available_at TEXT NOT NULL,
+        ingested_at TEXT NOT NULL,
+        resolved_at TEXT NOT NULL,
+        status TEXT NOT NULL,
+        outcome INTEGER CHECK(outcome IN (0,1) OR outcome IS NULL),
+        predicted_probability REAL NOT NULL CHECK(predicted_probability BETWEEN 0 AND 1),
+        market_probability REAL NOT NULL CHECK(market_probability BETWEEN 0 AND 1),
+        pnl_usdc REAL,
+        fee_usdc REAL NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_evaluation_partition
+        ON evaluation_record(mode,strategy_version,resolved_at);
+
+    CREATE TABLE IF NOT EXISTS feature_snapshot_event (
+        snapshot_id TEXT NOT NULL REFERENCES feature_snapshot(snapshot_id),
+        event_id TEXT NOT NULL REFERENCES canonical_event(event_id),
+        PRIMARY KEY(snapshot_id,event_id)
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_snapshot_event_no_update
+    BEFORE UPDATE ON feature_snapshot_event BEGIN
+        SELECT RAISE(ABORT, 'snapshot evidence is immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_snapshot_event_no_delete
+    BEFORE DELETE ON feature_snapshot_event BEGIN
+        SELECT RAISE(ABORT, 'snapshot evidence is immutable');
+    END;
+
+    CREATE TABLE IF NOT EXISTS admission_run (
+        admission_id TEXT PRIMARY KEY,
+        model_version TEXT NOT NULL,
+        feature_version TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode='shadow'),
+        period_start TEXT NOT NULL,
+        period_end TEXT NOT NULL,
+        root_position_count INTEGER NOT NULL CHECK(root_position_count >= 0),
+        passed INTEGER NOT NULL CHECK(passed IN (0,1)),
+        report_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_admission_live_gate
+        ON admission_run(passed,model_version,expires_at,created_at);
+
+    CREATE TABLE IF NOT EXISTS model_artifact (
+        model_version TEXT PRIMARY KEY,
+        feature_version TEXT NOT NULL,
+        training_mode TEXT NOT NULL CHECK(training_mode='shadow'),
+        training_start TEXT NOT NULL,
+        training_end TEXT NOT NULL,
+        sample_count INTEGER NOT NULL CHECK(sample_count >= 0),
+        artifact_json TEXT NOT NULL,
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS reconciliation_break_resolution (
+        resolution_id TEXT PRIMARY KEY,
+        break_id TEXT NOT NULL REFERENCES reconciliation_break(break_id),
+        evidence_snapshot_id TEXT NOT NULL REFERENCES account_snapshot(snapshot_id),
+        resolved_at TEXT NOT NULL,
+        explanation TEXT NOT NULL,
+        UNIQUE(break_id,evidence_snapshot_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS history_rebuild_run (
+        rebuild_id TEXT PRIMARY KEY,
+        source_watermark_id TEXT NOT NULL,
+        event_count INTEGER NOT NULL,
+        complete INTEGER NOT NULL CHECK(complete IN (0,1)),
+        report_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS worker_cursor (
+        worker_name TEXT PRIMARY KEY,
+        cursor_value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_evaluation_no_update
+    BEFORE UPDATE ON evaluation_record BEGIN
+        SELECT RAISE(ABORT, 'evaluation records are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_evaluation_no_delete
+    BEFORE DELETE ON evaluation_record BEGIN
+        SELECT RAISE(ABORT, 'evaluation records are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_admission_no_update
+    BEFORE UPDATE ON admission_run BEGIN
+        SELECT RAISE(ABORT, 'admission runs are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_admission_no_delete
+    BEFORE DELETE ON admission_run BEGIN
+        SELECT RAISE(ABORT, 'admission runs are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_model_artifact_no_update
+    BEFORE UPDATE ON model_artifact BEGIN
+        SELECT RAISE(ABORT, 'model artifacts are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_model_artifact_no_delete
+    BEFORE DELETE ON model_artifact BEGIN
+        SELECT RAISE(ABORT, 'model artifacts are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_break_resolution_no_update
+    BEFORE UPDATE ON reconciliation_break_resolution BEGIN
+        SELECT RAISE(ABORT, 'break resolutions are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_break_resolution_no_delete
+    BEFORE DELETE ON reconciliation_break_resolution BEGIN
+        SELECT RAISE(ABORT, 'break resolutions are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_history_rebuild_no_update
+    BEFORE UPDATE ON history_rebuild_run BEGIN
+        SELECT RAISE(ABORT, 'history rebuild reports are immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_history_rebuild_no_delete
+    BEFORE DELETE ON history_rebuild_run BEGIN
+        SELECT RAISE(ABORT, 'history rebuild reports are immutable');
+    END;
+    """,
+)
+
+
+class TradingCoreDB:
+    """Owns schema creation and short SQLite transactions.
+
+    The object intentionally creates a fresh connection for each transaction;
+    this avoids sharing a connection between ingestion and execution workers.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+
+    def connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+
+    @contextmanager
+    def transaction(self, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def migrate(self) -> None:
+        with self.transaction() as conn:
+            for index, sql in enumerate(MIGRATIONS, start=1):
+                conn.executescript(sql)
+                conn.execute(
+                    "INSERT OR IGNORE INTO core_schema_version(version, applied_at) VALUES(?, datetime('now'))",
+                    (index,),
+                )
+
+    def quick_check(self) -> str:
+        conn = self.connect()
+        try:
+            return str(conn.execute("PRAGMA quick_check").fetchone()[0])
+        finally:
+            conn.close()

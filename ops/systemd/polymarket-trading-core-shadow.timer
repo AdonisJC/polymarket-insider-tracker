@@ -1,0 +1,11 @@
+[Unit]
+Description=Run evidence-gated shadow decisions every 30 seconds
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=30s
+AccuracySec=2s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Bridge confirmed Polygon fills every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:20
+Persistent=true
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

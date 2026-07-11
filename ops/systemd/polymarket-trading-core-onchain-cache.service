@@ -1,0 +1,13 @@
+[Unit]
+Description=Bridge confirmed Polygon fills into the Polymarket trading core
+After=network-online.target polymarket-smart-money@onchain-indexer.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/srv/polymarket-insider-tracker/current
+EnvironmentFile=/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+ExecStart=/srv/polymarket-insider-tracker/current/scripts/run_trading_core.sh onchain-cache-sync
+NoNewPrivileges=true
+PrivateTmp=true

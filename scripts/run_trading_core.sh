@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE="${1:-audit}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+PYTHON="${PROJECT_ROOT}/venv/bin/python"
+
+if [[ ! -x "${PYTHON}" ]]; then
+  PYTHON="${PROJECT_ROOT}/.venv/bin/python"
+fi
+if [[ ! -x "${PYTHON}" ]]; then
+  echo "trading core virtualenv python not found" >&2
+  exit 1
+fi
+
+export PYTHONPATH="${PROJECT_ROOT}/src:${PYTHONPATH:-}"
+cd -- "${PROJECT_ROOT}"
+
+case "${MODE}" in
+  init) exec "${PYTHON}" scripts/trading_core.py init ;;
+  audit) exec "${PYTHON}" scripts/trading_core.py audit ;;
+  account-sync) exec "${PYTHON}" scripts/trading_core.py sync-account ;;
+  onchain-cache-sync) exec "${PYTHON}" scripts/trading_core.py sync-onchain-cache ;;
+  collateral-sync) exec "${PYTHON}" scripts/trading_core.py sync-collateral ;;
+  rebuild-history) exec "${PYTHON}" scripts/trading_core.py rebuild-history ;;
+  clob-stream) exec "${PYTHON}" scripts/trading_core.py stream-clob ;;
+  shadow-once) exec "${PYTHON}" scripts/trading_core.py shadow-once ;;
+  refresh-universe) exec "${PYTHON}" scripts/trading_core.py refresh-universe ;;
+  *) echo "unknown trading core mode: ${MODE}" >&2; exit 2 ;;
+esac

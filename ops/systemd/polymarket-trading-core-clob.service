@@ -1,0 +1,20 @@
+[Unit]
+Description=Polymarket evidence-gated CLOB market stream
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/srv/polymarket-insider-tracker/current
+EnvironmentFile=/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+ExecStart=/srv/polymarket-insider-tracker/current/scripts/run_trading_core.sh clob-stream
+Restart=on-failure
+RestartSec=5
+RuntimeMaxSec=3600
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

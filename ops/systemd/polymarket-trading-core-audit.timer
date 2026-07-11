@@ -1,0 +1,11 @@
+[Unit]
+Description=Audit Polymarket trading-core invariants every five minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
