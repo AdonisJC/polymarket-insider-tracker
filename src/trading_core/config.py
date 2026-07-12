@@ -121,7 +121,7 @@ class CoreConfig:
                 "weights": dict(selection.weights),
             },
             "executability": "shadow-live-executability-v1",
-            "markout_model": "side-specific-time-bounded-recent15m-v3",
+            "markout_model": "side-specific-second-observations-recent15m-v4",
             "forward_evidence_policy": "arrival-positive-only-1s-optional-evidence90-v1",
             "inventory_accounting": "maker-versioned-inventory-v1",
             "valuation_policy": "fail-closed-complete-mid-v1",

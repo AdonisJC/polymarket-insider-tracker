@@ -332,6 +332,22 @@ class TestMakerDurability(unittest.TestCase):
             60,
         )
 
+    def test_unchanged_mid_is_retained_once_per_second_for_markouts(self):
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = CoreConfig()
+        worker._mid_history = {}
+        worker.book_manager = SimpleNamespace(book=lambda _token: OrderBook(
+            token_id="yes",
+            bids=[BookLevel(price=.4, size=10)],
+            asks=[BookLevel(price=.6, size=10)],
+        ))
+        start = utc_now()
+        worker._remember_mid("yes", start)
+        worker._remember_mid("yes", start + timedelta(milliseconds=100))
+        worker._remember_mid("yes", start + timedelta(seconds=1.1))
+        self.assertEqual(len(worker._mid_history["yes"]), 2)
+        self.assertEqual([mid for _at, mid in worker._mid_history["yes"]], [.5, .5])
+
     def test_exit_depth_uses_bids_and_research_requires_complete_arrival_evidence(self):
         worker = object.__new__(MarketMakerWorker)
         worker.config = CoreConfig()

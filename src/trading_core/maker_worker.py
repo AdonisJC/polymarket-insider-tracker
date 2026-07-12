@@ -675,9 +675,14 @@ class MarketMakerWorker:
         mid = book.mid_price()
         if rows and observed_at < rows[-1][0]:
             return
-        if rows and abs(rows[-1][1] - mid) <= 1e-12:
-            return
-        rows.append((observed_at, mid))
+        # A markout is an observation at a horizon, not merely a price-change
+        # event.  Dropping unchanged mids creates artificial gaps (for example
+        # a 60s markout can exist while 10s is missing).  Mirror the persisted
+        # state plane and retain one latest observation per token/second.
+        if rows and int(rows[-1][0].timestamp()) == int(observed_at.timestamp()):
+            rows[-1] = (observed_at, mid)
+        else:
+            rows.append((observed_at, mid))
         cutoff = utc_now() - timedelta(
             seconds=_MARKET_TRADE_WINDOW_SECONDS + _MARKET_HISTORY_MARGIN_SECONDS,
         )

@@ -162,7 +162,7 @@ scripts/run_trading_core.sh backup-core \
 ## 验证
 
 ```bash
-python -m unittest discover -s src/tests -v   # 162 tests
+python -m unittest discover -s src/tests -v   # 163 tests
 python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```
