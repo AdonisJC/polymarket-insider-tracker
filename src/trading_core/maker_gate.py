@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import json
 import os
 from typing import Mapping
 
@@ -24,11 +25,13 @@ class MakerLiveGate:
         self,
         db: TradingCoreDB,
         strategy_version: str,
+        data_quality_version: str = "maker-feed-v2",
         environment: Mapping[str, str] | None = None,
         max_arm_ttl_seconds: int = 3600,
     ):
         self.db = db
         self.strategy_version = strategy_version
+        self.data_quality_version = data_quality_version
         self.environment = environment if environment is not None else os.environ
         self.max_arm_ttl_seconds = max(1, int(max_arm_ttl_seconds))
 
@@ -44,9 +47,14 @@ class MakerLiveGate:
         try:
             admission = conn.execute(
                 """SELECT admission_id FROM admission_run
-                     WHERE mode='shadow' AND passed=1 AND model_version=? AND expires_at>?
+                     WHERE mode='shadow' AND passed=1 AND model_version=?
+                       AND feature_version=? AND expires_at>?
                      ORDER BY created_at DESC LIMIT 1""",
-                (self.strategy_version, iso_utc(now)),
+                (
+                    self.strategy_version,
+                    f"maker-forward-fill-v2:{self.data_quality_version}",
+                    iso_utc(now),
+                ),
             ).fetchone()
             if admission is None:
                 return MakerGateDecision(False, "no current passed maker shadow admission")
@@ -65,6 +73,18 @@ class MakerLiveGate:
                 return MakerGateDecision(False, "account, position, or maker reconciliation is not clean")
             if not int(blockers["fresh_truth"]):
                 return MakerGateDecision(False, "account truth is stale")
+            geoblock = conn.execute(
+                """SELECT complete,checked_at,details_json FROM source_watermark
+                     WHERE source='polymarket_geoblock' AND stream='trading_egress'"""
+            ).fetchone()
+            if geoblock is None or parse_utc(str(geoblock["checked_at"])) < now - timedelta(minutes=10):
+                return MakerGateDecision(False, "Polymarket trading-egress eligibility is stale")
+            try:
+                geoblock_details = json.loads(str(geoblock["details_json"] or "{}"))
+            except json.JSONDecodeError:
+                return MakerGateDecision(False, "Polymarket trading-egress eligibility is malformed")
+            if not int(geoblock["complete"]) or bool(geoblock_details.get("blocked", True)):
+                return MakerGateDecision(False, "Polymarket blocks opening orders from this trading egress")
             capital = conn.execute(
                 """SELECT
                     (SELECT cash_usdc FROM account_snapshot ORDER BY observed_at DESC LIMIT 1) cash,

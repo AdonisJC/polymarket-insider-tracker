@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh Polymarket trading-egress eligibility every five minutes
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+AccuracySec=10s
+Persistent=true
+Unit=polymarket-trading-core-geoblock.service
+
+[Install]
+WantedBy=timers.target

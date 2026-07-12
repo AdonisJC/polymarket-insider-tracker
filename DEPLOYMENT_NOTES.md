@@ -1,11 +1,11 @@
 # Polymarket Market Maker Deployment Notes
 
-Deployment date: `2026-07-11` (maker-production-r19)
+Deployment date: `2026-07-12` (maker-production-r20)
 Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 
 ## Layout
 
-- Release directory: `/srv/polymarket-insider-tracker/releases/20260711-maker-production-r19`
+- Release directory: `/srv/polymarket-insider-tracker/releases/20260712-maker-production-r20`
 - Current symlink: `/srv/polymarket-insider-tracker/current`
 - Shared data: `/srv/polymarket-insider-tracker/shared/data`
 - Shared virtualenv: `/srv/polymarket-insider-tracker/shared/venv`
@@ -28,14 +28,13 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 | polymarket-trading-core-clob | CLOB WebSocket market stream |
 | polymarket-smart-money-dashboard | Dashboard API server (port 8787) |
 | polymarket-trading-core-maker | Durable shadow market-maker worker |
-| polymarket-trading-core-maker-user | Authenticated confirmed fill stream (live only) |
 
 ### Timers
 
 | Timer | Frequency | Activates |
 |---|---|---|
 | polymarket-trading-core-onchain-cache | 1 min | Bridge Polygon fills → canonical events |
-| polymarket-trading-core-shadow | 30 sec | Shadow decision worker |
+| polymarket-trading-core-geoblock | 5 min | Fail-closed trading-egress eligibility |
 | polymarket-trading-core-account | 5 min | Account truth sync |
 | polymarket-trading-core-audit | 5 min | System audit |
 | polymarket-trading-core-universe | 15 min | Refresh active token universe |
@@ -47,6 +46,8 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 
 ### Stopped (legacy)
 
+- `polymarket-trading-core-shadow.timer` — stopped + disabled (replaced by Maker Shadow)
+- `polymarket-trading-core-maker-user.service` — stopped + disabled during Shadow
 - `polymarket-smart-money-reconciler.timer` — stopped + disabled
 - `polymarket-smart-money-live-position-sentinel.timer` — stopped + disabled
 - `polymarket-smart-money-global-trades-refresh.timer` — stopped + disabled
@@ -58,22 +59,29 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://localhost:8787/api/overview` returns JSON with `mode: shadow`
-6. `python -m unittest discover -s src/tests` passes (98 tests)
+6. `python -m unittest discover -s src/tests` passes (146 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
-## r19 verified runtime
+## r20 promotion contract
 
-- `current` resolves to `20260711-maker-production-r19`.
-- CLOB, Dashboard, and Maker services are active; Maker Admission timer is enabled.
-- Maker user stream is intentionally inactive in Shadow.
-- 98 tests pass on the host and SQLite `quick_check` is `ok`.
-- Stable Shadow quotes retain queue priority; verified active risk is below the configured 100 USDC cap.
-- Live maker orders, active arms, and `ACK_UNKNOWN` maker orders are all zero.
+- Promotion is complete only after `current` resolves to `20260712-maker-production-r20`.
+- CLOB, Dashboard, and Maker services must be active; Maker Admission timer must be enabled.
+- Maker user stream must remain inactive in Shadow.
+- 146 tests must pass on the host and SQLite `quick_check` must be `ok` before r20 promotion.
+- Maker strategy/evidence identity is `maker-as-v3 / maker-feed-v2:<evidence_profile fingerprint>`; r19 or mismatched critical-config evidence is retained but excluded from r20 Admission.
+- CLOB subscribes only to the bounded hot execution universe and follows atomic Token-file changes without restarting the systemd service.
+- `polymarket-trading-core-shadow.timer` must remain disabled as a redundant legacy direction worker; Maker Shadow is the only active trading-research worker.
+- `polymarket-trading-core-geoblock.timer` must publish fail-closed trading-egress eligibility every five minutes.
+- Stable Shadow quotes must retain queue priority; verified active risk must remain below the configured 100 USDC cap.
+- Live maker orders, active arms, and `ACK_UNKNOWN` maker orders must all be zero.
 - Maker Admission is fail-closed until at least 28 days, 500 fills, positive net PnL, positive daily-PnL lower confidence bound, and acceptable drawdown.
 - System audit currently blocks Live on 33 imported historical redeemable positions (`unlinked_positions`). Redemption is a separate real-money operation and was not executed during deployment.
-- The verified snapshot had 19 resting Shadow orders and approximately 95.019 USDC active risk under the 100 USDC cap; these counts are observations, not fixed configuration or profitability evidence.
-- A steady Maker cycle was observed at approximately 0.23 seconds. The configured 5-second interval controls when the next check begins; unchanged quotes are retained rather than canceled and recreated.
-- Pre-r19 database backup: `/srv/polymarket-insider-tracker/shared/backups/trading-core-v2-pre-r19.sqlite3`.
+- The deployed hot universe contains 80 execution Token IDs; the adjacent discovery file contained 1,454 Token IDs at final verification and changes on each refresh.
+- The post-microbatch canary persisted 47,948 CLOB events with 110 throttled shard/aggregate watermark records and observed zero backpressure disconnects or SQLite lock errors. This is a short deployment canary, not the required 24-hour reliability proof.
+- A later Hanoi path outage produced one heartbeat deadline at 05:30:30 UTC; CLOB reconnected at 05:30:37 and Maker resumed by 05:30:54. Recovery was fail-closed with no SQLite backpressure/lock, but this confirms the current proxy path is Shadow-grade rather than Live-grade.
+- The final Maker snapshot had 2 resting Shadow orders, zero worker errors, no unsubscribed target markets, and `degraded` status because only healthy/economic markets remain active. Counts are observations, not profitability evidence.
+- Mihomo fallback selected Hanoi: 3/3 checks succeeded at 535–578 ms; Japan succeeded 1/3 and remains backup only. The official geoblock endpoint reported the Hanoi/VN egress unblocked during deployment.
+- Consistent pre-r20 backup (WAL checkpoint clean, SHA-256 verified): `/srv/polymarket-insider-tracker/shared/backups/r20-pre-consistent-20260712T044628Z`.
 
 ## CLI commands
 

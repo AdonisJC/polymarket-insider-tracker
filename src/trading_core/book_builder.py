@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import logging
 from typing import Iterable, Mapping
 
-from .contracts import CanonicalEvent, iso_utc, utc_now
+from .contracts import CanonicalEvent, iso_utc, parse_utc, utc_now
 
 LOGGER = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ class OrderBook:
     bids: list[BookLevel] = field(default_factory=list)
     asks: list[BookLevel] = field(default_factory=list)
     last_update_ts: str = ""
+    last_ws_snapshot_ts: str = ""
     tick_size: float = 0.01
 
     def best_bid(self) -> BookLevel | None:
@@ -73,6 +74,21 @@ class OrderBook:
         return bool(self.bids) and bool(self.asks)
 
 
+@dataclass(frozen=True, slots=True)
+class BookHealth:
+    token_id: str
+    ready: bool
+    transport_healthy: bool
+    snapshot_current: bool
+    fresh: bool
+    two_sided: bool
+    gap_open: bool
+    connection_epoch: str = ""
+    snapshot_at: str = ""
+    last_update_at: str = ""
+    reason: str = ""
+
+
 class LiveOrderBookManager:
     """Maintains a collection of live order books indexed by token_id.
 
@@ -89,6 +105,67 @@ class LiveOrderBookManager:
 
     def all_tokens(self) -> Iterable[str]:
         return tuple(self._books.keys())
+
+    def health(
+        self,
+        token_id: str,
+        *,
+        max_age_seconds: int,
+        require_ws: bool,
+        transport_healthy: bool = False,
+        connection_epoch: str = "",
+        gap_open: bool = True,
+        transport_reason: str = "",
+    ) -> BookHealth:
+        """Return fail-closed readiness without mutating book timestamps.
+
+        A transport heartbeat proves only that a shard is connected.  When WS
+        is required, the token must also have received a BOOK_SNAPSHOT during
+        the shard's current connection epoch.  REST reconciliation may refresh
+        book levels, but it cannot close a WebSocket evidence gap.
+        """
+        book = self.book(token_id)
+        two_sided = bool(book and book.is_two_sided())
+        last_update = str(book.last_update_ts) if book else ""
+        snapshot_at = str(book.last_ws_snapshot_ts) if book else ""
+        fresh = False
+        if last_update:
+            try:
+                fresh = (utc_now() - parse_utc(last_update)).total_seconds() <= max_age_seconds
+            except ValueError:
+                fresh = False
+
+        snapshot_current = not require_ws
+        if require_ws and snapshot_at and connection_epoch:
+            try:
+                snapshot_current = parse_utc(snapshot_at) >= parse_utc(connection_epoch)
+            except ValueError:
+                snapshot_current = False
+        effective_transport = transport_healthy if require_ws else True
+        effective_gap = (gap_open or not snapshot_current) if require_ws else False
+        ready = effective_transport and snapshot_current and fresh and two_sided and not effective_gap
+        reasons = []
+        if not effective_transport:
+            reasons.append(transport_reason or "CLOB transport unavailable")
+        if not snapshot_current:
+            reasons.append("current connection epoch has no token snapshot")
+        if not fresh:
+            reasons.append("book is stale")
+        if not two_sided:
+            reasons.append("book is not two-sided")
+        return BookHealth(
+            token_id=token_id,
+            ready=ready,
+            transport_healthy=effective_transport,
+            snapshot_current=snapshot_current,
+            fresh=fresh,
+            two_sided=two_sided,
+            gap_open=effective_gap,
+            connection_epoch=connection_epoch,
+            snapshot_at=snapshot_at,
+            last_update_at=last_update,
+            reason="; ".join(reasons),
+        )
 
     def apply_event(self, event: CanonicalEvent) -> None:
         if not event.token_id:
@@ -144,6 +221,7 @@ class LiveOrderBookManager:
         book.bids = sorted(self._parse_levels(record, "bids"), key=lambda x: x.price, reverse=True)
         book.asks = sorted(self._parse_levels(record, "asks"), key=lambda x: x.price)
         book.last_update_ts = event.available_at.isoformat()
+        book.last_ws_snapshot_ts = event.available_at.isoformat()
 
     def _apply_delta(self, event: CanonicalEvent) -> None:
         book = self._ensure_book(event.token_id)

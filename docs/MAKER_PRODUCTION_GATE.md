@@ -6,6 +6,8 @@
 
 Shadow Fill 采用 `trade-through-queue-v1`：同价成交先消耗下单时看到的队列前置量；市场成交价格严格穿过报价时，按价格优先规则成交剩余挂单。该模型有意不假设“挂单就成交”。
 
+`maker-feed-v2` 是可读的基础标签；系统会把 `require_ws`、Fill 模型、队列假设、报价参数、风险上限和市场筛选阈值生成稳定的 `evidence_profile` 指纹。Maker 订单、Fill、库存、指标和 Admission 必须使用完全相同的派生 `evidence_version`。关键参数变化会撤销旧配置订单并开启独立证据窗口，不能靠保持同一个人工版本名混用结果。当前指纹可从 `maker-state.json` 和 Admission 报告审计。
+
 ## 数据闭环
 
 1. `active-markets.json` 保留 condition、YES/NO 配对、流动性、结算时间、费用和奖励字段。
@@ -20,12 +22,13 @@ Shadow Fill 采用 `trade-through-queue-v1`：同价成交先消耗下单时看�
 - `POLYMARKET_CORE_MODE=live`
 - `POLYMARKET_CORE_LIVE_ENABLED=1`
 - `POLYMARKET_CORE_MAKER_LIVE_READY=1`
-- 最近 24 小时内存在 `maker-as-v2` 的通过型 Shadow Admission
+- 最近 24 小时内存在 `maker-as-v3 / maker-feed-v2:<evidence_profile 指纹>` 的完全匹配型 Shadow Admission
 - Shadow 至少达到配置的天数与 Fill 数
 - 净 mark-to-market PnL 大于零
 - 日 PnL 单侧 95% 置信下界大于零
 - 最大回撤不超过配置
 - CLOB 市场流、认证用户流和全部必要数据水位新鲜完整
+- 官方 geoblock 检查新鲜且允许从实际交易出口开新仓
 - 最新账户真值不超过十分钟
 - 无未解释对账差异、未知订单结果或隔离持仓
 - 存在未过期、金额受限的数据库 Live arm

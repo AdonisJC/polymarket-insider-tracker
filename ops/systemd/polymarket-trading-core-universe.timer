@@ -5,6 +5,7 @@ Description=Refresh active Polymarket token universe every fifteen minutes
 OnBootSec=30s
 OnUnitActiveSec=15min
 AccuracySec=30s
+RandomizedDelaySec=120s
 Persistent=true
 
 [Install]

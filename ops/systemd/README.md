@@ -15,10 +15,10 @@
   polymarket-trading-core-universe.timer        每 15 分钟：市场宇宙刷新
   <- polymarket-smart-money-onchain-indexer.timer  每 3 分钟：Polygon OrderFilled 索引
   -> polymarket-trading-core-onchain-cache.timer   每分钟：链上成交桥接
-  -> polymarket-trading-core-shadow.timer           每 30 秒：Shadow 决策 worker
   -> polymarket-trading-core-account.timer          每 5 分钟：账户真值同步
   -> polymarket-trading-core-audit.timer             每 5 分钟：系统审计
   -> polymarket-trading-core-maker-admission.timer    每天：Maker 统计准入
+  -> polymarket-trading-core-geoblock.timer          每 5 分钟：交易出口地域资格
 
 基础设施定时器（保留）：
   polymarket-smart-money-account-truth.timer    每 5 分钟：账户真值发布
@@ -48,6 +48,7 @@ polymarket-smart-money-global-trades-refresh.timer  已停止 + 禁用
 
 ```bash
 sudo cp ops/systemd/polymarket-trading-core-*.service /etc/systemd/system/
+sudo cp ops/systemd/polymarket-trading-core-*.timer /etc/systemd/system/
 sudo cp ops/systemd/polymarket-smart-money-dashboard.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now \
@@ -55,14 +56,14 @@ sudo systemctl enable --now \
   polymarket-smart-money-dashboard.service \
   polymarket-trading-core-universe.timer \
   polymarket-trading-core-onchain-cache.timer \
-  polymarket-trading-core-shadow.timer \
   polymarket-trading-core-account.timer \
   polymarket-trading-core-audit.timer \
+  polymarket-trading-core-geoblock.timer \
   polymarket-trading-core-maker.service \
   polymarket-trading-core-maker-admission.timer
 ```
 
-`polymarket-trading-core-maker-user.service` 不得在 Shadow 启用；它只在通过 Admission 后的 tiny-live 阶段与 Maker 一起启动。
+`polymarket-trading-core-maker-user.service` 不得在 Shadow 启用；它只在通过 Admission 后的 tiny-live 阶段与 Maker 一起启动。旧 `polymarket-trading-core-shadow.timer` 必须保持 disabled，它属于已退役的方向信号 worker。
 
 ## CLI 入口
 
@@ -70,6 +71,6 @@ sudo systemctl enable --now \
 scripts/run_trading_core.sh <mode>
 ```
 
-可用模式：`init` / `audit` / `account-sync` / `onchain-cache-sync` / `collateral-sync` / `rebuild-history` / `clob-stream` / `shadow-once` / `refresh-universe` / `import-external-positions` / `market-make-once` / `market-make` / `maker-admission` / `maker-user-stream` / `dashboard`
+可用模式：`init` / `audit` / `account-sync` / `onchain-cache-sync` / `collateral-sync` / `rebuild-history` / `clob-stream` / `shadow-once` / `refresh-universe` / `geoblock-check` / `import-external-positions` / `market-make-once` / `market-make` / `maker-admission` / `maker-user-stream` / `dashboard`
 
 `audit` 返回退出码 2 表示证据门未满足；systemd 将 2 视为预期的"尚不可实盘"，不是服务崩溃。

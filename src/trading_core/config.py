@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 
-from .contracts import ContractError, ExecutionMode
+from .contracts import ContractError, ExecutionMode, stable_id
 
 
 def _float(name: str, default: float) -> float:
@@ -66,9 +66,11 @@ class CoreConfig:
     maker_requote_interval_seconds: int = 5
     maker_min_markets: int = 3
     maker_max_markets: int = 20
+    maker_candidate_markets: int = 40
     maker_min_market_liquidity_usdc: float = 10000.0
     maker_min_time_to_resolution_seconds: int = 86400
-    maker_strategy_version: str = "maker-as-v2"
+    maker_strategy_version: str = "maker-as-v3"
+    maker_data_quality_version: str = "maker-feed-v2"
     maker_market_catalog_path: str = "data/runtime/active-markets.json"
     maker_book_stale_seconds: int = 90
     maker_event_poll_seconds: float = 1.0
@@ -79,7 +81,60 @@ class CoreConfig:
     maker_min_admission_days: int = 28
     maker_max_drawdown_usdc: float = 25.0
     maker_min_probability: float = 0.05
+    maker_min_research_score: float = 30.0
     maker_require_ws: bool = True
+
+    @property
+    def maker_evidence_profile(self) -> dict[str, object]:
+        """Frozen inputs that define whether maker evidence is comparable.
+
+        The operator-facing data-quality name remains readable, while the
+        derived fingerprint prevents a run with weaker feed, fill, quoting, or
+        selection assumptions from satisfying a gate for another run.
+        Runtime mode is deliberately excluded so Shadow evidence can gate the
+        identical tiny-Live policy.
+        """
+        return {
+            "profile_schema": 2,
+            "strategy_version": self.maker_strategy_version,
+            "data_quality_base": self.maker_data_quality_version,
+            "require_ws": self.maker_require_ws,
+            "fill_model": "trade-through-queue-v1",
+            "clob_persistence": "bounded-atomic-microbatch-500ms-v1",
+            "market_selection": "maker-market-economics-v1",
+            "executability": "shadow-live-executability-v1",
+            "markout_model": "side-specific-bounded-horizon-v1",
+            "inventory_accounting": "maker-versioned-inventory-v1",
+            "valuation_policy": "fail-closed-complete-mid-v1",
+            "rest_reconcile": "bounded-progressive-6x3s-v1",
+            "admission_policy": "continuous-complete-exposure-v1",
+            "evidence_gap_policy": "per-order-censor-ratio-gated-v1",
+            "max_censored_ratio": self.max_censored_ratio,
+            "post_only": True,
+            "gamma": self.maker_gamma,
+            "min_spread": self.maker_min_spread,
+            "max_spread": self.maker_max_spread,
+            "order_size_usdc": self.maker_order_size_usdc,
+            "max_inventory_usdc": self.maker_max_inventory_usdc,
+            "requote_seconds": self.maker_requote_interval_seconds,
+            "book_stale_seconds": self.maker_book_stale_seconds,
+            "min_book_depth_usdc": self.maker_min_book_depth_usdc,
+            "max_total_exposure_usdc": self.maker_max_total_exposure_usdc,
+            "shadow_queue_fraction": self.maker_shadow_queue_fraction,
+            "min_probability": self.maker_min_probability,
+            "min_research_score": self.maker_min_research_score,
+            "min_market_liquidity_usdc": self.maker_min_market_liquidity_usdc,
+            "min_time_to_resolution_seconds": self.maker_min_time_to_resolution_seconds,
+            "min_markets": self.maker_min_markets,
+            "max_markets": self.maker_max_markets,
+            "candidate_markets": self.maker_candidate_markets,
+            "clob_min_order_usdc": self.clob_min_order_usdc,
+        }
+
+    @property
+    def maker_evidence_version(self) -> str:
+        digest = stable_id("maker_evidence_profile", self.maker_evidence_profile).rsplit("_", 1)[-1]
+        return f"{self.maker_data_quality_version}:{digest[:16]}"
 
     @classmethod
     def from_env(cls) -> "CoreConfig":
@@ -120,9 +175,11 @@ class CoreConfig:
             maker_requote_interval_seconds=_int("POLYMARKET_CORE_MAKER_REQUOTE_SECONDS", 5),
             maker_min_markets=_int("POLYMARKET_CORE_MAKER_MIN_MARKETS", 3),
             maker_max_markets=_int("POLYMARKET_CORE_MAKER_MAX_MARKETS", 20),
+            maker_candidate_markets=_int("POLYMARKET_CORE_MAKER_CANDIDATE_MARKETS", 40),
             maker_min_market_liquidity_usdc=_float("POLYMARKET_CORE_MAKER_MIN_LIQUIDITY", 10000.0),
             maker_min_time_to_resolution_seconds=_int("POLYMARKET_CORE_MAKER_MIN_TTR_SECONDS", 86400),
-            maker_strategy_version=os.getenv("POLYMARKET_CORE_MAKER_STRATEGY_VERSION", "maker-as-v2"),
+            maker_strategy_version=os.getenv("POLYMARKET_CORE_MAKER_STRATEGY_VERSION", "maker-as-v3"),
+            maker_data_quality_version=os.getenv("POLYMARKET_CORE_MAKER_DATA_QUALITY_VERSION", "maker-feed-v2"),
             maker_market_catalog_path=os.getenv(
                 "POLYMARKET_CORE_MARKET_CATALOG", "data/runtime/active-markets.json"
             ),
@@ -135,6 +192,7 @@ class CoreConfig:
             maker_min_admission_days=_int("POLYMARKET_CORE_MAKER_MIN_ADMISSION_DAYS", 28),
             maker_max_drawdown_usdc=_float("POLYMARKET_CORE_MAKER_MAX_DRAWDOWN_USDC", 25.0),
             maker_min_probability=_float("POLYMARKET_CORE_MAKER_MIN_PROBABILITY", 0.05),
+            maker_min_research_score=_float("POLYMARKET_CORE_MAKER_MIN_RESEARCH_SCORE", 30.0),
             maker_require_ws=_bool("POLYMARKET_CORE_MAKER_REQUIRE_WS", True),
         )
         config.validate()
@@ -166,9 +224,15 @@ class CoreConfig:
             raise ContractError("maker spread bounds are invalid")
         if self.maker_requote_interval_seconds <= 0 or self.maker_book_stale_seconds <= 0:
             raise ContractError("maker timing must be positive")
+        if self.maker_min_markets <= 0 or self.maker_max_markets < self.maker_min_markets:
+            raise ContractError("maker market counts are invalid")
+        if self.maker_candidate_markets < self.maker_max_markets:
+            raise ContractError("maker candidate markets must cover maker max markets")
         if not 0 <= self.maker_shadow_queue_fraction <= 5:
             raise ContractError("maker shadow queue fraction must be within [0,5]")
         if self.maker_max_total_exposure_usdc < self.maker_max_inventory_usdc:
             raise ContractError("maker total exposure must cover per-token inventory")
         if not 0 < self.maker_min_probability < 0.5:
             raise ContractError("maker minimum probability must be within (0,0.5)")
+        if not 0 <= self.maker_min_research_score <= 100:
+            raise ContractError("maker research score must be within [0,100]")

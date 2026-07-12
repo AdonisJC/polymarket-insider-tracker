@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import math
 from typing import Any, Mapping
 
 from .contracts import ExecutionMode, iso_utc, stable_id, stable_json, utc_now
@@ -25,6 +26,14 @@ class MakerInventory:
     rebate_usdc: float
 
 
+class IncompleteMakerValuationError(RuntimeError):
+    """Raised when a non-zero strategy inventory lacks a trustworthy price."""
+
+    def __init__(self, token_ids: list[str]):
+        self.token_ids = tuple(sorted(set(token_ids)))
+        super().__init__(f"maker inventory valuation is incomplete for: {', '.join(self.token_ids)}")
+
+
 class MakerStore:
     """SQLite-backed maker state. Every mutable order update has an audit event."""
 
@@ -37,6 +46,7 @@ class MakerStore:
         client_order_id: str,
         mode: ExecutionMode,
         strategy_version: str,
+        data_quality_version: str = "legacy-unversioned",
         market_id: str,
         token_id: str,
         complement_token_id: str,
@@ -62,12 +72,12 @@ class MakerStore:
                 return str(existing["order_id"])
             conn.execute(
                 """INSERT INTO maker_order(
-                       order_id,client_order_id,mode,strategy_version,market_id,token_id,
+                       order_id,client_order_id,mode,strategy_version,data_quality_version,market_id,token_id,
                        complement_token_id,side,price,size,queue_ahead,status,created_at,
                        updated_at,metadata_json
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    order_id, client_order_id, mode.value, strategy_version, market_id,
+                    order_id, client_order_id, mode.value, strategy_version, data_quality_version, market_id,
                     token_id, complement_token_id, side, price, size, max(0.0, queue_ahead),
                     "PENDING", iso_utc(now), iso_utc(now), stable_json(dict(metadata or {})),
                 ),
@@ -150,13 +160,15 @@ class MakerStore:
             conn.execute(
                 """INSERT INTO maker_fill(
                        fill_id,order_id,exchange_trade_id,source_event_id,mode,market_id,
-                       token_id,side,price,size,fee_usdc,rebate_usdc,occurred_at,metadata_json
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       token_id,side,price,size,fee_usdc,rebate_usdc,occurred_at,metadata_json,
+                       strategy_version,data_quality_version
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     fill_id, order_id, exchange_trade_id, dedupe, order["mode"],
                     order["market_id"], order["token_id"], order["side"], fill_price,
                     actual, max(0.0, fee_usdc), max(0.0, rebate_usdc),
                     iso_utc(occurred_at), stable_json(dict(metadata or {})),
+                    order["strategy_version"], order["data_quality_version"],
                 ),
             )
             total_filled = float(order["filled_size"]) + actual
@@ -172,16 +184,31 @@ class MakerStore:
             self._apply_inventory(
                 conn, str(order["mode"]), str(order["token_id"]), str(order["side"]),
                 actual, fill_price, fee_usdc, rebate_usdc, occurred_at,
+                str(order["strategy_version"]), str(order["data_quality_version"]),
             )
             return fill_id
 
-    def inventory(self, mode: ExecutionMode, token_id: str) -> MakerInventory:
+    def inventory(
+        self,
+        mode: ExecutionMode,
+        token_id: str,
+        *,
+        strategy_version: str | None = None,
+        data_quality_version: str | None = None,
+    ) -> MakerInventory:
         conn = self.db.connect()
         try:
-            row = conn.execute(
-                "SELECT * FROM maker_inventory WHERE mode=? AND token_id=?",
-                (mode.value, token_id),
-            ).fetchone()
+            if strategy_version is not None and data_quality_version is not None:
+                row = conn.execute(
+                    """SELECT * FROM maker_inventory_versioned
+                         WHERE mode=? AND strategy_version=? AND data_quality_version=? AND token_id=?""",
+                    (mode.value, strategy_version, data_quality_version, token_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM maker_inventory WHERE mode=? AND token_id=?",
+                    (mode.value, token_id),
+                ).fetchone()
         finally:
             conn.close()
         if row is None:
@@ -191,6 +218,33 @@ class MakerStore:
             float(row["realized_pnl_usdc"]), float(row["fee_usdc"]),
             float(row["rebate_usdc"]),
         )
+
+    def inventories(
+        self,
+        mode: ExecutionMode,
+        *,
+        strategy_version: str,
+        data_quality_version: str,
+    ) -> list[MakerInventory]:
+        conn = self.db.connect()
+        try:
+            rows = conn.execute(
+                """SELECT * FROM maker_inventory_versioned
+                     WHERE mode=? AND strategy_version=? AND data_quality_version=?
+                       AND ABS(shares)>1e-9
+                     ORDER BY token_id""",
+                (mode.value, strategy_version, data_quality_version),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            MakerInventory(
+                str(row["token_id"]), float(row["shares"]), float(row["cost_basis_usdc"]),
+                float(row["realized_pnl_usdc"]), float(row["fee_usdc"]),
+                float(row["rebate_usdc"]),
+            )
+            for row in rows
+        ]
 
     def cursor(self, worker_name: str) -> int:
         conn = self.db.connect()
@@ -211,28 +265,54 @@ class MakerStore:
                 (worker_name, max(0, int(event_rowid)), iso_utc(utc_now())),
             )
 
-    def snapshot_metrics(self, mode: ExecutionMode, mid_prices: Mapping[str, float]) -> dict[str, Any]:
+    def snapshot_metrics(
+        self,
+        mode: ExecutionMode,
+        mid_prices: Mapping[str, float],
+        *,
+        strategy_version: str = "legacy-unversioned",
+        data_quality_version: str = "legacy-unversioned",
+    ) -> dict[str, Any]:
         conn = self.db.connect()
         try:
             inventories = conn.execute(
-                "SELECT * FROM maker_inventory WHERE mode=?", (mode.value,)
+                """SELECT * FROM maker_inventory_versioned
+                     WHERE mode=? AND strategy_version=? AND data_quality_version=?""",
+                (mode.value, strategy_version, data_quality_version),
             ).fetchall()
             active = conn.execute(
                 """SELECT COALESCE(SUM(
-                       CASE WHEN side='BUY' THEN price ELSE 1-price END
-                       *(size-filled_size)),0) FROM maker_order
-                     WHERE mode=? AND status IN ('PENDING','RESTING','PARTIAL','CANCEL_PENDING','ACK_UNKNOWN')""",
-                (mode.value,),
+                       CASE WHEN side='BUY' THEN price*(size-filled_size) ELSE 0 END
+                   ),0) FROM maker_order
+                     WHERE mode=? AND strategy_version=? AND data_quality_version=?
+                       AND status IN ('PENDING','RESTING','PARTIAL','CANCEL_PENDING','ACK_UNKNOWN')""",
+                (mode.value, strategy_version, data_quality_version),
             ).fetchone()[0]
             fill_count = conn.execute(
-                "SELECT COUNT(*) FROM maker_fill WHERE mode=?", (mode.value,)
+                """SELECT COUNT(*) FROM maker_fill
+                     WHERE mode=? AND strategy_version=? AND data_quality_version=?""",
+                (mode.value, strategy_version, data_quality_version),
             ).fetchone()[0]
         finally:
             conn.close()
         inventory_value = unrealized = realized = fees = rebates = 0.0
+        def valid_mid(token_id: str) -> bool:
+            try:
+                value = float(mid_prices[token_id])
+            except (KeyError, TypeError, ValueError):
+                return False
+            return math.isfinite(value) and 0 < value < 1
+
+        missing_prices = [
+            str(row["token_id"])
+            for row in inventories
+            if abs(float(row["shares"])) > 1e-9 and not valid_mid(str(row["token_id"]))
+        ]
+        if missing_prices:
+            raise IncompleteMakerValuationError(missing_prices)
         for row in inventories:
             token = str(row["token_id"])
-            mid = float(mid_prices.get(token, 0.0))
+            mid = float(mid_prices[token]) if abs(float(row["shares"])) > 1e-9 else 0.0
             q = float(row["shares"])
             basis = float(row["cost_basis_usdc"])
             inventory_value += abs(q * mid)
@@ -253,20 +333,93 @@ class MakerStore:
             "rebate_usdc": rebates,
             "fill_count": int(fill_count),
         }
-        snapshot_id = stable_id("maker_metric", {"mode": mode.value, "at": iso_utc(now), **payload})
+        snapshot_id = stable_id("maker_metric", {
+            "mode": mode.value,
+            "strategy": strategy_version,
+            "data_quality": data_quality_version,
+            "at": iso_utc(now),
+            **payload,
+        })
         with self.db.transaction() as conn:
             conn.execute(
                 """INSERT INTO maker_metric_snapshot(
                        snapshot_id,mode,observed_at,cash_reserved_usdc,inventory_value_usdc,
-                       realized_pnl_usdc,unrealized_pnl_usdc,fee_usdc,rebate_usdc,fill_count,payload_json
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                       realized_pnl_usdc,unrealized_pnl_usdc,fee_usdc,rebate_usdc,fill_count,payload_json,
+                       strategy_version,data_quality_version
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     snapshot_id, mode.value, iso_utc(now), payload["cash_reserved_usdc"],
                     inventory_value, realized, unrealized, fees, rebates, int(fill_count),
-                    stable_json(payload),
+                    stable_json(payload), strategy_version, data_quality_version,
                 ),
             )
+            self._insert_evidence_observation(
+                conn,
+                mode=mode,
+                strategy_version=strategy_version,
+                data_quality_version=data_quality_version,
+                state="metric_snapshot",
+                complete=True,
+                payload={"snapshot_id": snapshot_id},
+                now=now,
+            )
         return {"snapshot_id": snapshot_id, "observed_at": iso_utc(now), **payload}
+
+    def record_evidence_observation(
+        self,
+        mode: ExecutionMode,
+        *,
+        strategy_version: str,
+        data_quality_version: str,
+        state: str,
+        complete: bool,
+        payload: Mapping[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        now = now or utc_now()
+        with self.db.transaction() as conn:
+            return self._insert_evidence_observation(
+                conn,
+                mode=mode,
+                strategy_version=strategy_version,
+                data_quality_version=data_quality_version,
+                state=state,
+                complete=complete,
+                payload=payload or {},
+                now=now,
+            )
+
+    @staticmethod
+    def _insert_evidence_observation(
+        conn,
+        *,
+        mode: ExecutionMode,
+        strategy_version: str,
+        data_quality_version: str,
+        state: str,
+        complete: bool,
+        payload: Mapping[str, Any],
+        now: datetime,
+    ) -> str:
+        observation_id = stable_id("maker_evidence_observation", {
+            "mode": mode.value,
+            "strategy": strategy_version,
+            "data_quality": data_quality_version,
+            "state": state,
+            "at": iso_utc(now),
+            "payload": dict(payload),
+        })
+        conn.execute(
+            """INSERT OR IGNORE INTO maker_evidence_observation(
+                   observation_id,mode,strategy_version,data_quality_version,
+                   observed_at,state,complete,payload_json
+               ) VALUES(?,?,?,?,?,?,?,?)""",
+            (
+                observation_id, mode.value, strategy_version, data_quality_version,
+                iso_utc(now), state, int(bool(complete)), stable_json(dict(payload)),
+            ),
+        )
+        return observation_id
 
     @staticmethod
     def _event(conn, order_id, previous, target, occurred_at, reason, details) -> None:
@@ -280,10 +433,34 @@ class MakerStore:
         )
 
     @staticmethod
-    def _apply_inventory(conn, mode, token_id, side, size, price, fee, rebate, now) -> None:
-        row = conn.execute(
+    def _apply_inventory(
+        conn, mode, token_id, side, size, price, fee, rebate, now,
+        strategy_version, data_quality_version,
+    ) -> None:
+        versioned = conn.execute(
+            """SELECT * FROM maker_inventory_versioned
+                 WHERE mode=? AND strategy_version=? AND data_quality_version=? AND token_id=?""",
+            (mode, strategy_version, data_quality_version, token_id),
+        ).fetchone()
+        if side == "SELL" and float(size) > float(versioned["shares"] if versioned else 0.0) + 1e-9:
+            raise ValueError("maker SELL fill would create naked versioned inventory")
+        MakerStore._apply_inventory_projection(
+            conn, "maker_inventory_versioned", versioned, mode, token_id, side,
+            size, price, fee, rebate, now, strategy_version, data_quality_version,
+        )
+        legacy = conn.execute(
             "SELECT * FROM maker_inventory WHERE mode=? AND token_id=?", (mode, token_id)
         ).fetchone()
+        MakerStore._apply_inventory_projection(
+            conn, "maker_inventory", legacy, mode, token_id, side,
+            size, price, fee, rebate, now, None, None,
+        )
+
+    @staticmethod
+    def _apply_inventory_projection(
+        conn, table, row, mode, token_id, side, size, price, fee, rebate, now,
+        strategy_version, data_quality_version,
+    ) -> None:
         q = float(row["shares"]) if row else 0.0
         basis = float(row["cost_basis_usdc"]) if row else 0.0
         realized = float(row["realized_pnl_usdc"]) if row else 0.0
@@ -314,12 +491,28 @@ class MakerStore:
         rebates += rebate
         if abs(q) < 1e-9:
             q, basis = 0.0, 0.0
-        conn.execute(
-            """INSERT INTO maker_inventory(
-                   mode,token_id,shares,cost_basis_usdc,realized_pnl_usdc,fee_usdc,rebate_usdc,updated_at
-               ) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(mode,token_id) DO UPDATE SET
-               shares=excluded.shares,cost_basis_usdc=excluded.cost_basis_usdc,
-               realized_pnl_usdc=excluded.realized_pnl_usdc,fee_usdc=excluded.fee_usdc,
-               rebate_usdc=excluded.rebate_usdc,updated_at=excluded.updated_at""",
-            (mode, token_id, q, basis, realized, fees, rebates, iso_utc(now)),
-        )
+        if table == "maker_inventory_versioned":
+            conn.execute(
+                """INSERT INTO maker_inventory_versioned(
+                       mode,strategy_version,data_quality_version,token_id,shares,cost_basis_usdc,
+                       realized_pnl_usdc,fee_usdc,rebate_usdc,updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(mode,strategy_version,data_quality_version,token_id) DO UPDATE SET
+                       shares=excluded.shares,cost_basis_usdc=excluded.cost_basis_usdc,
+                       realized_pnl_usdc=excluded.realized_pnl_usdc,fee_usdc=excluded.fee_usdc,
+                       rebate_usdc=excluded.rebate_usdc,updated_at=excluded.updated_at""",
+                (
+                    mode, strategy_version, data_quality_version, token_id, q, basis,
+                    realized, fees, rebates, iso_utc(now),
+                ),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO maker_inventory(
+                       mode,token_id,shares,cost_basis_usdc,realized_pnl_usdc,fee_usdc,rebate_usdc,updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(mode,token_id) DO UPDATE SET
+                   shares=excluded.shares,cost_basis_usdc=excluded.cost_basis_usdc,
+                   realized_pnl_usdc=excluded.realized_pnl_usdc,fee_usdc=excluded.fee_usdc,
+                   rebate_usdc=excluded.rebate_usdc,updated_at=excluded.updated_at""",
+                (mode, token_id, q, basis, realized, fees, rebates, iso_utc(now)),
+            )

@@ -116,7 +116,7 @@ python -m trading_core.dashboard_api
 
 系统无法保证盈利，也不会声称任何 shadow 结果证明未来收益。做市策略的 edge 来自提供流动性获得的价格补偿，但库存风险可能导致净 PnL 为负。
 
-截至 `maker-production-r19` 的已验证生产状态：系统已经具备可长期收集真实行情与保守 Shadow Fill 证据的生产能力，但尚未取得盈利准入。当前 Admission 为失败状态（样本期和 Fill 数不足，尚无可验证净 PnL）；历史导入的可赎回持仓仍使系统审计以 `unlinked_positions` fail-closed。因而当前结论是“可投产运行 Shadow”，不是“可投真实资金 Live”。
+`maker-production-r20` 使用 `maker-as-v3 / maker-feed-v2:<evidence_profile 指纹>` 重新开始盈利取证：独立文本心跳、0.5 秒有界原子微批、热执行宇宙、逐 Token 快照健康、局部 fail-closed、禁止裸 SELL、经济性市场评分、逐订单缺口 censor、censor 比例门和连续完整暴露时长均已进入生产代码。旧 r19/v2 或不同关键配置的指标不会混入新准入。当前结论仍是“可投产运行 Shadow”，不是“已证明可投真实资金 Live”。
 
 Live arm 只是一把短时操作钥匙，不会绕过准入门。首次 Live 之前还必须启动 `maker-user-stream`，并显式设置 `POLYMARKET_CORE_MAKER_LIVE_READY=1`：
 
@@ -140,7 +140,7 @@ python scripts/trading_core.py revoke-live
 
 ```text
 src/trading_core/   做市交易内核（策略、账本、执行、审计、API）
-src/tests/          测试套件（98 tests）
+src/tests/          测试套件（146 tests）
 dashboard/          前端静态资源（index.html / app.js / style.css）
 scripts/            运维入口（run_trading_core.sh / trading_core.py）
 ops/systemd/        systemd 服务模板

@@ -12,7 +12,6 @@ EnvironmentFile=/srv/polymarket-insider-tracker/shared/polymarket-smart-money.en
 ExecStart=/srv/polymarket-insider-tracker/current/scripts/run_trading_core.sh clob-stream
 Restart=on-failure
 RestartSec=5
-RuntimeMaxSec=3600
 NoNewPrivileges=true
 PrivateTmp=true
 

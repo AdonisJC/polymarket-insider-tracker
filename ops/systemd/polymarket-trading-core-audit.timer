@@ -5,6 +5,7 @@ Description=Audit Polymarket trading-core invariants every five minutes
 OnBootSec=3min
 OnUnitActiveSec=5min
 AccuracySec=15s
+RandomizedDelaySec=60s
 Persistent=true
 
 [Install]

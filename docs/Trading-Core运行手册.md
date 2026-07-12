@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
 > 最后更新：2026-07-11
-> 当前版本：maker-production-r19（持久化订单与保守 Shadow Fill）
+> 当前版本：maker-production-r20（逐 Token 健康与可执行 Shadow）
 
 ## 安全默认值
 
@@ -115,7 +115,7 @@ python scripts/trading_core.py resolve-break \
 
 Shadow 阶段不要执行。即使签发 arm，live gate 仍会复核 admission、数据水位、Account Truth、orphan、ACK_UNKNOWN 和 reconciliation。
 
-`maker-admission` 的退出码 `2` 表示证据不足而被正常拒绝。r19 的默认最低条件为 28 天、500 Fill、净 MTM PnL > 0、单侧 95% 日 PnL 置信下界 > 0，以及最大回撤不超过 25 USDC。Live 还要求 `maker-user-stream` 新鲜且只使用认证频道的 `CONFIRMED` Fill。
+`maker-admission` 的退出码 `2` 表示证据不足而被正常拒绝。r20 的默认最低条件为 28 天、500 Fill、净 MTM PnL > 0、单侧 95% 日 PnL 置信下界 > 0，以及最大回撤不超过 25 USDC。Live 还要求 `maker-user-stream` 新鲜、官方 geoblock 允许开仓，并且只使用认证频道的 `CONFIRMED` Fill。
 
 ```bash
 python scripts/trading_core.py arm-live \
@@ -145,9 +145,9 @@ python -m trading_core.dashboard_api
 ## 验证
 
 ```bash
-python -m unittest discover -s src/tests -v   # 98 tests
+python -m unittest discover -s src/tests -v   # 146 tests
 python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```
 
-当前 r19 验证快照：CLOB、Dashboard、Maker Shadow 正常；Live 开关关闭且无真实 Maker 单、arm 或 `ACK_UNKNOWN`。33 个历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。
+当前 r20 生产合同：CLOB、Dashboard、Maker Shadow 应正常；Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。`maker-as-v3 / maker-feed-v2:<evidence_profile 指纹>` 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。

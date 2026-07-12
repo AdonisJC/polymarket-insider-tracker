@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
-from typing import Any, Iterable, Mapping, Sequence
+from pathlib import Path
+import random
+import time
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .contracts import CanonicalEvent, parse_utc, stable_id, utc_now
 from .event_store import EventStore
@@ -14,6 +19,67 @@ from .event_store import EventStore
 
 MARKET_CHANNEL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 LOGGER = logging.getLogger(__name__)
+HEARTBEAT_INTERVAL_SECONDS = 10.0
+HEARTBEAT_TIMEOUT_SECONDS = 20.0
+WATERMARK_INTERVAL_SECONDS = 10.0
+STABLE_CONNECTION_SECONDS = 60.0
+INITIAL_BACKOFF_SECONDS = 1.0
+MAX_BACKOFF_SECONDS = 30.0
+SEND_TIMEOUT_SECONDS = 10.0
+PERSISTENCE_QUEUE_SIZE = 128
+MICROBATCH_INTERVAL_SECONDS = 0.5
+MICROBATCH_MAX_EVENTS = 1_000
+MICROBATCH_MAX_FRAMES = 500
+
+
+class PersistenceBackpressureError(RuntimeError):
+    """The bounded persistence queue cannot accept another market event."""
+
+
+@dataclass(slots=True)
+class _PersistenceCommand:
+    action: Callable[[], None]
+    error_signal: asyncio.Future[Exception] | None = None
+    acknowledgment: asyncio.Future[None] | None = None
+
+
+def token_shard_index(token_id: str, shard_count: int) -> int:
+    """Stable token-to-connection assignment for a process generation."""
+
+    count = max(1, int(shard_count))
+    digest = stable_id("clob_token_shard", {"token_id": str(token_id)})
+    return int(digest[-16:], 16) % count
+
+
+def shard_membership_digest(tokens: Iterable[str]) -> str:
+    return stable_id(
+        "clob_shard_membership",
+        {"tokens": sorted(str(token) for token in tokens if token)},
+    )[-16:]
+
+
+def token_membership_id(token_id: str) -> str:
+    return stable_id("clob_token_membership", {"token_id": str(token_id)})[-16:]
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _reconnect_schedule(backoff_cap: float, connected_for: float) -> tuple[float, float]:
+    """Return a full-jitter delay and the next exponential cap.
+
+    A TCP handshake alone isn't evidence of a recovered path.  Only an epoch
+    that survives for a full minute earns a reset to the initial backoff.
+    """
+
+    cap = max(INITIAL_BACKOFF_SECONDS, float(backoff_cap))
+    if connected_for >= STABLE_CONNECTION_SECONDS:
+        cap = INITIAL_BACKOFF_SECONDS
+    delay = random.uniform(0.0, cap)
+    return delay, min(MAX_BACKOFF_SECONDS, cap * 2.0)
 
 
 def _event_time(value: Any, fallback: datetime) -> datetime:
@@ -100,48 +166,356 @@ def normalize_market_message(payload: Mapping[str, Any], received_at: datetime |
 
 
 class CLOBMarketStream:
-    def __init__(self, event_store: EventStore, *, endpoint: str = MARKET_CHANNEL, shard_size: int = 750):
+    def __init__(
+        self,
+        event_store: EventStore,
+        *,
+        endpoint: str = MARKET_CHANNEL,
+        shard_size: int = 750,
+        heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
+        heartbeat_timeout_seconds: float = HEARTBEAT_TIMEOUT_SECONDS,
+        watermark_interval_seconds: float = WATERMARK_INTERVAL_SECONDS,
+        send_timeout_seconds: float = SEND_TIMEOUT_SECONDS,
+        persistence_queue_size: int = PERSISTENCE_QUEUE_SIZE,
+        microbatch_interval_seconds: float = MICROBATCH_INTERVAL_SECONDS,
+        microbatch_max_events: int = MICROBATCH_MAX_EVENTS,
+        microbatch_max_frames: int = MICROBATCH_MAX_FRAMES,
+    ):
         self.event_store = event_store
         self.endpoint = endpoint
         self.shard_size = max(1, int(shard_size))
+        self.heartbeat_interval_seconds = max(0.001, float(heartbeat_interval_seconds))
+        self.heartbeat_timeout_seconds = max(
+            self.heartbeat_interval_seconds, float(heartbeat_timeout_seconds),
+        )
+        self.watermark_interval_seconds = max(0.0, float(watermark_interval_seconds))
+        self.send_timeout_seconds = max(0.1, float(send_timeout_seconds))
+        self.persistence_queue_size = max(1, int(persistence_queue_size))
+        self.microbatch_interval_seconds = max(0.001, float(microbatch_interval_seconds))
+        self.microbatch_max_events = max(1, int(microbatch_max_events))
+        self.microbatch_max_frames = max(1, int(microbatch_max_frames))
+        self._last_watermark_write: dict[str, float] = {}
+
+    async def _send_with_deadline(self, socket: Any, payload: str) -> None:
+        # asyncio.wait_for uses the event loop's monotonic clock.
+        await asyncio.wait_for(socket.send(payload), timeout=self.send_timeout_seconds)
+
+    async def _send_heartbeats(self, socket: Any, connection: dict[str, Any]) -> None:
+        """Send Polymarket's text heartbeat independently of market traffic."""
+
+        while True:
+            await asyncio.sleep(self.heartbeat_interval_seconds)
+            last_ping = connection.get("last_ping_at")
+            last_pong = connection.get("last_pong_at")
+            if last_ping is not None and (last_pong is None or last_pong < last_ping):
+                unanswered_since = connection.get("unanswered_since_monotonic")
+                if (
+                    unanswered_since is not None
+                    and time.monotonic() - float(unanswered_since) >= self.heartbeat_timeout_seconds
+                ):
+                    raise TimeoutError("CLOB text heartbeat PONG deadline exceeded")
+            else:
+                connection["unanswered_since_monotonic"] = None
+            await self._send_with_deadline(socket, "PING")
+            sent_at = utc_now()
+            if connection.get("unanswered_since_monotonic") is None:
+                connection["unanswered_since_monotonic"] = time.monotonic()
+            connection["last_ping_at"] = sent_at
+
+    async def _persistence_worker(
+        self,
+        queue: asyncio.Queue[_PersistenceCommand | None],
+    ) -> None:
+        """Run every SQLite mutation serially outside the network event loop."""
+
+        while True:
+            command = await queue.get()
+            try:
+                if command is None:
+                    return
+                try:
+                    await asyncio.to_thread(command.action)
+                except Exception as exc:
+                    if command.error_signal is not None and not command.error_signal.done():
+                        command.error_signal.set_result(exc)
+                    if command.acknowledgment is not None and not command.acknowledgment.done():
+                        command.acknowledgment.set_exception(exc)
+                else:
+                    if command.acknowledgment is not None and not command.acknowledgment.done():
+                        command.acknowledgment.set_result(None)
+            finally:
+                queue.task_done()
+
+    @staticmethod
+    def _enqueue_persistence(
+        queue: asyncio.Queue[_PersistenceCommand | None],
+        action: Callable[[], None],
+        error_signal: asyncio.Future[Exception],
+    ) -> None:
+        if error_signal.done():
+            raise error_signal.result()
+        try:
+            queue.put_nowait(_PersistenceCommand(action, error_signal=error_signal))
+        except asyncio.QueueFull as exc:
+            raise PersistenceBackpressureError("CLOB persistence queue is full") from exc
+
+    async def _persist_barrier(
+        self,
+        queue: asyncio.Queue[_PersistenceCommand | None],
+        writer_task: asyncio.Task[None],
+        action: Callable[[], None],
+    ) -> None:
+        acknowledgment = asyncio.get_running_loop().create_future()
+        await queue.put(_PersistenceCommand(action, acknowledgment=acknowledgment))
+        done, _ = await asyncio.wait(
+            (acknowledgment, writer_task), return_when=asyncio.FIRST_COMPLETED,
+        )
+        if writer_task in done:
+            await writer_task
+            raise RuntimeError("CLOB persistence worker stopped unexpectedly")
+        await acknowledgment
+
+    async def _stop_persistence_worker(
+        self,
+        queue: asyncio.Queue[_PersistenceCommand | None],
+        writer_task: asyncio.Task[None],
+    ) -> None:
+        if writer_task.done():
+            await writer_task
+            return
+        await queue.put(None)
+        await writer_task
+
+    @staticmethod
+    def _read_token_file(path: Path) -> tuple[str, ...]:
+        values = (
+            line.strip()
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+        return tuple(dict.fromkeys(values))
+
+    async def _wait_for_token_change(
+        self, path: Path, current: tuple[str, ...], poll_seconds: float,
+    ) -> tuple[str, ...]:
+        while True:
+            await asyncio.sleep(max(1.0, poll_seconds))
+            try:
+                updated = self._read_token_file(path)
+            except OSError:
+                continue
+            if updated != current:
+                return updated
+
+    async def run_following_file(self, path: str | Path, *, poll_seconds: float = 5.0) -> int:
+        """Follow the atomic token file using in-place official subscriptions."""
+
+        token_path = Path(path)
+        tokens = self._read_token_file(token_path)
+        if not tokens:
+            raise ValueError("hot execution token file is empty")
+        initialized_at = utc_now()
+        shard_count = max(1, (len(tokens) + self.shard_size - 1) // self.shard_size)
+        while shard_count > 1:
+            initial_shards = [
+                tuple(token for token in tokens if token_shard_index(token, shard_count) == index)
+                for index in range(shard_count)
+            ]
+            if all(initial_shards):
+                break
+            shard_count -= 1
+        initial_shards = [
+            tuple(token for token in tokens if token_shard_index(token, shard_count) == index)
+            for index in range(shard_count)
+        ]
+        generation = stable_id(
+            "clob_subscription",
+            {
+                "ordered_tokens": list(tokens),
+                "shards": [shard_membership_digest(shard) for shard in initial_shards],
+                "shard_size": self.shard_size,
+                "started_at": _iso(initialized_at),
+            },
+        )[-12:]
+        update_queues: list[
+            asyncio.Queue[tuple[tuple[str, ...], asyncio.Future[None]]]
+        ] = [asyncio.Queue() for _ in range(shard_count)]
+        stream_task = asyncio.create_task(
+            self._run_generation(
+                initial_shards,
+                generation=generation,
+                initialized_at=initialized_at,
+                stop_after_messages=None,
+                update_queues=update_queues,
+            ),
+            name="clob-hot-universe",
+        )
+        watch_task: asyncio.Task[tuple[str, ...]] | None = None
+        current = tokens
+        try:
+            while True:
+                watch_task = asyncio.create_task(
+                    self._wait_for_token_change(token_path, current, poll_seconds),
+                    name="clob-hot-universe-watch",
+                )
+                done, _ = await asyncio.wait(
+                    (stream_task, watch_task), return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stream_task in done:
+                    return stream_task.result()
+                updated = watch_task.result()
+                LOGGER.info(
+                    "CLOB hot universe changed (%s -> %s tokens); updating subscriptions in place",
+                    len(current), len(updated),
+                )
+                acknowledgments = []
+                for index, update_queue in enumerate(update_queues):
+                    desired = tuple(
+                        token for token in updated
+                        if token_shard_index(token, shard_count) == index
+                    )
+                    acknowledgment = asyncio.get_running_loop().create_future()
+                    acknowledgments.append(acknowledgment)
+                    await update_queue.put((desired, acknowledgment))
+                outcomes = await asyncio.gather(*acknowledgments, return_exceptions=True)
+                for index, outcome in enumerate(outcomes):
+                    if isinstance(outcome, BaseException):
+                        LOGGER.warning(
+                            "CLOB shard %s dynamic subscription failed; shard is reconnecting: %s",
+                            index, outcome,
+                        )
+                current = updated
+                watch_task = None
+        finally:
+            tasks: list[asyncio.Task[Any]] = [stream_task]
+            if watch_task is not None:
+                tasks.append(watch_task)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _record_watermark(self, *, stream: str, force: bool = False, **kwargs: Any) -> bool:
+        now = time.monotonic()
+        last = self._last_watermark_write.get(stream)
+        if (
+            not force
+            and last is not None
+            and now - last < self.watermark_interval_seconds
+        ):
+            return False
+        self.event_store.record_watermark(stream=stream, **kwargs)
+        self._last_watermark_write[stream] = now
+        return True
+
+    @staticmethod
+    def _connection_details(connection: Mapping[str, Any]) -> dict[str, str | None]:
+        return {
+            "connected_at": _iso(connection.get("connected_at")),
+            "last_rx_at": _iso(connection.get("last_rx_at")),
+            "last_ping_at": _iso(connection.get("last_ping_at")),
+            "last_pong_at": _iso(connection.get("last_pong_at")),
+        }
 
     async def run(self, asset_ids: Sequence[str], *, stop_after_messages: int | None = None) -> int:
         tokens = tuple(dict.fromkeys(str(value) for value in asset_ids if value))
         if not tokens:
             raise ValueError("at least one asset id is required")
+        initialized_at = utc_now()
+        shard_count = max(1, (len(tokens) + self.shard_size - 1) // self.shard_size)
+        while shard_count > 1:
+            shards = [
+                tuple(token for token in tokens if token_shard_index(token, shard_count) == index)
+                for index in range(shard_count)
+            ]
+            if all(shards):
+                break
+            shard_count -= 1
+        shards = [
+            tuple(token for token in tokens if token_shard_index(token, shard_count) == index)
+            for index in range(shard_count)
+        ]
         generation = stable_id(
             "clob_subscription",
-            {"tokens": sorted(tokens), "shard_size": self.shard_size},
+            {
+                "ordered_tokens": list(tokens),
+                "shards": [shard_membership_digest(shard) for shard in shards],
+                "shard_size": self.shard_size,
+                "started_at": _iso(initialized_at),
+            },
         )[-12:]
-        shards = [tokens[index:index + self.shard_size] for index in range(0, len(tokens), self.shard_size)]
-        initialized_at = utc_now()
-        for index, shard in enumerate(shards):
-            self.event_store.record_watermark(
-                source="clob_market_ws",
-                stream=f"market:{generation}:{index}",
-                covered_from=initialized_at,
-                covered_until=initialized_at,
-                observed_count=0,
-                cursor="0",
-                complete=False,
-                checked_at=initialized_at,
-                details={"asset_count": len(shard), "generation": generation, "shard": index},
-            )
-        self._refresh_aggregate(generation, len(shards))
-        results = await asyncio.gather(
-            *(
-                self._run_shard(
-                    shard,
-                    stream=f"market:{generation}:{index}",
-                    generation=generation,
-                    shard_index=index,
-                    shard_count=len(shards),
-                    stop_after_messages=stop_after_messages,
-                )
-                for index, shard in enumerate(shards)
-            )
+        return await self._run_generation(
+            shards,
+            generation=generation,
+            initialized_at=initialized_at,
+            stop_after_messages=stop_after_messages,
         )
-        return sum(results)
+
+    async def _run_generation(
+        self,
+        shards: Sequence[Sequence[str]],
+        *,
+        generation: str,
+        initialized_at: datetime,
+        stop_after_messages: int | None,
+        update_queues: Sequence[asyncio.Queue[tuple[tuple[str, ...], asyncio.Future[None]]]] | None = None,
+    ) -> int:
+        queue: asyncio.Queue[_PersistenceCommand | None] = asyncio.Queue(
+            maxsize=self.persistence_queue_size,
+        )
+        writer_task = asyncio.create_task(
+            self._persistence_worker(queue), name=f"clob-persistence-{generation}",
+        )
+
+        def initialize() -> None:
+            for index, shard in enumerate(shards):
+                self._record_watermark(
+                    source="clob_market_ws",
+                    stream=f"market:{generation}:{index}",
+                    covered_from=initialized_at,
+                    covered_until=initialized_at,
+                    observed_count=0,
+                    cursor="0",
+                    complete=False,
+                    checked_at=initialized_at,
+                    details={
+                        "asset_count": len(shard), "generation": generation, "shard": index,
+                        "membership_digest": shard_membership_digest(shard),
+                        "membership_token_ids": [token_membership_id(token) for token in shard],
+                        "token_epoch_overrides": {},
+                    },
+                    force=True,
+                )
+            self._refresh_aggregate(generation, len(shards), force=True)
+
+        try:
+            await self._persist_barrier(queue, writer_task, initialize)
+            results = await asyncio.gather(
+                *(
+                    self._run_shard(
+                        shard,
+                        stream=f"market:{generation}:{index}",
+                        generation=generation,
+                        shard_index=index,
+                        shard_count=len(shards),
+                        stop_after_messages=stop_after_messages,
+                        persistence_queue=queue,
+                        writer_task=writer_task,
+                        update_queue=(update_queues[index] if update_queues else None),
+                    )
+                    for index, shard in enumerate(shards)
+                )
+            )
+            return sum(results)
+        finally:
+            cleanup = asyncio.create_task(
+                self._stop_persistence_worker(queue, writer_task),
+            )
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
 
     async def _run_shard(
         self,
@@ -152,23 +526,35 @@ class CLOBMarketStream:
         shard_index: int,
         shard_count: int,
         stop_after_messages: int | None,
+        persistence_queue: asyncio.Queue[_PersistenceCommand | None],
+        writer_task: asyncio.Task[None],
+        update_queue: asyncio.Queue[tuple[tuple[str, ...], asyncio.Future[None]]] | None,
     ) -> int:
         try:
             import websockets
         except ImportError as exc:  # pragma: no cover - deployment dependency
             raise RuntimeError("websockets dependency is required") from exc
         received = 0
-        backoff = 1.0
+        backoff = INITIAL_BACKOFF_SECONDS
         continuous_from = utc_now()
+        active_tokens = set(str(token) for token in tokens if token)
+        token_epoch_overrides: dict[str, datetime] = {}
         # Avoid a cold-start handshake burst against the public endpoint.
         await asyncio.sleep(min(8.0, shard_index * 0.75))
         while stop_after_messages is None or received < stop_after_messages:
+            connected_monotonic: float | None = None
+            connection: dict[str, Any] | None = None
+            current_update_ack: asyncio.Future[None] | None = None
+            pending_events: list[CanonicalEvent] = []
+            pending_received_at: datetime | None = None
+            pending_frames = 0
+            pending_heartbeat = False
             try:
                 async with websockets.connect(
                     self.endpoint,
                     # Polymarket specifies text PING/PONG heartbeats.  Control
                     # frame keepalive can falsely time out behind the host's
-                    # HTTP proxy; the receive loop below owns the heartbeat.
+                    # HTTP proxy; a dedicated task below owns the heartbeat.
                     ping_interval=None,
                     open_timeout=30,
                     max_size=8 * 1024 * 1024,
@@ -176,62 +562,242 @@ class CLOBMarketStream:
                     # Reconnect starts a fresh continuous window: the server
                     # will send a BOOK_SNAPSHOT that re-syncs the book state.
                     continuous_from = utc_now()
-                    await socket.send(json.dumps({
-                        "assets_ids": list(tokens),
+                    connected_monotonic = time.monotonic()
+                    connection = {
+                        "connected_at": continuous_from,
+                        "last_rx_at": None,
+                        "last_ping_at": None,
+                        "last_pong_at": None,
+                        "unanswered_since_monotonic": None,
+                    }
+                    token_epoch_overrides = {}
+                    await self._send_with_deadline(socket, json.dumps({
+                        "assets_ids": sorted(active_tokens),
                         "type": "market",
                         "custom_feature_enabled": True,
                     }))
-                    backoff = 1.0
-                    while stop_after_messages is None or received < stop_after_messages:
-                        try:
-                            raw = await asyncio.wait_for(socket.recv(), timeout=10)
-                        except asyncio.TimeoutError:
-                            await socket.send("PING")
-                            continue
-                        received_at = utc_now()
-                        if isinstance(raw, bytes):
-                            raw = raw.decode("utf-8", errors="replace")
-                        if str(raw).strip().upper() == "PONG":
-                            self.event_store.record_watermark(
-                                source="clob_market_ws",
-                                stream=stream,
-                                covered_from=continuous_from,
-                                covered_until=received_at,
-                                observed_count=received,
-                                cursor=str(received),
-                                complete=True,
-                                checked_at=received_at,
-                                details={
-                                    "asset_count": len(tokens),
-                                    "generation": generation,
-                                    "shard": shard_index,
-                                    "heartbeat": True,
-                                },
+                    heartbeat_task = asyncio.create_task(
+                        self._send_heartbeats(socket, connection),
+                        name=f"clob-heartbeat-{shard_index}",
+                    )
+                    persistence_error: asyncio.Future[Exception] = (
+                        asyncio.get_running_loop().create_future()
+                    )
+                    receive_task = asyncio.create_task(socket.recv())
+                    update_task = (
+                        asyncio.create_task(update_queue.get())
+                        if update_queue is not None
+                        else None
+                    )
+                    flush_timer = asyncio.create_task(
+                        asyncio.sleep(self.microbatch_interval_seconds),
+                    )
+                    epoch_complete = False
+
+                    def details(*, heartbeat: bool = False) -> dict[str, Any]:
+                        value: dict[str, Any] = {
+                            "asset_count": len(active_tokens),
+                            "generation": generation,
+                            "shard": shard_index,
+                            "membership_digest": shard_membership_digest(active_tokens),
+                            "membership_token_ids": [
+                                token_membership_id(token) for token in sorted(active_tokens)
+                            ],
+                            "token_epoch_overrides": {
+                                token: _iso(epoch)
+                                for token, epoch in token_epoch_overrides.items()
+                                if token in active_tokens
+                            },
+                            **self._connection_details(connection),
+                        }
+                        if heartbeat:
+                            value["heartbeat"] = True
+                        return value
+
+                    def mark_pending(
+                        *,
+                        received_at: datetime,
+                        event_batch: tuple[CanonicalEvent, ...] = (),
+                        heartbeat: bool = False,
+                    ) -> None:
+                        nonlocal pending_received_at, pending_frames, pending_heartbeat
+                        pending_events.extend(event_batch)
+                        pending_received_at = received_at
+                        if event_batch:
+                            pending_frames += 1
+                        pending_heartbeat = pending_heartbeat or heartbeat
+
+                    def flush_pending(*, force: bool = False) -> bool:
+                        nonlocal pending_events, pending_received_at, pending_frames, pending_heartbeat
+                        if pending_received_at is None:
+                            return False
+                        event_batch = tuple(pending_events)
+                        captured_received_at = pending_received_at
+                        captured_details = details(heartbeat=pending_heartbeat and not event_batch)
+                        captured_count = received
+                        captured_complete = epoch_complete
+
+                        def persist() -> None:
+                            now = time.monotonic()
+                            last = self._last_watermark_write.get(stream)
+                            watermark_due = (
+                                force
+                                or last is None
+                                or now - last >= self.watermark_interval_seconds
                             )
-                            self._refresh_aggregate(generation, shard_count)
-                            continue
-                        decoded = json.loads(raw)
-                        messages: Iterable[Any] = decoded if isinstance(decoded, list) else (decoded,)
-                        for message in messages:
-                            if not isinstance(message, Mapping):
-                                continue
-                            self.event_store.append_many(normalize_market_message(message, received_at))
-                        received += 1
-                        self.event_store.record_watermark(
-                            source="clob_market_ws",
-                            stream=stream,
-                            covered_from=continuous_from,
-                            covered_until=received_at,
-                            observed_count=received,
-                            cursor=str(received),
-                            complete=True,
-                            checked_at=received_at,
-                            details={"asset_count": len(tokens), "generation": generation, "shard": shard_index},
+                            persisted = False
+                            if event_batch and watermark_due:
+                                self.event_store.append_many_and_watermark(
+                                    event_batch,
+                                    source="clob_market_ws",
+                                    stream=stream,
+                                    covered_from=continuous_from,
+                                    covered_until=captured_received_at,
+                                    observed_count=captured_count,
+                                    cursor=str(captured_count),
+                                    complete=captured_complete,
+                                    checked_at=captured_received_at,
+                                    details=captured_details,
+                                )
+                                self._last_watermark_write[stream] = now
+                                persisted = True
+                            elif event_batch:
+                                self.event_store.append_many(event_batch)
+                            elif watermark_due:
+                                persisted = self._record_watermark(
+                                    source="clob_market_ws",
+                                    stream=stream,
+                                    covered_from=continuous_from,
+                                    covered_until=captured_received_at,
+                                    observed_count=captured_count,
+                                    cursor=str(captured_count),
+                                    complete=captured_complete,
+                                    checked_at=captured_received_at,
+                                    details=captured_details,
+                                    force=force,
+                                )
+                            if persisted:
+                                self._refresh_aggregate(
+                                    generation, shard_count, force=False,
+                                )
+
+                        self._enqueue_persistence(
+                            persistence_queue, persist, persistence_error,
                         )
-                        self._refresh_aggregate(generation, shard_count)
+                        pending_events = []
+                        pending_received_at = None
+                        pending_frames = 0
+                        pending_heartbeat = False
+                        return True
+
+                    try:
+                        while stop_after_messages is None or received < stop_after_messages:
+                            waiters: list[asyncio.Future[Any] | asyncio.Task[Any]] = [
+                                receive_task, heartbeat_task, persistence_error, writer_task,
+                            ]
+                            if update_task is not None:
+                                waiters.append(update_task)
+                            waiters.append(flush_timer)
+                            done, _ = await asyncio.wait(
+                                waiters,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if writer_task in done:
+                                await writer_task
+                                raise RuntimeError("CLOB persistence worker stopped unexpectedly")
+                            if persistence_error in done:
+                                raise persistence_error.result()
+                            if heartbeat_task in done:
+                                receive_task.cancel()
+                                with suppress(asyncio.CancelledError):
+                                    await receive_task
+                                await heartbeat_task
+                                raise RuntimeError("CLOB heartbeat task stopped unexpectedly")
+                            if update_task is not None and update_task in done:
+                                flush_pending()
+                                desired, current_update_ack = update_task.result()
+                                desired_tokens = set(desired)
+                                added = desired_tokens - active_tokens
+                                removed = active_tokens - desired_tokens
+                                # Desired membership is committed in memory first;
+                                # a send failure reconnects with this exact set.
+                                active_tokens.clear()
+                                active_tokens.update(desired_tokens)
+                                changed_at = utc_now()
+                                for token in removed:
+                                    token_epoch_overrides.pop(token, None)
+                                for token in added:
+                                    token_epoch_overrides[token] = changed_at
+                                if removed:
+                                    await self._send_with_deadline(socket, json.dumps({
+                                        "assets_ids": sorted(removed),
+                                        "operation": "unsubscribe",
+                                    }))
+                                if added:
+                                    await self._send_with_deadline(socket, json.dumps({
+                                        "assets_ids": sorted(added),
+                                        "operation": "subscribe",
+                                        "custom_feature_enabled": True,
+                                    }))
+                                mark_pending(received_at=changed_at)
+                                flush_pending(force=True)
+                                if not current_update_ack.done():
+                                    current_update_ack.set_result(None)
+                                current_update_ack = None
+                                update_task = asyncio.create_task(update_queue.get())
+                            if receive_task in done:
+                                raw = receive_task.result()
+                                receive_task = asyncio.create_task(socket.recv())
+                                received_at = utc_now()
+                                connection["last_rx_at"] = received_at
+                                if isinstance(raw, bytes):
+                                    raw = raw.decode("utf-8", errors="replace")
+                                if str(raw).strip().upper() == "PONG":
+                                    connection["last_pong_at"] = received_at
+                                    connection["unanswered_since_monotonic"] = None
+                                    epoch_complete = True
+                                    mark_pending(received_at=received_at, heartbeat=True)
+                                else:
+                                    decoded = json.loads(raw)
+                                    messages: Iterable[Any] = decoded if isinstance(decoded, list) else (decoded,)
+                                    events: list[CanonicalEvent] = []
+                                    for message in messages:
+                                        if isinstance(message, Mapping):
+                                            events.extend(normalize_market_message(message, received_at))
+                                    received += 1
+                                    epoch_complete = True
+                                    mark_pending(
+                                        received_at=received_at,
+                                        event_batch=tuple(events),
+                                    )
+                            if (
+                                len(pending_events) >= self.microbatch_max_events
+                                or pending_frames >= self.microbatch_max_frames
+                                or flush_timer in done
+                            ):
+                                flush_pending()
+                            if flush_timer in done:
+                                flush_timer = asyncio.create_task(
+                                    asyncio.sleep(self.microbatch_interval_seconds),
+                                )
+                        flush_pending(force=True)
+                        await self._persist_barrier(
+                            persistence_queue, writer_task, lambda: None,
+                        )
+                        if persistence_error.done():
+                            raise persistence_error.result()
+                    finally:
+                        tasks = [receive_task, heartbeat_task, flush_timer]
+                        if update_task is not None:
+                            tasks.append(update_task)
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if current_update_ack is not None and not current_update_ack.done():
+                    current_update_ack.set_exception(exc)
                 if stop_after_messages is not None:
                     raise
                 failed_at = utc_now()
@@ -242,29 +808,77 @@ class CLOBMarketStream:
                     type(exc).__name__,
                     error_text,
                 )
-                self.event_store.record_watermark(
-                    source="clob_market_ws",
-                    stream=stream,
-                    covered_from=continuous_from,
-                    covered_until=failed_at,
-                    observed_count=received,
-                    cursor=str(received),
-                    complete=False,
-                    checked_at=failed_at,
-                    details={
-                        "asset_count": len(tokens),
-                        "generation": generation,
-                        "shard": shard_index,
-                        "gap_reason": type(exc).__name__,
-                        "gap_detail": error_text[:500],
+                details = {
+                    "asset_count": len(active_tokens),
+                    "generation": generation,
+                    "shard": shard_index,
+                    "membership_digest": shard_membership_digest(active_tokens),
+                    "membership_token_ids": [
+                        token_membership_id(token) for token in sorted(active_tokens)
+                    ],
+                    "token_epoch_overrides": {
+                        token: _iso(epoch)
+                        for token, epoch in token_epoch_overrides.items()
+                        if token in active_tokens
                     },
+                    "gap_reason": type(exc).__name__,
+                    "gap_detail": error_text[:500],
+                }
+                if connection is not None:
+                    details.update(self._connection_details(connection))
+                pending_failure_events = tuple(pending_events)
+                def persist_failure() -> None:
+                    if pending_failure_events:
+                        self.event_store.append_many_and_watermark(
+                            pending_failure_events,
+                            source="clob_market_ws",
+                            stream=stream,
+                            covered_from=continuous_from,
+                            covered_until=failed_at,
+                            observed_count=received,
+                            cursor=str(received),
+                            complete=False,
+                            checked_at=failed_at,
+                            details=details,
+                        )
+                        self._last_watermark_write[stream] = time.monotonic()
+                    else:
+                        self._record_watermark(
+                            source="clob_market_ws",
+                            stream=stream,
+                            covered_from=continuous_from,
+                            covered_until=failed_at,
+                            observed_count=received,
+                            cursor=str(received),
+                            complete=False,
+                            checked_at=failed_at,
+                            details=details,
+                            force=True,
+                        )
+                    self._refresh_aggregate(generation, shard_count, force=True)
+
+                await self._persist_barrier(
+                    persistence_queue, writer_task, persist_failure,
                 )
-                self._refresh_aggregate(generation, shard_count)
-                await asyncio.sleep(backoff + min(2.0, shard_index * 0.25))
-                backoff = min(10.0, backoff * 2)
+                connected_for = (
+                    max(0.0, time.monotonic() - connected_monotonic)
+                    if connected_monotonic is not None
+                    else 0.0
+                )
+                delay, backoff = _reconnect_schedule(backoff, connected_for)
+                LOGGER.info(
+                    "CLOB shard %s reconnecting in %.3fs (next cap %.1fs, epoch %.1fs)",
+                    shard_index,
+                    delay,
+                    backoff,
+                    connected_for,
+                )
+                await asyncio.sleep(delay)
         return received
 
-    def _refresh_aggregate(self, generation: str, shard_count: int) -> None:
+    def _refresh_aggregate(
+        self, generation: str, shard_count: int, *, force: bool = True,
+    ) -> None:
         prefix = f"market:{generation}:"
         conn = self.event_store.db.connect()
         try:
@@ -292,7 +906,7 @@ class CLOBMarketStream:
             # look like a watermark regression.
             covered_from = covered_until
             complete = False
-        self.event_store.record_watermark(
+        self._record_watermark(
             source="clob_market_ws",
             stream="market",
             covered_from=covered_from,
@@ -302,4 +916,5 @@ class CLOBMarketStream:
             complete=complete,
             checked_at=checked_at,
             details={"generation": generation, "shard_count": shard_count},
+            force=force,
         )

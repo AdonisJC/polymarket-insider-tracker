@@ -459,6 +459,12 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE TRIGGER IF NOT EXISTS trg_maker_metric_no_delete
     BEFORE DELETE ON maker_metric_snapshot BEGIN SELECT RAISE(ABORT, 'maker metrics are immutable'); END;
     """,
+    """
+    -- maker metric evidence versioning (applied compatibly by migrate())
+    """,
+    """
+    -- maker strategy evidence lineage (applied compatibly by migrate())
+    """,
 )
 
 
@@ -477,7 +483,8 @@ class TradingCoreDB:
         conn = sqlite3.connect(self.path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA journal_mode=WAL")
+        if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
@@ -498,7 +505,97 @@ class TradingCoreDB:
     def migrate(self) -> None:
         with self.transaction() as conn:
             for index, sql in enumerate(MIGRATIONS, start=1):
-                conn.executescript(sql)
+                try:
+                    applied = conn.execute(
+                        "SELECT 1 FROM core_schema_version WHERE version=?", (index,),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    applied = None
+                if applied is not None:
+                    continue
+                if "maker metric evidence versioning" in sql:
+                    columns = {
+                        str(row[1]) for row in conn.execute(
+                            "PRAGMA table_info(maker_metric_snapshot)",
+                        )
+                    }
+                    if "strategy_version" not in columns:
+                        conn.execute(
+                            """ALTER TABLE maker_metric_snapshot ADD COLUMN
+                               strategy_version TEXT NOT NULL DEFAULT 'legacy-unversioned'"""
+                        )
+                    if "data_quality_version" not in columns:
+                        conn.execute(
+                            """ALTER TABLE maker_metric_snapshot ADD COLUMN
+                               data_quality_version TEXT NOT NULL DEFAULT 'legacy-unversioned'"""
+                        )
+                    conn.execute(
+                        """CREATE INDEX IF NOT EXISTS idx_maker_metric_strategy_time
+                           ON maker_metric_snapshot(
+                               mode,strategy_version,data_quality_version,observed_at
+                           )"""
+                    )
+                elif "maker strategy evidence lineage" in sql:
+                    order_columns = {
+                        str(row[1]) for row in conn.execute("PRAGMA table_info(maker_order)")
+                    }
+                    if "data_quality_version" not in order_columns:
+                        conn.execute(
+                            """ALTER TABLE maker_order ADD COLUMN data_quality_version
+                               TEXT NOT NULL DEFAULT 'legacy-unversioned'"""
+                        )
+                    fill_columns = {
+                        str(row[1]) for row in conn.execute("PRAGMA table_info(maker_fill)")
+                    }
+                    if "strategy_version" not in fill_columns:
+                        conn.execute(
+                            """ALTER TABLE maker_fill ADD COLUMN strategy_version
+                               TEXT NOT NULL DEFAULT 'legacy-unversioned'"""
+                        )
+                    if "data_quality_version" not in fill_columns:
+                        conn.execute(
+                            """ALTER TABLE maker_fill ADD COLUMN data_quality_version
+                               TEXT NOT NULL DEFAULT 'legacy-unversioned'"""
+                        )
+                    conn.executescript(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_maker_fill_strategy_time
+                            ON maker_fill(
+                                mode,strategy_version,data_quality_version,occurred_at,token_id
+                            );
+                        CREATE TABLE IF NOT EXISTS maker_inventory_versioned (
+                            mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+                            strategy_version TEXT NOT NULL,
+                            data_quality_version TEXT NOT NULL,
+                            token_id TEXT NOT NULL,
+                            shares REAL NOT NULL DEFAULT 0,
+                            cost_basis_usdc REAL NOT NULL DEFAULT 0,
+                            realized_pnl_usdc REAL NOT NULL DEFAULT 0,
+                            fee_usdc REAL NOT NULL DEFAULT 0,
+                            rebate_usdc REAL NOT NULL DEFAULT 0,
+                            updated_at TEXT NOT NULL,
+                            PRIMARY KEY(mode,strategy_version,data_quality_version,token_id)
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_maker_inventory_versioned_token
+                            ON maker_inventory_versioned(mode,token_id,strategy_version,data_quality_version);
+                        CREATE TABLE IF NOT EXISTS maker_evidence_observation (
+                            observation_id TEXT PRIMARY KEY,
+                            mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+                            strategy_version TEXT NOT NULL,
+                            data_quality_version TEXT NOT NULL,
+                            observed_at TEXT NOT NULL,
+                            state TEXT NOT NULL,
+                            complete INTEGER NOT NULL CHECK(complete IN (0,1)),
+                            payload_json TEXT NOT NULL DEFAULT '{}'
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_maker_evidence_observation_time
+                            ON maker_evidence_observation(
+                                mode,strategy_version,data_quality_version,observed_at,complete
+                            );
+                        """
+                    )
+                else:
+                    conn.executescript(sql)
                 conn.execute(
                     "INSERT OR IGNORE INTO core_schema_version(version, applied_at) VALUES(?, datetime('now'))",
                     (index,),

@@ -1,6 +1,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from trading_core.database import TradingCoreDB
 from trading_core.event_store import EventStore
@@ -48,6 +49,42 @@ class TradingCoreUniverseTests(unittest.TestCase):
             finally:
                 conn.close()
             self.assertNotIn("markets", payload["event"])
+
+    def test_hot_execution_universe_is_bounded_and_preserves_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "core.sqlite3")
+            db.migrate()
+            with db.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO maker_inventory(
+                           mode,token_id,shares,cost_basis_usdc,realized_pnl_usdc,
+                           fee_usdc,rebate_usdc,updated_at
+                       ) VALUES('shadow','t5',2,1,0,0,0,datetime('now'))"""
+                )
+            markets = []
+            for index in range(3):
+                markets.append({
+                    "id": f"m{index}", "conditionId": f"m{index}",
+                    "active": True, "closed": False, "acceptingOrders": True,
+                    "enableOrderBook": True, "liquidityNum": 20000 - index,
+                    "rewardPool": 100 - index,
+                    "clobTokenIds": [f"t{index * 2 + 1}", f"t{index * 2 + 2}"],
+                })
+            target = root / "maker-token-ids.txt"
+            discovery = root / "all-token-ids.txt"
+            with patch.dict(
+                "os.environ",
+                {"POLYMARKET_CORE_DISCOVERY_TOKEN_FILE": str(discovery)},
+            ):
+                result = ActiveMarketUniverse(
+                    EventStore(db),
+                    Session([{"events": [{"id": "e1", "markets": markets}], "next_cursor": ""}]),
+                ).refresh(target, candidate_market_limit=1)
+            self.assertEqual(result["token_count"], 6)
+            self.assertEqual(result["candidate_market_count"], 1)
+            self.assertEqual(target.read_text(encoding="utf-8").splitlines(), ["t5", "t6"])
+            self.assertEqual(len(discovery.read_text(encoding="utf-8").splitlines()), 6)
 
 
 if __name__ == "__main__":

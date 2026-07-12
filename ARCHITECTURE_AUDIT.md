@@ -2,7 +2,7 @@
 
 审查对象：`polymarket-insider-tracker` 做市系统
 最后更新：`2026-07-11`
-当前版本：maker-production-r19
+当前版本：maker-production-r20
 
 ## 系统分层
 
@@ -123,8 +123,8 @@ pipeline.py 为方向性交易设计（候选事件 → 特征 → 模型 → si
 - `src/` 中的旧文件（fetcher.py / trade_executor.py / insider_analyzer.py 等）保留但不再被新系统调用
 - Dashboard 已完全重写，不再引用旧链数据源
 
-## r19 审查结论
+## r20 审查结论
 
-`maker-production-r19` 已闭合“真实市场目录/盘口/公开成交 → 持久化 Shadow 订单 → 保守队列 Fill → 库存与净 MTM PnL → 统计准入 → Live fail-closed”的主链。稳定报价不会周期性全撤，冷重启可从近期 WS 事件恢复，缺失盘口才回退 REST。
+`maker-production-r20` 将主链升级为“广域发现 → 热执行宇宙 → 独立心跳 → 0.5 秒有界原子微批 → 逐 Token 当前 epoch 快照 → 经济性筛选 → 可执行订单 → 保守 Fill → 版本化指标与准入”。单 shard/Token 故障不再扩大为全局撤单，watermark 每十秒节流并且 Token 文件变化只开启必要的新快照 epoch。
 
-当前系统适合正式运行 Shadow 以积累盈利证据，但尚不具备 Live 准入：Admission 尚无足够样本或正收益证据，且 33 个历史导入可赎回持仓仍触发 `unlinked_positions` 审计失败。该状态是安全阻断，不是可绕过的部署故障。
+旧 `maker-as-v2` 指标不进入 `maker-as-v3 / maker-feed-v2:<evidence-profile>` Admission；局部行情缺口只 censor 受影响订单，并由最大 censor 比例门阻止选择性删除不利样本。Live 还必须具有新鲜且未阻断的官方 geoblock 检查。当前系统适合正式运行 Shadow 重新积累证据，但尚不具备 Live 准入。

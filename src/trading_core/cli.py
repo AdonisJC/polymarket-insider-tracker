@@ -136,22 +136,23 @@ def command_stream(args: argparse.Namespace) -> int:
 
     tokens = list(args.token or ())
     token_file = args.token_file or os.getenv("POLYMARKET_CORE_TOKEN_FILE", "")
-    if token_file:
+    if token_file and (tokens or args.stop_after_messages is not None):
         tokens.extend(
             line.strip()
             for line in Path(token_file).read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         )
-    received = asyncio.run(
-        CLOBMarketStream(
-            EventStore(_database(args.db), migrate=False),
-            shard_size=args.shard_size,
-        ).run(
-            tokens,
-            stop_after_messages=args.stop_after_messages,
-        )
+    stream = CLOBMarketStream(
+        EventStore(_database(args.db), migrate=False),
+        shard_size=args.shard_size,
     )
-    print(json.dumps({"messages": received, "assets": len(set(tokens))}, indent=2))
+    if token_file and not tokens and args.stop_after_messages is None:
+        received = asyncio.run(stream.run_following_file(token_file))
+        assets = len(stream._read_token_file(Path(token_file)))
+    else:
+        received = asyncio.run(stream.run(tokens, stop_after_messages=args.stop_after_messages))
+        assets = len(set(tokens))
+    print(json.dumps({"messages": received, "assets": assets}, indent=2))
     return 0
 
 
@@ -356,6 +357,22 @@ def command_refresh_universe(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_geoblock_check(args: argparse.Namespace) -> int:
+    from .event_store import EventStore
+    from .geoblock import PolymarketGeoblockMonitor
+
+    status = PolymarketGeoblockMonitor(
+        EventStore(_database(args.db), migrate=False),
+    ).run()
+    print(json.dumps({
+        "blocked": status.blocked,
+        "country": status.country,
+        "region": status.region,
+        "checked_at": status.checked_at,
+    }, indent=2))
+    return 2 if status.blocked else 0
+
+
 def command_market_make_once(args: argparse.Namespace) -> int:
     from .book_builder import LiveOrderBookManager
     from .maker_worker import MarketMakerWorker, build_venue
@@ -518,6 +535,10 @@ def parser() -> argparse.ArgumentParser:
         default=int(os.getenv("POLYMARKET_CORE_UNIVERSE_HORIZON_DAYS", "7")),
     )
     universe.set_defaults(func=command_refresh_universe)
+    geoblock = subcommands.add_parser(
+        "geoblock-check", help="publish fail-closed Polymarket trading-egress eligibility",
+    )
+    geoblock.set_defaults(func=command_geoblock_check)
     arm = subcommands.add_parser("arm-live")
     arm.add_argument("--operator", required=True)
     arm.add_argument("--reason", required=True)

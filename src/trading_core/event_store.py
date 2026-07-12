@@ -240,6 +240,97 @@ class EventStore:
         with self.db.transaction() as conn:
             return [self._insert_event(conn, event) for event in items]
 
+    def append_many_and_watermark(
+        self,
+        events: Iterable[CanonicalEvent],
+        *,
+        source: str,
+        stream: str,
+        covered_from: datetime,
+        covered_until: datetime,
+        observed_count: int,
+        cursor: str = "",
+        complete: bool = True,
+        checked_at: datetime,
+        details: Mapping[str, Any] | None = None,
+    ) -> tuple[list[AppendResult], CoverageWatermark]:
+        """Atomically append a microbatch and advance its source watermark."""
+
+        items = list(events)
+        if any(not isinstance(event, CanonicalEvent) for event in items):
+            raise TypeError("all events must be CanonicalEvent")
+        if not source or not stream:
+            raise ContractError("watermark source and stream are required")
+        if covered_until < covered_from:
+            raise ContractError("covered_until cannot precede covered_from")
+        if observed_count < 0:
+            raise ContractError("observed_count cannot be negative")
+        payload = {
+            "source": source,
+            "stream": stream,
+            "covered_from": iso_utc(covered_from),
+            "covered_until": iso_utc(covered_until),
+            "observed_count": observed_count,
+            "cursor": cursor,
+            "complete": bool(complete),
+            "checked_at": iso_utc(checked_at),
+            "details": dict(details or {}),
+        }
+        watermark_id = stable_id("watermark", payload)
+        with self.db.transaction() as conn:
+            results = [self._insert_event(conn, event) for event in items]
+            latest = conn.execute(
+                """SELECT * FROM source_watermark_history
+                   WHERE source=? AND stream=?
+                   ORDER BY covered_until DESC, checked_at DESC LIMIT 1""",
+                (source, stream),
+            ).fetchone()
+            if latest and parse_utc(latest["covered_until"]) > covered_until:
+                raise WatermarkRegressionError(
+                    f"{source}/{stream} coverage would move backwards"
+                )
+            conn.execute(
+                """INSERT OR IGNORE INTO source_watermark_history(
+                       watermark_id,source,stream,covered_from,covered_until,
+                       observed_count,cursor,complete,checked_at,details_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    watermark_id, source, stream, payload["covered_from"],
+                    payload["covered_until"], observed_count, cursor, int(complete),
+                    payload["checked_at"], stable_json(payload["details"]),
+                ),
+            )
+            conn.execute(
+                """INSERT INTO source_watermark(
+                       source,stream,covered_from,covered_until,observed_count,
+                       cursor,complete,checked_at,details_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(source,stream) DO UPDATE SET
+                       covered_from=excluded.covered_from,
+                       covered_until=excluded.covered_until,
+                       observed_count=excluded.observed_count,
+                       cursor=excluded.cursor,
+                       complete=excluded.complete,
+                       checked_at=excluded.checked_at,
+                       details_json=excluded.details_json""",
+                (
+                    source, stream, payload["covered_from"], payload["covered_until"],
+                    observed_count, cursor, int(complete), payload["checked_at"],
+                    stable_json(payload["details"]),
+                ),
+            )
+        return results, CoverageWatermark(watermark_id=watermark_id, **{
+            "source": source,
+            "stream": stream,
+            "covered_from": covered_from,
+            "covered_until": covered_until,
+            "observed_count": observed_count,
+            "cursor": cursor,
+            "complete": complete,
+            "checked_at": checked_at,
+            "details": dict(details or {}),
+        })
+
     def get(self, event_id: str) -> CanonicalEvent | None:
         conn = self.db.connect()
         try:

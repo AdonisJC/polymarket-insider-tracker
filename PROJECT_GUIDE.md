@@ -2,7 +2,7 @@
 
 > 最后更新：2026-07-11
 > 适用部署：神舟主机 `/srv/polymarket-insider-tracker`
-> 当前版本：maker-production-r19（持久化订单与保守 Shadow Fill）
+> 当前版本：maker-production-r20（逐 Token 健康与可执行 Shadow）
 
 ---
 
@@ -226,7 +226,7 @@ POLYMARKET_CORE_MAKER_MAX_MARKETS=20 # 最多做市市场数
 
 ```bash
 # 测试
-python -m unittest discover -s src/tests -v   # 98 tests
+python -m unittest discover -s src/tests -v   # 146 tests
 
 # 审计
 python scripts/trading_core.py audit
@@ -238,11 +238,13 @@ python scripts/trading_core.py market-make-once
 curl http://localhost:8787/api/overview
 ```
 
-## 10. r19 当前结论
+## 10. r20 当前结论
 
 - 生产运行：CLOB、Dashboard、Maker Shadow 正常常驻，Maker Admission 定时器已启用；认证 Maker User Stream 在 Shadow 阶段按设计停用。
-- Shadow 行为：使用真实公开成交、下单时队列前置量和严格价格穿透规则生成 `trade-through-queue-v1` Fill；不是“挂单即成交”。
-- 性能与稳定性：近期 WebSocket 事件可用于冷重启恢复；REST 仅补缺失盘口；稳定报价保留队列位置。实测稳态循环约 `0.23s`，默认每 `5s` 发起下一次检查。
+- Shadow 行为：使用真实公开成交、下单时队列前置量和严格价格穿透规则生成 `trade-through-queue-v1` Fill；禁止无库存裸 SELL，跨数据缺口订单不得补记 Fill。
+- 行情架构：广域目录与热执行宇宙分离；最多 40 个候选市场进入完整 CLOB 订阅，Maker 再按成交到达率、队列、深度、markout、奖励约束和到期风险选择最多 20 个市场。
+- 故障边界：当前连接 epoch 的 Token 快照、真实盘口新鲜度和双边深度同时通过才可报价；单市场异常只撤对应 YES/NO，账户/用户流/未知订单才触发全局 kill switch。
+- 性能与稳定性：WebSocket 事件使用 `0.5s / 1000 events / 500 frames` 有界微批并与 shard 水位单事务落库；REST 每分钟最多渐进补偿 6 个 Token、单请求 3 秒，不能拖住健康市场。稳定报价保留队列位置，默认每 `5s` 发起下一次检查。
 - 安全状态：Live 开关关闭，真实 Maker 订单、有效 arm、`ACK_UNKNOWN` 均为零；风险预算不超过 `100 USDC`。
 - 当前阻断：Maker Admission 尚无足够的 28 天/500 Fill 前向样本，也没有正净 PnL 与正的单侧 95% 日 PnL 置信下界；历史导入的 33 个可赎回持仓仍触发 `unlinked_positions`。
-- 直接判断：r19 已是可长期运行的 Shadow 生产系统，但尚无证据称其“真正能赚钱”，也不允许直接切换 Live。
+- 直接判断：r20 已修复会污染盈利证据的基础设施和可执行性缺口；是否真正赚钱只能由新的 28 天/500 Fill 前向证据和 tiny-live 证明。

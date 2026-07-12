@@ -70,6 +70,7 @@ class ActiveMarketUniverse:
         event_liquidity_min: float = 100_000.0,
         market_liquidity_min: float = 10_000.0,
         horizon_days: int = 7,
+        candidate_market_limit: int | None = None,
     ) -> Mapping[str, Any]:
         observed_at = utc_now()
         horizon_end = observed_at + timedelta(days=max(1, int(horizon_days)))
@@ -211,23 +212,68 @@ class ActiveMarketUniverse:
                 "horizon_days": horizon_days,
             },
         )
-        self._write_tokens(Path(output_path), sorted(token_ids))
+        output_path = Path(output_path)
+        candidate_market_limit = max(
+            1,
+            int(candidate_market_limit or os.getenv("POLYMARKET_CORE_MAKER_CANDIDATE_MARKETS", "40")),
+        )
+        ranked_markets = self._rank_markets(market_catalog)
+        conn = self.events.db.connect()
+        try:
+            protected_tokens = {
+                str(row[0])
+                for row in conn.execute(
+                    """SELECT token_id FROM maker_inventory WHERE ABS(shares)>1e-9
+                       UNION
+                       SELECT token_id FROM maker_order
+                        WHERE status IN ('PENDING','RESTING','PARTIAL','CANCEL_PENDING','ACK_UNKNOWN')"""
+                )
+                if row[0]
+            }
+        finally:
+            conn.close()
+        selected_markets: list[dict[str, Any]] = []
+        for row in ranked_markets:
+            market_tokens = set(_tokens(row.get("token_ids")))
+            if protected_tokens.intersection(market_tokens):
+                selected_markets.append(row)
+        selected_ids = {str(row.get("market_id") or "") for row in selected_markets}
+        for row in ranked_markets:
+            if len(selected_markets) >= candidate_market_limit:
+                break
+            market_id = str(row.get("market_id") or "")
+            if market_id in selected_ids:
+                continue
+            selected_markets.append(row)
+            selected_ids.add(market_id)
+        execution_tokens = set(protected_tokens)
+        for row in selected_markets:
+            execution_tokens.update(_tokens(row.get("token_ids")))
+        discovery_path = Path(os.getenv(
+            "POLYMARKET_CORE_DISCOVERY_TOKEN_FILE",
+            str(output_path.with_name("active-token-ids-all.txt")),
+        ))
+        self._write_tokens(discovery_path, sorted(token_ids))
+        self._write_tokens(output_path, sorted(execution_tokens))
         catalog_path = Path(
             os.getenv(
                 "POLYMARKET_CORE_MARKET_CATALOG",
                 str(Path(output_path).with_name("active-markets.json")),
             )
         )
-        self._write_catalog(catalog_path, market_catalog, observed_at)
+        self._write_catalog(catalog_path, ranked_markets, observed_at)
         return {
             "event_count": len(all_events),
             "token_count": len(token_ids),
+            "execution_token_count": len(execution_tokens),
+            "candidate_market_count": len(selected_markets),
             "events_inserted": inserted,
             "page_count": page_count,
             "event_liquidity_min": event_liquidity_min,
             "market_liquidity_min": market_liquidity_min,
             "horizon_days": horizon_days,
             "output_path": str(output_path),
+            "discovery_output_path": str(discovery_path),
             "catalog_path": str(catalog_path),
             "market_count": len(market_catalog),
         }
@@ -248,9 +294,8 @@ class ActiveMarketUniverse:
                 os.unlink(temporary)
 
     @staticmethod
-    def _write_catalog(path: Path, markets: list[dict[str, Any]], observed_at) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        ranked = sorted(
+    def _rank_markets(markets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(
             markets,
             key=lambda row: (
                 -float(row.get("reward_pool_usdc") or 0),
@@ -258,10 +303,14 @@ class ActiveMarketUniverse:
                 str(row.get("market_id") or ""),
             ),
         )
+
+    @staticmethod
+    def _write_catalog(path: Path, markets: list[dict[str, Any]], observed_at) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema_version": 1,
             "generated_at": observed_at.isoformat(),
-            "markets": ranked,
+            "markets": markets,
         }
         fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
         try:

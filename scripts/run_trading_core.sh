@@ -27,6 +27,7 @@ case "${MODE}" in
   clob-stream) exec "${PYTHON}" scripts/trading_core.py stream-clob ;;
   shadow-once) exec "${PYTHON}" scripts/trading_core.py shadow-once ;;
   refresh-universe) exec "${PYTHON}" scripts/trading_core.py refresh-universe ;;
+  geoblock-check) exec "${PYTHON}" scripts/trading_core.py geoblock-check ;;
   import-external-positions) exec "${PYTHON}" scripts/trading_core.py import-external-positions ;;
   market-make-once) exec "${PYTHON}" scripts/trading_core.py market-make-once ;;
   market-make) exec "${PYTHON}" scripts/trading_core.py market-make ;;

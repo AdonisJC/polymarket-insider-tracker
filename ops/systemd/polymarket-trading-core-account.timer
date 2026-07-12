@@ -5,6 +5,7 @@ Description=Refresh official Polymarket account truth every five minutes
 OnBootSec=2min
 OnUnitActiveSec=5min
 AccuracySec=10s
+RandomizedDelaySec=30s
 Persistent=true
 
 [Install]
