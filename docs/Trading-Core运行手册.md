@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
 > 最后更新：2026-07-11
-> 当前版本：maker-bootstrap-r21（WS 冷启动、后台 REST 与前向证据修复）
+> 当前版本：maker-bootstrap-r22（WS 冷启动、静态盘口新鲜度与前向证据修复）
 
 ## 安全默认值
 
@@ -145,9 +145,9 @@ python -m trading_core.dashboard_api
 ## 验证
 
 ```bash
-python -m unittest discover -s src/tests -v   # 154 tests
+python -m unittest discover -s src/tests -v   # 155 tests
 python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```
 
-当前 r21 生产合同：CLOB、Dashboard、Maker Shadow 应正常；Maker 必须能够仅凭当前 epoch 的 WS 快照冷启动，REST 只允许作为不阻塞且不覆盖更新 WS 盘口的后台修复。Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。新 evidence profile 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。
+当前 r22 生产合同：CLOB、Dashboard、Maker Shadow 应正常；Maker 必须能够仅凭当前 epoch 的 WS 快照冷启动，连续健康的 shard 在没有 Token delta 时表示盘口未变化，不得按固定秒数误判 stale。REST 只允许作为不阻塞且不覆盖更新 WS 盘口的后台修复。Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。新 evidence profile 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。

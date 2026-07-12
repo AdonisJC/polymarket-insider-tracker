@@ -100,6 +100,30 @@ class TestBookManager(unittest.TestCase):
         self.assertEqual(book.best_bid().price, 0.40)
         self.assertEqual(book.best_ask().price, 0.60)
 
+    def test_continuous_ws_keeps_unchanged_snapshot_current(self):
+        manager = LiveOrderBookManager()
+        now = utc_now()
+        manager.apply_event(_make_snapshot_event(
+            "quiet",
+            bids=[{"price": ".45", "size": "100"}],
+            asks=[{"price": ".55", "size": "100"}],
+            ts=now - timedelta(minutes=5),
+        ))
+        ws_health = manager.health(
+            "quiet", max_age_seconds=60, require_ws=True,
+            transport_healthy=True,
+            connection_epoch=(now - timedelta(minutes=6)).isoformat(),
+            gap_open=False,
+        )
+        self.assertTrue(ws_health.ready)
+        self.assertTrue(ws_health.fresh)
+
+        rest_health = manager.health(
+            "quiet", max_age_seconds=60, require_ws=False,
+        )
+        self.assertFalse(rest_health.ready)
+        self.assertFalse(rest_health.fresh)
+
 
 class TestMarketMakerStrategy(unittest.TestCase):
     """Avellaneda-Stoikov quote computation tests."""

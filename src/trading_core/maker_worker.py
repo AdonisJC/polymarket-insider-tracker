@@ -243,7 +243,10 @@ class MarketMakerWorker:
             if (
                 (book := self.book_manager.book(token_id)) is None
                 or not book.is_two_sided()
-                or not self._is_fresh(book, self.config.maker_book_stale_seconds)
+                or (
+                    not self.config.maker_require_ws
+                    and not self._is_fresh(book, self.config.maker_book_stale_seconds)
+                )
             )
         ]
         if not needed:
@@ -491,7 +494,14 @@ class MarketMakerWorker:
             return False
 
     def _book_eligible(self, book: OrderBook | None) -> bool:
-        if book is None or not book.is_two_sided() or not self._is_fresh(book, self.config.maker_book_stale_seconds):
+        if (
+            book is None
+            or not book.is_two_sided()
+            or (
+                not self.config.maker_require_ws
+                and not self._is_fresh(book, self.config.maker_book_stale_seconds)
+            )
+        ):
             return False
         mid = book.mid_price()
         if not self.config.maker_min_probability <= mid <= 1.0 - self.config.maker_min_probability:

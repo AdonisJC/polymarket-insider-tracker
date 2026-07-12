@@ -105,6 +105,7 @@ class CoreConfig:
             "fill_model": "trade-through-queue-v1",
             "clob_persistence": "bounded-atomic-microbatch-500ms-v1",
             "ws_bootstrap": "newest-window-snapshot-anchored-replay-v1",
+            "ws_book_freshness": "continuous-transport-current-epoch-snapshot-v1",
             "market_selection": "maker-market-economics-v1",
             "market_selection_policy": {
                 "minimum_score": selection.minimum_score,

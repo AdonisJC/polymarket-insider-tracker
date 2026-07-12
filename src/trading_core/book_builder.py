@@ -128,12 +128,12 @@ class LiveOrderBookManager:
         two_sided = bool(book and book.is_two_sided())
         last_update = str(book.last_update_ts) if book else ""
         snapshot_at = str(book.last_ws_snapshot_ts) if book else ""
-        fresh = False
+        event_fresh = False
         if last_update:
             try:
-                fresh = (utc_now() - parse_utc(last_update)).total_seconds() <= max_age_seconds
+                event_fresh = (utc_now() - parse_utc(last_update)).total_seconds() <= max_age_seconds
             except ValueError:
-                fresh = False
+                event_fresh = False
 
         snapshot_current = not require_ws
         if require_ws and snapshot_at and connection_epoch:
@@ -143,6 +143,16 @@ class LiveOrderBookManager:
                 snapshot_current = False
         effective_transport = transport_healthy if require_ws else True
         effective_gap = (gap_open or not snapshot_current) if require_ws else False
+        # On a continuous WebSocket epoch, silence for one token means its book
+        # did not change.  The shard heartbeat plus a current-epoch snapshot is
+        # the freshness proof; applying a wall-clock TTL to token deltas would
+        # incorrectly block every quiet market.  REST-only books still require
+        # a recent local refresh.
+        fresh = (
+            effective_transport and snapshot_current and not effective_gap
+            if require_ws
+            else event_fresh
+        )
         ready = effective_transport and snapshot_current and fresh and two_sided and not effective_gap
         reasons = []
         if not effective_transport:

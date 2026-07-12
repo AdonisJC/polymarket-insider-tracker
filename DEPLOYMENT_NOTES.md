@@ -1,11 +1,11 @@
 # Polymarket Market Maker Deployment Notes
 
-Deployment date: `2026-07-12` (maker-bootstrap-r21)
+Deployment date: `2026-07-12` (maker-bootstrap-r22)
 Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 
 ## Layout
 
-- Release directory: `/srv/polymarket-insider-tracker/releases/20260712-maker-bootstrap-r21`
+- Release directory: `/srv/polymarket-insider-tracker/releases/20260712-maker-bootstrap-r22`
 - Current symlink: `/srv/polymarket-insider-tracker/current`
 - Shared data: `/srv/polymarket-insider-tracker/shared/data`
 - Shared virtualenv: `/srv/polymarket-insider-tracker/shared/venv`
@@ -59,16 +59,16 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://localhost:8787/api/overview` returns JSON with `mode: shadow`
-6. `python -m unittest discover -s src/tests` passes (154 tests)
+6. `python -m unittest discover -s src/tests` passes (155 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
-## r21 promotion contract
+## r22 promotion contract
 
-- Promotion is complete only after `current` resolves to `20260712-maker-bootstrap-r21`.
+- Promotion is complete only after `current` resolves to `20260712-maker-bootstrap-r22`.
 - CLOB, Dashboard, and Maker services must be active; Maker Admission timer must be enabled.
 - Maker user stream must remain inactive in Shadow.
-- 154 tests must pass on the host and SQLite `quick_check` must be `ok` before r21 promotion.
-- Maker strategy/evidence identity is `maker-as-v3 / maker-feed-v2:<evidence_profile fingerprint>`; r20 or mismatched critical-config evidence is retained but excluded from r21 Admission.
+- 155 tests must pass on the host and SQLite `quick_check` must be `ok` before r22 promotion.
+- Maker strategy/evidence identity is `maker-as-v3 / maker-feed-v2:<evidence_profile fingerprint>`; r21 or mismatched critical-config evidence is retained but excluded from r22 Admission.
 - CLOB subscribes only to the bounded hot execution universe and follows atomic Token-file changes without restarting the systemd service.
 - `polymarket-trading-core-shadow.timer` must remain disabled as a redundant legacy direction worker; Maker Shadow is the only active trading-research worker.
 - `polymarket-trading-core-geoblock.timer` must publish fail-closed trading-egress eligibility every five minutes.
