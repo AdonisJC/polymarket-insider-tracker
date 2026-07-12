@@ -13,6 +13,7 @@ import random
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from .book_builder import LiveOrderBookManager
 from .contracts import CanonicalEvent, parse_utc, stable_id, utc_now
 from .event_store import EventStore
 
@@ -30,6 +31,7 @@ PERSISTENCE_QUEUE_SIZE = 128
 MICROBATCH_INTERVAL_SECONDS = 0.5
 MICROBATCH_MAX_EVENTS = 1_000
 MICROBATCH_MAX_FRAMES = 500
+BOOK_STATE_LEVELS = 50
 
 
 class PersistenceBackpressureError(RuntimeError):
@@ -114,7 +116,16 @@ def normalize_market_message(payload: Mapping[str, Any], received_at: datetime |
     events = []
     for subtype, row in records:
         token_id = str(row.get("asset_id") or payload.get("asset_id") or "")
-        source_payload = {"message": dict(payload), "record": dict(row)}
+        if event_type == "price_change":
+            # A price-change frame commonly contains two outcome records.  Do
+            # not duplicate the complete parent array into every normalized
+            # row; the record plus stable parent metadata is the source fact.
+            message = {key: value for key, value in payload.items() if key != "price_changes"}
+            source_payload = {"message": message, "record": dict(row)}
+        else:
+            # For non-array messages row is payload.  Storing it twice made
+            # every full book snapshot roughly twice as large.
+            source_payload = {"message": dict(payload)}
         source_id = stable_id(
             "clob_message",
             {
@@ -593,6 +604,50 @@ class CLOBMarketStream:
                         asyncio.sleep(self.microbatch_interval_seconds),
                     )
                     epoch_complete = False
+                    book_manager = LiveOrderBookManager()
+                    snapshot_tokens: set[str] = set()
+                    book_market_ids: dict[str, str] = {}
+                    pending_book_tokens: set[str] = set()
+
+                    def materialize_book_states(
+                        token_ids: Iterable[str], captured_at: datetime,
+                    ) -> tuple[dict[str, Any], ...]:
+                        states: list[dict[str, Any]] = []
+                        for token_id in sorted(token_ids):
+                            book = book_manager.book(token_id)
+                            if (
+                                book is None
+                                or not book.last_update_ts
+                                or not book.last_ws_snapshot_ts
+                                or token_id not in active_tokens
+                            ):
+                                continue
+                            try:
+                                if parse_utc(book.last_ws_snapshot_ts) < continuous_from:
+                                    continue
+                            except ValueError:
+                                continue
+                            states.append({
+                                "token_id": token_id,
+                                "market_id": book_market_ids.get(token_id, ""),
+                                "event_time": book.last_update_ts,
+                                "available_at": book.last_update_ts,
+                                "snapshot_at": book.last_ws_snapshot_ts,
+                                "connection_epoch": _iso(continuous_from),
+                                "tick_size": book.tick_size,
+                                "bids": [
+                                    {"price": level.price, "size": level.size}
+                                    for level in book.bids[:BOOK_STATE_LEVELS]
+                                ],
+                                "asks": [
+                                    {"price": level.price, "size": level.size}
+                                    for level in book.asks[:BOOK_STATE_LEVELS]
+                                ],
+                                "updated_at": _iso(max(
+                                    captured_at, parse_utc(book.last_update_ts),
+                                )),
+                            })
+                        return tuple(states)
 
                     def details(*, heartbeat: bool = False) -> dict[str, Any]:
                         value: dict[str, Any] = {
@@ -621,7 +676,28 @@ class CLOBMarketStream:
                         heartbeat: bool = False,
                     ) -> None:
                         nonlocal pending_received_at, pending_frames, pending_heartbeat
-                        pending_events.extend(event_batch)
+                        for event in event_batch:
+                            if event.token_id and event.market_id:
+                                book_market_ids[event.token_id] = event.market_id
+                            if (
+                                event.event_type == "BOOK_SNAPSHOT"
+                                or event.event_type.startswith("BOOK_DELTA:")
+                                or event.event_type in {"BEST_BID_ASK", "TICK_SIZE_CHANGE"}
+                            ):
+                                book_manager.apply_event(event)
+                                if event.event_type == "BOOK_SNAPSHOT":
+                                    snapshot_tokens.add(event.token_id)
+                                if event.token_id in snapshot_tokens:
+                                    pending_book_tokens.add(event.token_id)
+                            # Book transport is materialized into bounded state
+                            # below.  Only economic/market facts stay forever in
+                            # canonical_event.
+                            if not (
+                                event.event_type == "BOOK_SNAPSHOT"
+                                or event.event_type.startswith("BOOK_DELTA:")
+                                or event.event_type == "BEST_BID_ASK"
+                            ):
+                                pending_events.append(event)
                         pending_received_at = received_at
                         if event_batch:
                             pending_frames += 1
@@ -629,10 +705,14 @@ class CLOBMarketStream:
 
                     def flush_pending(*, force: bool = False) -> bool:
                         nonlocal pending_events, pending_received_at, pending_frames, pending_heartbeat
+                        nonlocal pending_book_tokens
                         if pending_received_at is None:
                             return False
                         event_batch = tuple(pending_events)
                         captured_received_at = pending_received_at
+                        book_state_batch = materialize_book_states(
+                            pending_book_tokens, captured_received_at,
+                        )
                         captured_details = details(heartbeat=pending_heartbeat and not event_batch)
                         captured_count = received
                         captured_complete = epoch_complete
@@ -646,7 +726,7 @@ class CLOBMarketStream:
                                 or now - last >= self.watermark_interval_seconds
                             )
                             persisted = False
-                            if event_batch and watermark_due:
+                            if (event_batch or book_state_batch) and watermark_due:
                                 self.event_store.append_many_and_watermark(
                                     event_batch,
                                     source="clob_market_ws",
@@ -658,11 +738,14 @@ class CLOBMarketStream:
                                     complete=captured_complete,
                                     checked_at=captured_received_at,
                                     details=captured_details,
+                                    book_states=book_state_batch,
                                 )
                                 self._last_watermark_write[stream] = now
                                 persisted = True
-                            elif event_batch:
-                                self.event_store.append_many(event_batch)
+                            elif event_batch or book_state_batch:
+                                self.event_store.append_many_with_book_state(
+                                    event_batch, book_state_batch,
+                                )
                             elif watermark_due:
                                 persisted = self._record_watermark(
                                     source="clob_market_ws",
@@ -685,6 +768,7 @@ class CLOBMarketStream:
                             persistence_queue, persist, persistence_error,
                         )
                         pending_events = []
+                        pending_book_tokens = set()
                         pending_received_at = None
                         pending_frames = 0
                         pending_heartbeat = False
@@ -726,6 +810,7 @@ class CLOBMarketStream:
                                 changed_at = utc_now()
                                 for token in removed:
                                     token_epoch_overrides.pop(token, None)
+                                    snapshot_tokens.discard(token)
                                 for token in added:
                                     token_epoch_overrides[token] = changed_at
                                 if removed:
@@ -827,8 +912,11 @@ class CLOBMarketStream:
                 if connection is not None:
                     details.update(self._connection_details(connection))
                 pending_failure_events = tuple(pending_events)
+                pending_failure_states = materialize_book_states(
+                    pending_book_tokens, failed_at,
+                )
                 def persist_failure() -> None:
-                    if pending_failure_events:
+                    if pending_failure_events or pending_failure_states:
                         self.event_store.append_many_and_watermark(
                             pending_failure_events,
                             source="clob_market_ws",
@@ -840,6 +928,7 @@ class CLOBMarketStream:
                             complete=False,
                             checked_at=failed_at,
                             details=details,
+                            book_states=pending_failure_states,
                         )
                         self._last_watermark_write[stream] = time.monotonic()
                     else:

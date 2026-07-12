@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from trading_core.book_builder import LiveOrderBookManager, OrderBook, BookLevel
@@ -304,6 +305,22 @@ class TestMakerDurability(unittest.TestCase):
         self.assertAlmostEqual(one, .02)
         self.assertIsNone(ten)
         self.assertIsNone(sixty)
+
+    def test_trade_history_is_time_bounded_not_last_fifty_bounded(self):
+        worker = object.__new__(MarketMakerWorker)
+        worker._trade_history = {}
+        start = utc_now() - timedelta(seconds=75)
+        for index in range(100):
+            worker._remember_trade(SimpleNamespace(
+                token_id="yes", price=.4, economic_side="SELL",
+                notional_usdc=1.0,
+                available_at=start + timedelta(milliseconds=500 * index),
+            ))
+        self.assertEqual(len(worker._trade_history["yes"]), 100)
+        self.assertLessEqual(
+            (worker._trade_history["yes"][-1][3] - worker._trade_history["yes"][0][3]).total_seconds(),
+            60,
+        )
 
     def test_exit_depth_uses_bids_and_research_requires_complete_arrival_evidence(self):
         worker = object.__new__(MarketMakerWorker)

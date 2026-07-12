@@ -11,6 +11,7 @@ from typing import Mapping
 from .contracts import LIVE_BLOCKING_POSITION_STATUSES, iso_utc, parse_utc, utc_now
 from .coverage_policy import required_projection_status
 from .database import TradingCoreDB
+from .sqlite_runtime import runtime_report
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +26,7 @@ class MakerLiveGate:
         self,
         db: TradingCoreDB,
         strategy_version: str,
-        data_quality_version: str = "maker-feed-v2",
+        data_quality_version: str = "maker-feed-v3",
         environment: Mapping[str, str] | None = None,
         max_arm_ttl_seconds: int = 3600,
     ):
@@ -43,6 +44,12 @@ class MakerLiveGate:
             return MakerGateDecision(False, "global live boundary is disabled")
         if str(self.environment.get("POLYMARKET_CORE_MAKER_LIVE_READY", "0")).lower() not in {"1", "true", "yes", "on"}:
             return MakerGateDecision(False, "maker-specific live boundary is disabled")
+        sqlite_runtime = runtime_report()
+        if not sqlite_runtime["wal_reset_safe"]:
+            return MakerGateDecision(
+                False,
+                f"SQLite {sqlite_runtime['version']} lacks the required WAL-reset safety fix",
+            )
         conn = self.db.connect()
         try:
             admission = conn.execute(

@@ -4,6 +4,10 @@ set -euo pipefail
 MODE="${1:-audit}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SQLITE_RUNTIME="${POLYMARKET_SQLITE_RUNTIME:-/srv/polymarket-insider-tracker/shared/sqlite/current}"
+if [[ -f "${SQLITE_RUNTIME}/lib/libsqlite3.so.0" ]]; then
+  export LD_LIBRARY_PATH="${SQLITE_RUNTIME}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
 PYTHON="${PROJECT_ROOT}/venv/bin/python"
 
 if [[ ! -x "${PYTHON}" ]]; then
@@ -33,6 +37,8 @@ case "${MODE}" in
   market-make) exec "${PYTHON}" scripts/trading_core.py market-make ;;
   maker-admission) exec "${PYTHON}" scripts/trading_core.py maker-admission ;;
   maker-user-stream) exec "${PYTHON}" scripts/trading_core.py maker-user-stream ;;
+  maintain-core) exec "${PYTHON}" scripts/trading_core.py maintain-core ;;
+  backup-core) shift; exec "${PYTHON}" scripts/trading_core.py backup-core "$@" ;;
   arm-live) shift; exec "${PYTHON}" scripts/trading_core.py arm-live "$@" ;;
   revoke-live) shift; exec "${PYTHON}" scripts/trading_core.py revoke-live "$@" ;;
   dashboard) exec "${PYTHON}" -m trading_core.dashboard_api ;;

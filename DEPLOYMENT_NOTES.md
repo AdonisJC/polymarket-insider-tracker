@@ -1,11 +1,11 @@
 # Polymarket Market Maker Deployment Notes
 
-Deployment date: `2026-07-12` (maker-bootstrap-r22)
+Deployment date: `2026-07-12` (maker-state-plane-r23)
 Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 
 ## Layout
 
-- Release directory: `/srv/polymarket-insider-tracker/releases/20260712-maker-bootstrap-r22-final`
+- Release directory: `/srv/polymarket-insider-tracker/releases/20260712-maker-state-plane-r23`
 - Current symlink: `/srv/polymarket-insider-tracker/current`
 - Shared data: `/srv/polymarket-insider-tracker/shared/data`
 - Shared virtualenv: `/srv/polymarket-insider-tracker/shared/venv`
@@ -39,6 +39,8 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 | polymarket-trading-core-audit | 5 min | System audit |
 | polymarket-trading-core-universe | 15 min | Refresh active token universe |
 | polymarket-trading-core-maker-admission | daily | Publish maker forward admission |
+| polymarket-trading-core-maintenance | 15 min | Prune bounded mid/state projections |
+| polymarket-trading-core-backup | daily | Validated SQLite Backup API snapshot |
 | polymarket-smart-money-onchain-indexer | 3 min | Polygon OrderFilled indexer |
 | polymarket-smart-money-account-truth | 5 min | Account truth publisher |
 | polymarket-smart-money-log-cleanup | daily | Log cleanup |
@@ -59,10 +61,21 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
-6. `python -m unittest discover -s src/tests` passes (155 tests)
+6. `python -m unittest discover -s src/tests` passes (160 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
-## r22 promotion contract
+## r23 promotion contract
+
+- SQLite is project-isolated at `/srv/polymarket-insider-tracker/shared/sqlite/current` and must report 3.53.3 from every core service.
+- Permanent economic facts remain in append-only `canonical_event`; reconstructable book traffic is projected into `clob_book_state` and bounded `clob_mid_sample`.
+- Real normalized `price_change` records must update the in-memory book before state publication.
+- Maker markouts use a 15-minute time window, not a 50-trade count cap.
+- REST hard coverage misses use an explicit five-minute Token cooldown and expose the concrete reason in logs/state.
+- `maker-as-v3 / maker-feed-v3:<evidence_profile>` starts a new admission partition; r22 evidence is retained but excluded.
+- Maintenance and backup timers are enabled and serialized with a shared flock.
+- Shadow/Live isolation, POST_ONLY, inventory-backed SELL, 100 USDC total exposure, account truth, geoblock, user stream and arm gates remain unchanged.
+
+## r22 predecessor evidence (historical)
 
 - Promotion is complete only after `current` resolves to `20260712-maker-bootstrap-r22-final`.
 - CLOB, Dashboard, and Maker services must be active; Maker Admission timer must be enabled.
@@ -104,6 +117,8 @@ scripts/run_trading_core.sh refresh-universe
 scripts/run_trading_core.sh market-make-once
 scripts/run_trading_core.sh market-make
 scripts/run_trading_core.sh maker-admission
+scripts/run_trading_core.sh maintain-core
+scripts/run_trading_core.sh backup-core --directory /srv/polymarket-insider-tracker/shared/backups/trading-core
 
 # Reconciliation
 scripts/run_trading_core.sh import-external-positions

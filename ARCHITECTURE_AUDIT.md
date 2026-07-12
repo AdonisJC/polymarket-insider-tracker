@@ -127,4 +127,4 @@ pipeline.py 为方向性交易设计（候选事件 → 特征 → 模型 → si
 
 `maker-production-r20` 将主链升级为“广域发现 → 热执行宇宙 → 独立心跳 → 0.5 秒有界原子微批 → 逐 Token 当前 epoch 快照 → 经济性筛选 → 可执行订单 → 保守 Fill → 版本化指标与准入”。单 shard/Token 故障不再扩大为全局撤单，watermark 每十秒节流并且 Token 文件变化只开启必要的新快照 epoch。
 
-旧 `maker-as-v2` 指标不进入 `maker-as-v3 / maker-feed-v2:<evidence-profile>` Admission；局部行情缺口只 censor 受影响订单，并由最大 censor 比例门阻止选择性删除不利样本。Live 还必须具有新鲜且未阻断的官方 geoblock 检查。当前系统适合正式运行 Shadow 重新积累证据，但尚不具备 Live 准入。
+旧 `maker-as-v2` 与 r22 指标不进入 `maker-as-v3 / maker-feed-v3:<evidence-profile>` Admission；局部行情缺口只 censor 受影响订单，并由最大 censor 比例门阻止选择性删除不利样本。r23 把永久经济事实与可重建盘口状态分离，修复 WS delta 读取合同和按成交笔数截断 markout 历史的问题，并要求含 WAL-reset 修复的 SQLite。Live 还必须具有新鲜且未阻断的官方 geoblock 检查。当前系统适合正式运行 Shadow 重新积累证据，但尚不具备 Live 准入。

@@ -226,17 +226,19 @@ class LiveOrderBookManager:
 
     def _apply_snapshot(self, event: CanonicalEvent) -> None:
         book = self._ensure_book(event.token_id)
-        payload = event.payload.get("message", event.payload)
-        record = payload.get("record", payload)
+        payload = event.payload
+        record = payload.get("record") or payload.get("message") or payload
         book.bids = sorted(self._parse_levels(record, "bids"), key=lambda x: x.price, reverse=True)
         book.asks = sorted(self._parse_levels(record, "asks"), key=lambda x: x.price)
         book.last_update_ts = event.available_at.isoformat()
-        book.last_ws_snapshot_ts = event.available_at.isoformat()
+        book.last_ws_snapshot_ts = str(
+            event.payload.get("snapshot_at") or event.available_at.isoformat()
+        )
 
     def _apply_delta(self, event: CanonicalEvent) -> None:
         book = self._ensure_book(event.token_id)
-        payload = event.payload.get("message", event.payload)
-        record = payload.get("record", payload)
+        payload = event.payload
+        record = payload.get("record") or payload.get("message") or payload
         try:
             price = float(record.get("price", 0))
             size = float(record.get("size", 0))
@@ -269,8 +271,8 @@ class LiveOrderBookManager:
 
     def _apply_best_bid_ask(self, event: CanonicalEvent) -> None:
         book = self._ensure_book(event.token_id)
-        payload = event.payload.get("message", event.payload)
-        record = payload.get("record", payload)
+        payload = event.payload
+        record = payload.get("record") or payload.get("message") or payload
         try:
             bid_price = float(record.get("bid", record.get("best_bid", 0)))
             bid_size = float(record.get("bid_size", record.get("best_bid_size", 0)))
@@ -292,8 +294,8 @@ class LiveOrderBookManager:
 
     def _apply_tick_size(self, event: CanonicalEvent) -> None:
         book = self._ensure_book(event.token_id)
-        payload = event.payload.get("message", event.payload)
-        record = payload.get("record", payload)
+        payload = event.payload
+        record = payload.get("record") or payload.get("message") or payload
         try:
             tick = float(record.get("new_tick_size", record.get("tick_size", 0)))
         except (TypeError, ValueError):

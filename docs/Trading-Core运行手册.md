@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
-> 最后更新：2026-07-11
-> 当前版本：maker-bootstrap-r22（WS 冷启动、静态盘口新鲜度与前向证据修复）
+> 最后更新：2026-07-12
+> 当前版本：maker-state-plane-r23（盘口状态平面、markout 时间窗口、SQLite 生产防护）
 
 ## 安全默认值
 
@@ -50,7 +50,9 @@ python scripts/trading_core.py rebuild-history
 python scripts/trading_core.py stream-clob --token-file data/runtime/active-token-ids.txt
 ```
 
-订阅官方 public market channel，保存 BOOK_SNAPSHOT、BOOK_DELTA、BEST_BID_ASK、CLOB_TRADE 和 TICK_SIZE_CHANGE。指数退避重连（1s → 10s max）。
+订阅官方 public market channel。BOOK_SNAPSHOT、BOOK_DELTA 和 BEST_BID_ASK 在 CLOB 进程内构建完整盘口，再覆盖写入 `clob_book_state`；每个 Token 每秒最多一个 mid 样本写入 `clob_mid_sample`。CLOB_TRADE、TICK_SIZE_CHANGE 和市场生命周期事件仍作为永久事实写入 `canonical_event`。指数退避重连，当前 epoch 没有真实快照时禁止发布可用盘口状态。
+
+该边界是强制的：`canonical_event` 不再充当高频盘口消息队列，避免数据库按小时增长数 GB；Shadow Fill 所需的公开成交仍一笔不漏地持久化。
 
 ## 市场宇宙刷新
 
@@ -68,7 +70,7 @@ python scripts/trading_core.py refresh-universe
 python scripts/trading_core.py market-make-once
 ```
 
-执行一个完整的报价周期：加载 token → 从近期 WS 事件恢复盘口（缺失时才调用 REST）→ 计算 A-S 报价 → 持久化 Shadow 订单 → 用公开成交推进队列/Fill → 写 maker-state.json。
+执行一个完整的报价周期：加载 token → 读取当前 `clob_book_state` 和最近 15 分钟成交/mid 证据（缺失时才调用 REST）→ 计算 A-S 报价 → 持久化 Shadow 订单 → 用公开成交推进队列/Fill → 写 maker-state.json。
 
 ### 持续做市
 
@@ -142,12 +144,27 @@ python -m trading_core.dashboard_api
 
 生产主机必须设置 `POLYMARKET_DASHBOARD_HOST=<Tailscale IPv4>` 后，通过 Tailscale 访问 `http://<主机IP>:8787`；禁止绑定 `0.0.0.0`。
 
+## SQLite 与备份
+
+生产服务通过 `/srv/polymarket-insider-tracker/shared/sqlite/current` 加载项目隔离的 SQLite 3.53.3，不替换 Ubuntu 系统库，也不影响 `/opt/lianghua`。`audit` 和 Maker Live gate 会拒绝缺少 WAL-reset 修复的运行时。
+
+```bash
+sudo scripts/build_sqlite_runtime.sh
+scripts/run_trading_core.sh maintain-core
+scripts/run_trading_core.sh backup-core \
+  --directory /srv/polymarket-insider-tracker/shared/backups/trading-core
+```
+
+- `maintain-core` 每 15 分钟删除超过 120 分钟的 mid 样本和超过 24 小时的非活跃盘口状态，只处理可重建投影，不删除 `canonical_event`、订单、Fill、账本或指标。
+- `backup-core` 使用 SQLite Backup API 在线生成一致性副本，并在原子发布前执行 `quick_check`。禁止用裸 `cp`、`immutable=1` 或 `nolock` 复制/检查活跃 WAL 数据库。
+- `polymarket-trading-core-maintenance.timer` 与 `polymarket-trading-core-backup.timer` 共享 `flock`，不会相互重叠。
+
 ## 验证
 
 ```bash
-python -m unittest discover -s src/tests -v   # 155 tests
+python -m unittest discover -s src/tests -v   # 160 tests
 python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```
 
-当前 r22 生产合同：CLOB、Dashboard、Maker Shadow 应正常；Maker 必须能够仅凭当前 epoch 的 WS 快照冷启动，连续健康的 shard 在没有 Token delta 时表示盘口未变化，不得按固定秒数误判 stale。REST 只允许作为不阻塞且不覆盖更新 WS 盘口的后台修复。Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。新 evidence profile 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。
+当前 r23 生产合同：CLOB、Dashboard、Maker Shadow 应正常；盘口状态必须来自当前 epoch 的真实 WS 快照及后续增量，mid/成交历史必须覆盖 markout 时间窗口。REST 只允许作为不阻塞、不覆盖更新 WS 盘口且对硬覆盖缺失带退避的后台修复。SQLite 必须通过运行时版本门和 `quick_check`。Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。新 evidence profile 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。

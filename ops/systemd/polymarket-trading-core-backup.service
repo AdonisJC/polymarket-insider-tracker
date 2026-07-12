@@ -1,0 +1,17 @@
+[Unit]
+Description=Polymarket trading-core validated online backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/srv/polymarket-insider-tracker/current
+EnvironmentFile=/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/flock --exclusive --wait 300 /run/polymarket-trading-core-maintenance.lock /srv/polymarket-insider-tracker/current/scripts/run_trading_core.sh backup-core --directory /srv/polymarket-insider-tracker/shared/backups/trading-core
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

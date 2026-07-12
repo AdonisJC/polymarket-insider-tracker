@@ -70,7 +70,7 @@ class CoreConfig:
     maker_min_market_liquidity_usdc: float = 10000.0
     maker_min_time_to_resolution_seconds: int = 86400
     maker_strategy_version: str = "maker-as-v3"
-    maker_data_quality_version: str = "maker-feed-v2"
+    maker_data_quality_version: str = "maker-feed-v3"
     maker_market_catalog_path: str = "data/runtime/active-markets.json"
     maker_book_stale_seconds: int = 90
     maker_event_poll_seconds: float = 1.0
@@ -98,13 +98,15 @@ class CoreConfig:
 
         selection = MarketSelectionPolicy()
         return {
-            "profile_schema": 3,
+            "profile_schema": 4,
             "strategy_version": self.maker_strategy_version,
             "data_quality_base": self.maker_data_quality_version,
             "require_ws": self.maker_require_ws,
             "fill_model": "trade-through-queue-v1",
-            "clob_persistence": "bounded-atomic-microbatch-500ms-v1",
-            "ws_bootstrap": "newest-window-snapshot-anchored-replay-v1",
+            "clob_persistence": "canonical-economic-facts-plus-materialized-book-state-v1",
+            "ws_book_state_levels": 50,
+            "ws_mid_sample_period_seconds": 1,
+            "ws_bootstrap": "materialized-current-book-plus-bounded-trade-mid-history-v2",
             "ws_book_freshness": "continuous-transport-current-epoch-snapshot-v1",
             "market_selection": "maker-market-economics-v1",
             "market_selection_policy": {
@@ -118,11 +120,11 @@ class CoreConfig:
                 "weights": dict(selection.weights),
             },
             "executability": "shadow-live-executability-v1",
-            "markout_model": "side-specific-bounded-horizon-recent15m-v2",
+            "markout_model": "side-specific-time-bounded-recent15m-v3",
             "forward_evidence_policy": "arrival-positive-only-1s-optional-evidence90-v1",
             "inventory_accounting": "maker-versioned-inventory-v1",
             "valuation_policy": "fail-closed-complete-mid-v1",
-            "rest_reconcile": "background-progressive-stale-response-safe-6x12s-v2",
+            "rest_reconcile": "background-progressive-coverage-backoff-6x12s-v3",
             "admission_policy": "continuous-complete-exposure-v1",
             "evidence_gap_policy": "per-order-censor-ratio-gated-v1",
             "max_censored_ratio": self.max_censored_ratio,
@@ -195,7 +197,7 @@ class CoreConfig:
             maker_min_market_liquidity_usdc=_float("POLYMARKET_CORE_MAKER_MIN_LIQUIDITY", 10000.0),
             maker_min_time_to_resolution_seconds=_int("POLYMARKET_CORE_MAKER_MIN_TTR_SECONDS", 86400),
             maker_strategy_version=os.getenv("POLYMARKET_CORE_MAKER_STRATEGY_VERSION", "maker-as-v3"),
-            maker_data_quality_version=os.getenv("POLYMARKET_CORE_MAKER_DATA_QUALITY_VERSION", "maker-feed-v2"),
+            maker_data_quality_version=os.getenv("POLYMARKET_CORE_MAKER_DATA_QUALITY_VERSION", "maker-feed-v3"),
             maker_market_catalog_path=os.getenv(
                 "POLYMARKET_CORE_MARKET_CATALOG", "data/runtime/active-markets.json"
             ),

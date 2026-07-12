@@ -240,6 +240,92 @@ class EventStore:
         with self.db.transaction() as conn:
             return [self._insert_event(conn, event) for event in items]
 
+    @staticmethod
+    def _upsert_clob_book_states(
+        conn: sqlite3.Connection,
+        states: Iterable[Mapping[str, Any]],
+    ) -> int:
+        written = 0
+        for state in states:
+            token_id = str(state.get("token_id") or "")
+            market_id = str(state.get("market_id") or "")
+            if not token_id or not market_id:
+                raise ContractError("CLOB book state requires token_id and market_id")
+            event_time = parse_utc(str(state["event_time"]))
+            available_at = parse_utc(str(state["available_at"]))
+            snapshot_at = parse_utc(str(state["snapshot_at"]))
+            connection_epoch = parse_utc(str(state["connection_epoch"]))
+            tick_size = float(state.get("tick_size") or 0)
+            if tick_size <= 0 or snapshot_at < connection_epoch:
+                raise ContractError("CLOB book state lacks a current-epoch snapshot")
+            bids = list(state.get("bids") or [])
+            asks = list(state.get("asks") or [])
+            updated_at = parse_utc(str(state.get("updated_at") or state["available_at"]))
+            conn.execute(
+                """INSERT INTO clob_book_state(
+                       token_id,market_id,event_time,available_at,snapshot_at,
+                       connection_epoch,tick_size,bids_json,asks_json,updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(token_id) DO UPDATE SET
+                       market_id=excluded.market_id,
+                       event_time=excluded.event_time,
+                       available_at=excluded.available_at,
+                       snapshot_at=excluded.snapshot_at,
+                       connection_epoch=excluded.connection_epoch,
+                       tick_size=excluded.tick_size,
+                       bids_json=excluded.bids_json,
+                       asks_json=excluded.asks_json,
+                       updated_at=excluded.updated_at
+                   WHERE julianday(excluded.available_at)>=julianday(clob_book_state.available_at)""",
+                (
+                    token_id, market_id, iso_utc(event_time), iso_utc(available_at),
+                    iso_utc(snapshot_at), iso_utc(connection_epoch), tick_size,
+                    stable_json(bids), stable_json(asks), iso_utc(updated_at),
+                ),
+            )
+            written += int(conn.execute("SELECT changes()").fetchone()[0] > 0)
+            if bids and asks:
+                try:
+                    best_bid = max(float(row["price"]) for row in bids)
+                    best_ask = min(float(row["price"]) for row in asks)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                mid = (best_bid + best_ask) / 2.0
+                if 0 < best_bid < best_ask < 1 and 0 < mid < 1:
+                    sample_second = int(available_at.timestamp())
+                    conn.execute(
+                        """INSERT INTO clob_mid_sample(
+                               token_id,sample_second,market_id,mid_price,
+                               best_bid,best_ask,available_at
+                           ) VALUES(?,?,?,?,?,?,?)
+                           ON CONFLICT(token_id,sample_second) DO UPDATE SET
+                               market_id=excluded.market_id,
+                               mid_price=excluded.mid_price,
+                               best_bid=excluded.best_bid,
+                               best_ask=excluded.best_ask,
+                               available_at=excluded.available_at
+                           WHERE julianday(excluded.available_at)>=julianday(clob_mid_sample.available_at)""",
+                        (
+                            token_id, sample_second, market_id, mid,
+                            best_bid, best_ask, iso_utc(available_at),
+                        ),
+                    )
+        return written
+
+    def append_many_with_book_state(
+        self,
+        events: Iterable[CanonicalEvent],
+        book_states: Iterable[Mapping[str, Any]],
+    ) -> list[AppendResult]:
+        items = list(events)
+        states = list(book_states)
+        if any(not isinstance(event, CanonicalEvent) for event in items):
+            raise TypeError("all events must be CanonicalEvent")
+        with self.db.transaction() as conn:
+            results = [self._insert_event(conn, event) for event in items]
+            self._upsert_clob_book_states(conn, states)
+            return results
+
     def append_many_and_watermark(
         self,
         events: Iterable[CanonicalEvent],
@@ -253,10 +339,12 @@ class EventStore:
         complete: bool = True,
         checked_at: datetime,
         details: Mapping[str, Any] | None = None,
+        book_states: Iterable[Mapping[str, Any]] = (),
     ) -> tuple[list[AppendResult], CoverageWatermark]:
         """Atomically append a microbatch and advance its source watermark."""
 
         items = list(events)
+        states = list(book_states)
         if any(not isinstance(event, CanonicalEvent) for event in items):
             raise TypeError("all events must be CanonicalEvent")
         if not source or not stream:
@@ -279,6 +367,7 @@ class EventStore:
         watermark_id = stable_id("watermark", payload)
         with self.db.transaction() as conn:
             results = [self._insert_event(conn, event) for event in items]
+            self._upsert_clob_book_states(conn, states)
             latest = conn.execute(
                 """SELECT * FROM source_watermark_history
                    WHERE source=? AND stream=?

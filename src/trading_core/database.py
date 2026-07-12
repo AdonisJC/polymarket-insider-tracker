@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sqlite3
 from typing import Iterator
@@ -465,6 +466,38 @@ MIGRATIONS: tuple[str, ...] = (
     """
     -- maker strategy evidence lineage (applied compatibly by migrate())
     """,
+    """
+    CREATE TABLE IF NOT EXISTS clob_book_state (
+        token_id TEXT PRIMARY KEY,
+        market_id TEXT NOT NULL,
+        event_time TEXT NOT NULL,
+        available_at TEXT NOT NULL,
+        snapshot_at TEXT NOT NULL,
+        connection_epoch TEXT NOT NULL,
+        tick_size REAL NOT NULL CHECK(tick_size > 0),
+        bids_json TEXT NOT NULL,
+        asks_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_clob_book_state_updated
+        ON clob_book_state(updated_at,token_id);
+
+    CREATE TABLE IF NOT EXISTS clob_mid_sample (
+        token_id TEXT NOT NULL,
+        sample_second INTEGER NOT NULL,
+        market_id TEXT NOT NULL,
+        mid_price REAL NOT NULL CHECK(mid_price > 0 AND mid_price < 1),
+        best_bid REAL NOT NULL CHECK(best_bid > 0 AND best_bid < 1),
+        best_ask REAL NOT NULL CHECK(best_ask > 0 AND best_ask < 1),
+        available_at TEXT NOT NULL,
+        PRIMARY KEY(token_id,sample_second)
+    );
+    CREATE INDEX IF NOT EXISTS idx_clob_mid_sample_time
+        ON clob_mid_sample(sample_second,token_id);
+    CREATE INDEX IF NOT EXISTS idx_clob_trade_available
+        ON canonical_event(available_at,token_id,event_id)
+        WHERE source='clob_market_ws' AND event_type='CLOB_TRADE';
+    """,
 )
 
 
@@ -486,6 +519,20 @@ class TradingCoreDB:
         if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
             conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+
+    def connect_read_only(self) -> sqlite3.Connection:
+        """Open a coordinated live read, never an immutable/nolock snapshot."""
+
+        conn = sqlite3.connect(
+            f"file:{self.path.resolve().as_posix()}?mode=ro",
+            uri=True,
+            timeout=30.0,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
@@ -602,8 +649,44 @@ class TradingCoreDB:
                 )
 
     def quick_check(self) -> str:
-        conn = self.connect()
+        conn = self.connect_read_only()
         try:
             return str(conn.execute("PRAGMA quick_check").fetchone()[0])
         finally:
             conn.close()
+
+    def backup_to(self, destination: str | Path) -> Path:
+        """Create and validate an atomic online backup using SQLite's API."""
+
+        target = Path(destination)
+        if target.exists():
+            raise FileExistsError(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.name}.partial-{os.getpid()}")
+        if temporary.exists():
+            temporary.unlink()
+        source = self.connect_read_only()
+        backup = sqlite3.connect(temporary, timeout=30.0)
+        try:
+            source.backup(backup, pages=4096, sleep=0.05)
+            backup.commit()
+            result = str(backup.execute("PRAGMA quick_check").fetchone()[0])
+            if result != "ok":
+                raise RuntimeError(f"backup quick_check failed: {result}")
+        except Exception:
+            backup.close()
+            source.close()
+            temporary.unlink(missing_ok=True)
+            raise
+        else:
+            backup.close()
+            source.close()
+        if os.name != "nt":
+            descriptor = os.open(temporary, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, target)
+        return target

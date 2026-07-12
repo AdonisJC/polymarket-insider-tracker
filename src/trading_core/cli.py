@@ -446,6 +446,27 @@ def command_maker_user_stream(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_maintain_core(args: argparse.Namespace) -> int:
+    from .maintenance import CoreMaintenance
+
+    db, _store = _runtime()
+    report = CoreMaintenance(db).prune_transient_state(
+        mid_retention_minutes=args.mid_retention_minutes,
+        inactive_book_retention_hours=args.inactive_book_retention_hours,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def command_backup_core(args: argparse.Namespace) -> int:
+    from .maintenance import CoreMaintenance
+
+    db, _store = _runtime()
+    report = CoreMaintenance(db).create_backup(args.directory)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Evidence-gated Polymarket trading core")
     result.add_argument("--db", help="override POLYMARKET_CORE_DB")
@@ -568,6 +589,17 @@ def parser() -> argparse.ArgumentParser:
         "maker-user-stream", help="ingest authenticated confirmed maker fills"
     )
     maker_user.set_defaults(func=command_maker_user_stream)
+    maintain = subcommands.add_parser(
+        "maintain-core", help="prune bounded transient CLOB projections"
+    )
+    maintain.add_argument("--mid-retention-minutes", type=int, default=120)
+    maintain.add_argument("--inactive-book-retention-hours", type=int, default=24)
+    maintain.set_defaults(func=command_maintain_core)
+    backup = subcommands.add_parser(
+        "backup-core", help="create and validate an online SQLite backup"
+    )
+    backup.add_argument("--directory", required=True)
+    backup.set_defaults(func=command_backup_core)
     return result
 
 

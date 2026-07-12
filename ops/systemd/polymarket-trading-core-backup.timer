@@ -1,0 +1,10 @@
+[Unit]
+Description=Polymarket trading-core daily validated backup timer
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

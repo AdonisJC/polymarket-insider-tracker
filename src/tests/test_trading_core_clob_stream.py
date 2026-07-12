@@ -10,6 +10,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+from trading_core.book_builder import LiveOrderBookManager
 from trading_core.clob_stream import (
     CLOBMarketStream,
     PersistenceBackpressureError,
@@ -69,7 +70,7 @@ class TradingCoreCLOBStreamTests(unittest.TestCase):
 
             def counted(events, **kwargs):
                 items = tuple(events)
-                batches.append(len(items))
+                batches.append((len(items), len(tuple(kwargs.get("book_states", ())))))
                 return original(items, **kwargs)
 
             store.append_many_and_watermark = counted
@@ -77,10 +78,12 @@ class TradingCoreCLOBStreamTests(unittest.TestCase):
             conn = db.connect()
             try:
                 event_count = conn.execute("SELECT COUNT(*) FROM canonical_event").fetchone()[0]
+                book_state_count = conn.execute("SELECT COUNT(*) FROM clob_book_state").fetchone()[0]
             finally:
                 conn.close()
-        self.assertEqual(event_count, 100)
-        self.assertEqual(batches, [100])
+        self.assertEqual(event_count, 0)
+        self.assertEqual(book_state_count, 1)
+        self.assertEqual(batches, [(0, 1)])
 
     def test_disconnect_barrier_flushes_pending_events_before_incomplete(self):
         class FailingSocket:
@@ -95,7 +98,7 @@ class TradingCoreCLOBStreamTests(unittest.TestCase):
                     self.received = True
                     return json.dumps({
                         "event_type": "book", "asset_id": "token", "market": "market",
-                        "timestamp": "1800000000000",
+                        "timestamp": str(int(datetime.now(timezone.utc).timestamp() * 1000)),
                         "bids": [{"price": ".4", "size": "1"}],
                         "asks": [{"price": ".6", "size": "1"}],
                     })
@@ -126,19 +129,21 @@ class TradingCoreCLOBStreamTests(unittest.TestCase):
             conn = db.connect()
             try:
                 event_count = conn.execute("SELECT COUNT(*) FROM canonical_event").fetchone()[0]
+                book_state_count = conn.execute("SELECT COUNT(*) FROM clob_book_state").fetchone()[0]
                 complete = conn.execute(
                     "SELECT complete FROM source_watermark "
                     "WHERE source='clob_market_ws' AND stream LIKE 'market:%:0'",
                 ).fetchone()[0]
             finally:
                 conn.close()
-            return event_count, complete
+            return event_count, book_state_count, complete
 
         with tempfile.TemporaryDirectory() as directory:
             db = TradingCoreDB(Path(directory) / "core.sqlite3")
             db.migrate()
-            event_count, complete = asyncio.run(exercise(EventStore(db), db))
-        self.assertEqual(event_count, 1)
+            event_count, book_state_count, complete = asyncio.run(exercise(EventStore(db), db))
+        self.assertEqual(event_count, 0)
+        self.assertEqual(book_state_count, 1)
         self.assertEqual(complete, 0)
 
     def test_bounded_persistence_queue_fails_closed_on_backpressure(self):
@@ -463,6 +468,27 @@ class TradingCoreCLOBStreamTests(unittest.TestCase):
             }
         )
         self.assertEqual([event.event_type for event in events], ["BOOK_DELTA:0", "BOOK_DELTA:1"])
+        self.assertNotIn("price_changes", events[0].payload["message"])
+        self.assertEqual(events[0].payload["record"]["asset_id"], "token-1")
+
+    def test_normalized_price_change_updates_the_live_book(self):
+        manager = LiveOrderBookManager()
+        snapshot = normalize_market_message({
+            "event_type": "book", "asset_id": "token-1", "market": "market-1",
+            "timestamp": "1757908892000",
+            "bids": [{"price": "0.5", "size": "100"}],
+            "asks": [{"price": "0.6", "size": "100"}],
+        })[0]
+        delta = normalize_market_message({
+            "event_type": "price_change", "market": "market-1",
+            "timestamp": "1757908892351",
+            "price_changes": [
+                {"asset_id": "token-1", "price": "0.5", "size": "250", "side": "BUY"},
+            ],
+        })[0]
+        manager.apply_event(snapshot)
+        manager.apply_event(delta)
+        self.assertEqual(manager.book("token-1").best_bid().size, 250)
 
     def test_source_clock_ahead_moves_availability_forward(self):
         received = datetime.fromtimestamp(1_750_428_146.0, tz=timezone.utc)

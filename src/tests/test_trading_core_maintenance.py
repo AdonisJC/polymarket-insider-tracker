@@ -1,0 +1,74 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import tempfile
+import unittest
+
+from trading_core.database import TradingCoreDB
+from trading_core.event_store import EventStore
+from trading_core.maintenance import CoreMaintenance
+from trading_core.sqlite_runtime import wal_reset_safe
+
+
+NOW = datetime(2026, 7, 12, 10, 0, tzinfo=timezone.utc)
+
+
+def state(*, available_at=NOW, bid=.4, ask=.6):
+    return {
+        "token_id": "token",
+        "market_id": "market",
+        "event_time": available_at.isoformat(),
+        "available_at": available_at.isoformat(),
+        "snapshot_at": NOW.isoformat(),
+        "connection_epoch": (NOW - timedelta(seconds=1)).isoformat(),
+        "tick_size": .01,
+        "bids": [{"price": bid, "size": 10}],
+        "asks": [{"price": ask, "size": 12}],
+        "updated_at": available_at.isoformat(),
+    }
+
+
+class CoreMaintenanceTests(unittest.TestCase):
+    def test_book_state_is_upserted_and_mid_samples_are_second_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "core.sqlite3")
+            store = EventStore(db)
+            store.append_many_and_watermark(
+                [], source="clob_market_ws", stream="market:test:0",
+                covered_from=NOW - timedelta(seconds=1), covered_until=NOW,
+                observed_count=1, checked_at=NOW, book_states=[state()],
+            )
+            store.append_many_with_book_state(
+                [], [state(available_at=NOW + timedelta(milliseconds=500), bid=.42, ask=.62)],
+            )
+            conn = db.connect()
+            try:
+                current = conn.execute(
+                    "SELECT bids_json,available_at FROM clob_book_state WHERE token_id='token'"
+                ).fetchone()
+                samples = conn.execute("SELECT COUNT(*) FROM clob_mid_sample").fetchone()[0]
+            finally:
+                conn.close()
+            self.assertIn("0.42", current["bids_json"])
+            self.assertEqual(samples, 1)
+
+    def test_online_backup_is_complete_and_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "core.sqlite3")
+            db.migrate()
+            target = root / "backups" / "core-copy.sqlite3"
+            db.backup_to(target)
+            self.assertTrue(target.exists())
+            self.assertEqual(TradingCoreDB(target).quick_check(), "ok")
+
+    def test_wal_runtime_policy_accepts_only_fixed_lines(self):
+        self.assertFalse(wal_reset_safe("3.37.2"))
+        self.assertFalse(wal_reset_safe("3.50.6"))
+        self.assertTrue(wal_reset_safe("3.44.6"))
+        self.assertTrue(wal_reset_safe("3.50.7"))
+        self.assertTrue(wal_reset_safe("3.51.3"))
+        self.assertTrue(wal_reset_safe("3.53.3"))
+
+
+if __name__ == "__main__":
+    unittest.main()

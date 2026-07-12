@@ -9,6 +9,7 @@ from typing import Any, Mapping
 from .contracts import LIVE_BLOCKING_POSITION_STATUSES, iso_utc, utc_now
 from .coverage_policy import REQUIRED_PROJECTIONS, required_projection_status
 from .database import TradingCoreDB
+from .sqlite_runtime import runtime_report
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +43,13 @@ class SystemAuditor:
         try:
             quick_check = self.db.quick_check()
             checks = [AuditCheck("sqlite_quick_check", quick_check == "ok", quick_check, "ok")]
+            sqlite_runtime = runtime_report()
+            checks.append(AuditCheck(
+                "sqlite_wal_runtime_safe",
+                bool(sqlite_runtime["wal_reset_safe"]),
+                sqlite_runtime["version"],
+                str(sqlite_runtime["minimum"]),
+            ))
             unsealed_batches = conn.execute(
                 """
                 SELECT COUNT(*) FROM ledger_batch b
@@ -127,6 +135,7 @@ class SystemAuditor:
             conn.close()
         safety_names = {
             "sqlite_quick_check",
+            "sqlite_wal_runtime_safe",
             "unsealed_ledger_batches",
             "open_reconciliation_breaks",
             "ack_unknown_intents",
