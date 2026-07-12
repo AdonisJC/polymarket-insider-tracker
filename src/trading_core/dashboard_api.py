@@ -439,8 +439,15 @@ def make_handler(api: TradingCoreAPI) -> type[BaseHTTPRequestHandler]:
 def main() -> None:
     import argparse
     parser = argparse.ArgumentParser(description="Trading-core dashboard API server")
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=int(os.getenv("DASHBOARD_PORT", "8787")))
+    parser.add_argument(
+        "--host",
+        default=os.getenv("POLYMARKET_DASHBOARD_HOST", "127.0.0.1"),
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("POLYMARKET_DASHBOARD_PORT", os.getenv("DASHBOARD_PORT", "8787"))),
+    )
     parser.add_argument("--db", default=DEFAULT_DB)
     parser.add_argument("--maker-state", default=DEFAULT_MAKER_STATE)
     parser.add_argument("--audit-state", default=DEFAULT_AUDIT_STATE)

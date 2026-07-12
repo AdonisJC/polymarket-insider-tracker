@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import math
@@ -35,7 +35,11 @@ from .venues import PyClobVenue, ShadowVenue
 LOGGER = logging.getLogger(__name__)
 _REST_RECONCILE_INTERVAL = 60.0
 _REST_RECONCILE_MAX_TOKENS = 6
-_REST_RECONCILE_TIMEOUT_SECONDS = 3.0
+_REST_RECONCILE_TIMEOUT_SECONDS = 12.0
+_HYDRATE_EVENT_LIMIT = 200000
+_MIN_FORWARD_EVIDENCE_RATIO = 0.9
+_OPTIONAL_FORWARD_FIELDS = frozenset({"maker_markout_1s"})
+_MARKET_TRADE_WINDOW_SECONDS = 15 * 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +83,7 @@ class MarketMakerWorker:
         rest_reconcile_interval: float = _REST_RECONCILE_INTERVAL,
         rest_reconcile_max_tokens: int = _REST_RECONCILE_MAX_TOKENS,
         rest_reconcile_timeout: float = _REST_RECONCILE_TIMEOUT_SECONDS,
+        hydrate_event_limit: int = _HYDRATE_EVENT_LIMIT,
         state_file: str | Path | None = None,
     ):
         self.config = config
@@ -109,8 +114,11 @@ class MarketMakerWorker:
         self.rest_reconcile_interval = max(5.0, rest_reconcile_interval)
         self.rest_reconcile_max_tokens = max(1, int(rest_reconcile_max_tokens))
         self.rest_reconcile_timeout = max(0.25, float(rest_reconcile_timeout))
+        self.hydrate_event_limit = max(1, int(hydrate_event_limit))
         self._last_rest_reconcile = 0.0
         self._rest_reconcile_cursor = 0
+        self._rest_executor = ThreadPoolExecutor(max_workers=self.rest_reconcile_max_tokens)
+        self._rest_futures: dict[Any, tuple[str, str]] = {}
         self._state_file = Path(state_file or os.getenv("POLYMARKET_CORE_MAKER_STATE", "data/runtime/maker-state.json"))
         self._running = False
         self._worker_name = (
@@ -121,7 +129,8 @@ class MarketMakerWorker:
         self._mid_history: dict[str, list[tuple[datetime, float]]] = {}
         self._economics = MakerMarketEconomicsSelector()
         self._executability = ShadowLiveExecutabilityPolicy()
-        self._hydrated = False
+        self._hydrated_tokens: set[str] = set()
+        self._hydrated_through_rowid = -1
 
     def _load_targets(self) -> list[TargetMarket]:
         if not self.catalog_file.exists():
@@ -191,11 +200,46 @@ class MarketMakerWorker:
         return candidates[: self.config.maker_candidate_markets]
 
     def _reconcile_books(self, tokens: Sequence[str]) -> None:
+        failures: list[str] = []
+        for future, (token_id, submitted_update) in list(self._rest_futures.items()):
+            if not future.done():
+                continue
+            del self._rest_futures[future]
+            try:
+                data = future.result()
+                book = self.book_manager.book(token_id)
+                current_update = str(book.last_update_ts) if book is not None else ""
+                if current_update != submitted_update:
+                    # A WebSocket update won the race; a delayed REST response
+                    # must never overwrite the newer in-memory book.
+                    continue
+                self.book_manager.reconcile_from_rest(
+                    token_id, list(data["bids"]), list(data["asks"]),
+                )
+                raw = data.get("raw", {})
+                book = self.book_manager.book(token_id)
+                if book is not None:
+                    try:
+                        tick = float(raw.get("tick_size") or raw.get("minimum_tick_size") or book.tick_size)
+                        if tick in {0.1, 0.01, 0.001, 0.0001}:
+                            book.tick_size = tick
+                    except (TypeError, ValueError):
+                        pass
+            except Exception as exc:
+                failures.append(f"{token_id[:16]}:{type(exc).__name__}")
+        if failures:
+            LOGGER.warning(
+                "REST book reconcile incomplete for %s completed token(s); samples=%s",
+                len(failures), ",".join(failures[:3]),
+            )
+
         now = time.monotonic()
         if now - self._last_rest_reconcile < self.rest_reconcile_interval:
             return
+        pending_tokens = {token_id for token_id, _update in self._rest_futures.values()}
         needed = [
             token_id for token_id in tokens
+            if token_id not in pending_tokens
             if (
                 (book := self.book_manager.book(token_id)) is None
                 or not book.is_two_sided()
@@ -215,45 +259,21 @@ class MarketMakerWorker:
         self._rest_reconcile_cursor = (start + len(selected)) % len(needed)
         self._last_rest_reconcile = time.monotonic()
 
-        def fetch(token_id: str):
-            return token_id, PolymarketCLOBAPI(
-                timeout=self.rest_reconcile_timeout,
-            ).order_book(token_id)
-
-        with ThreadPoolExecutor(max_workers=min(6, len(selected))) as pool:
-            futures = {pool.submit(fetch, token_id): token_id for token_id in selected}
-            results = []
-            failures: list[str] = []
-            for future in as_completed(futures):
-                try:
-                    results.append(future.result())
-                except Exception as exc:
-                    failures.append(f"{futures[future][:16]}:{type(exc).__name__}")
-        for token_id, data in results:
-            try:
-                self.book_manager.reconcile_from_rest(token_id, list(data["bids"]), list(data["asks"]))
-                raw = data.get("raw", {})
-                book = self.book_manager.book(token_id)
-                if book is not None:
-                    try:
-                        tick = float(raw.get("tick_size") or raw.get("minimum_tick_size") or book.tick_size)
-                        if tick in {0.1, 0.01, 0.001, 0.0001}:
-                            book.tick_size = tick
-                    except (TypeError, ValueError):
-                        pass
-            except Exception as exc:
-                failures.append(f"{token_id[:16]}:{type(exc).__name__}")
-        if failures:
-            LOGGER.warning(
-                "REST book reconcile incomplete for %s/%s token(s); samples=%s",
-                len(failures), len(selected), ",".join(failures[:3]),
+        for token_id in selected:
+            book = self.book_manager.book(token_id)
+            submitted_update = str(book.last_update_ts) if book is not None else ""
+            future = self._rest_executor.submit(
+                lambda selected_token=token_id: PolymarketCLOBAPI(
+                    timeout=self.rest_reconcile_timeout,
+                ).order_book(selected_token),
             )
+            self._rest_futures[future] = (token_id, submitted_update)
 
     def _hydrate_recent_events(self, allowed_tokens: set[str]) -> None:
-        if self._hydrated or not allowed_tokens:
+        pending_tokens = allowed_tokens - self._hydrated_tokens
+        if not pending_tokens:
             return
-        self._hydrated = True
-        placeholders = ",".join("?" for _ in allowed_tokens)
+        placeholders = ",".join("?" for _ in pending_tokens)
         since = iso_utc(utc_now() - timedelta(minutes=90))
         conn = self.db.connect()
         try:
@@ -263,12 +283,36 @@ class MarketMakerWorker:
                        AND token_id IN ({placeholders})
                        AND (event_type='BOOK_SNAPSHOT' OR event_type LIKE 'BOOK_DELTA:%'
                             OR event_type IN ('BEST_BID_ASK','TICK_SIZE_CHANGE','CLOB_TRADE'))
-                     ORDER BY rowid LIMIT 200000""",
-                (since, *sorted(allowed_tokens)),
+                     ORDER BY rowid DESC LIMIT ?""",
+                (since, *sorted(pending_tokens), self.hydrate_event_limit),
             ).fetchall()
         finally:
             conn.close()
+        # Mark tokens only after the query succeeds.  A failed read must be
+        # retryable, while events committed just after this read are handled by
+        # the durable cursor path.
+        self._hydrated_tokens.update(pending_tokens)
+        if not rows:
+            return
+
+        # The tail query makes bootstrap cost independent of the lifetime size
+        # of canonical_event.  Replay chronologically, but only after the first
+        # full snapshot present for each token in the bounded window: applying
+        # a delta whose base snapshot was truncated would manufacture a book.
+        rows = list(reversed(rows))
+        first_snapshot_rowid: dict[str, int] = {}
         for row in rows:
+            if row["event_type"] == "BOOK_SNAPSHOT":
+                first_snapshot_rowid.setdefault(str(row["token_id"]), int(row["rowid"]))
+        self._hydrated_through_rowid = max(
+            self._hydrated_through_rowid,
+            max(int(row["rowid"]) for row in rows),
+        )
+        for row in rows:
+            token_id = str(row["token_id"])
+            snapshot_rowid = first_snapshot_rowid.get(token_id)
+            if snapshot_rowid is None or int(row["rowid"]) < snapshot_rowid:
+                continue
             event = _row_to_event(row)
             if event.event_type == "CLOB_TRADE" and event.price is not None:
                 history = self._trade_history.setdefault(event.token_id, [])
@@ -316,18 +360,45 @@ class MarketMakerWorker:
         conn = self.db.connect()
         try:
             if cursor < 0:
-                latest = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM canonical_event").fetchone()[0]
-                self.store.set_cursor(self._worker_name, int(latest))
-                return 0
+                # Start exactly at the bootstrap high-water mark so events
+                # committed during hydration are consumed instead of lost.
+                cursor = self._hydrated_through_rowid
+                if cursor < 0:
+                    cursor = int(conn.execute(
+                        "SELECT COALESCE(MAX(rowid),0) FROM canonical_event WHERE source='clob_market_ws'",
+                    ).fetchone()[0])
+                self.store.set_cursor(self._worker_name, cursor)
+            catchup_to = self._hydrated_through_rowid
+            catchup_rows = []
+            if cursor < catchup_to and self.config.mode is ExecutionMode.SHADOW:
+                placeholders = ",".join("?" for _ in allowed_tokens)
+                catchup_rows = conn.execute(
+                    f"""SELECT rowid,* FROM canonical_event
+                          WHERE rowid>? AND rowid<=? AND source='clob_market_ws'
+                            AND event_type='CLOB_TRADE'
+                            AND token_id IN ({placeholders})
+                          ORDER BY rowid""",
+                    (cursor, catchup_to, *sorted(allowed_tokens)),
+                ).fetchall()
+            effective_cursor = max(cursor, catchup_to)
             rows = conn.execute(
                 """SELECT rowid,* FROM canonical_event
                      WHERE rowid>? AND source='clob_market_ws'
                      ORDER BY rowid LIMIT 10000""",
-                (cursor,),
+                (effective_cursor,),
             ).fetchall()
         finally:
             conn.close()
         fills = 0
+        for row in catchup_rows:
+            event = _row_to_event(row)
+            fills += self._apply_shadow_trade(
+                event,
+                minimum_created_at=self._shadow_fill_minimum(event, transports),
+            )
+        if cursor < self._hydrated_through_rowid:
+            cursor = self._hydrated_through_rowid
+            self.store.set_cursor(self._worker_name, cursor)
         last = cursor
         for row in rows:
             last = int(row["rowid"])
@@ -335,14 +406,16 @@ class MarketMakerWorker:
             if event.token_id not in allowed_tokens:
                 continue
             if event.event_type == "CLOB_TRADE" and self.config.mode is ExecutionMode.SHADOW:
-                minimum_created_at = None
-                if self.config.maker_require_ws:
-                    transport = transports.get(event.token_id)
-                    if transport is None or not transport.transport_healthy or not transport.connection_epoch:
-                        minimum_created_at = event.available_at + timedelta(microseconds=1)
-                    else:
-                        minimum_created_at = parse_utc(transport.connection_epoch)
-                fills += self._apply_shadow_trade(event, minimum_created_at=minimum_created_at)
+                fills += self._apply_shadow_trade(
+                    event,
+                    minimum_created_at=self._shadow_fill_minimum(event, transports),
+                )
+            if int(row["rowid"]) <= self._hydrated_through_rowid:
+                # A durable cursor can lag across a restart.  Historical trades
+                # must still drive deduplicated Shadow fills, but the same old
+                # book events were already used to construct the newest state;
+                # replaying them here would regress that state.
+                continue
             if event.event_type == "CLOB_TRADE" and event.price is not None:
                 history = self._trade_history.setdefault(event.token_id, [])
                 history.append((
@@ -355,6 +428,14 @@ class MarketMakerWorker:
         if rows:
             self.store.set_cursor(self._worker_name, last)
         return fills
+
+    def _shadow_fill_minimum(self, event, transports) -> datetime | None:
+        if not self.config.maker_require_ws:
+            return None
+        transport = transports.get(event.token_id)
+        if transport is None or not transport.transport_healthy or not transport.connection_epoch:
+            return event.available_at + timedelta(microseconds=1)
+        return parse_utc(transport.connection_epoch)
 
     def _apply_shadow_trade(self, event, *, minimum_created_at: datetime | None = None) -> int:
         if event.price is None or event.shares <= 0:
@@ -418,7 +499,9 @@ class MarketMakerWorker:
         return min(book.depth_usdc("BUY"), book.depth_usdc("SELL")) >= self.config.maker_min_book_depth_usdc
 
     def _market_state(self, token_id: str) -> tuple[list[float], float, float, float]:
-        rows = self._trade_history.get(token_id, [])
+        now = utc_now()
+        cutoff = now - timedelta(seconds=_MARKET_TRADE_WINDOW_SECONDS)
+        rows = [row for row in self._trade_history.get(token_id, []) if row[3] >= cutoff]
         prices = [row[0] for row in rows]
         buy = sum(row[2] for row in rows if row[1] == "BUY")
         sell = sum(row[2] for row in rows if row[1] == "SELL")
@@ -430,7 +513,7 @@ class MarketMakerWorker:
         if rows:
             observed_seconds = max(
                 60.0,
-                (max(row[3] for row in rows) - min(row[3] for row in rows)).total_seconds(),
+                (now - min(row[3] for row in rows)).total_seconds(),
             )
             arrival_rate = len(rows) * 60.0 / observed_seconds
         return prices, toxicity, arrival_sensitivity, arrival_rate
@@ -478,7 +561,8 @@ class MarketMakerWorker:
         *,
         maker_side: str,
     ) -> tuple[float | None, float | None, float | None]:
-        trades = self._trade_history.get(token_id, [])
+        cutoff = utc_now() - timedelta(seconds=_MARKET_TRADE_WINDOW_SECONDS)
+        trades = [row for row in self._trade_history.get(token_id, []) if row[3] >= cutoff]
         mids = self._mid_history.get(token_id, [])
         compatible_taker_side = "SELL" if maker_side.upper() == "BUY" else "BUY"
         values: list[float | None] = []
@@ -497,12 +581,18 @@ class MarketMakerWorker:
             values.append(sum(samples) / len(samples) if samples else None)
         return values[0], values[1], values[2]
 
-    def _buy_score_allowed(self, economics, statistics: MakerMarketStatistics) -> bool:
-        complete_forward_evidence = bool(
+    @staticmethod
+    def _forward_evidence_complete(economics, statistics: MakerMarketStatistics) -> bool:
+        missing = set(economics.missing_fields)
+        return bool(
             statistics.trade_arrival_rate_per_minute is not None
             and statistics.trade_arrival_rate_per_minute > 0
-            and not economics.missing_fields
+            and economics.evidence_ratio >= _MIN_FORWARD_EVIDENCE_RATIO
+            and missing.issubset(_OPTIONAL_FORWARD_FIELDS)
         )
+
+    def _buy_score_allowed(self, economics, statistics: MakerMarketStatistics) -> bool:
+        complete_forward_evidence = self._forward_evidence_complete(economics, statistics)
         return bool(
             economics.economically_eligible and complete_forward_evidence
             or (
@@ -825,6 +915,7 @@ class MarketMakerWorker:
         ranked_targets: list[tuple[int, float, str, TargetMarket]] = []
         for market in feed_ready_targets:
             token_scores = []
+            token_evidence: list[dict[str, Any]] = []
             has_inventory = False
             for token_id in market.token_ids:
                 book = self.book_manager.book(token_id)
@@ -862,6 +953,17 @@ class MarketMakerWorker:
                     "statistics": statistics,
                 }
                 token_scores.append(economics.score)
+                token_evidence.append({
+                    "token_id": token_id,
+                    "score": economics.score,
+                    "economically_eligible": economics.economically_eligible,
+                    "forward_evidence_complete": self._forward_evidence_complete(economics, statistics),
+                    "buy_allowed": self._buy_score_allowed(economics, statistics),
+                    "evidence_ratio": economics.evidence_ratio,
+                    "missing_fields": list(economics.missing_fields),
+                    "component_scores": dict(economics.component_scores),
+                    "reasons": list(economics.reasons),
+                })
             if token_scores and (
                 has_inventory
                 or any(
@@ -881,6 +983,7 @@ class MarketMakerWorker:
                     "market_id": market.market_id,
                     "reason": "market economics below forward-evidence threshold",
                     "scores": [round(value, 3) for value in token_scores],
+                    "token_evidence": token_evidence,
                 })
         ranked_targets.sort(key=lambda row: row[:3])
         targets = [row[3] for row in ranked_targets[: self.config.maker_max_markets]]
@@ -1035,6 +1138,10 @@ class MarketMakerWorker:
                     "economics_score": economics.score,
                     "economically_eligible": economics.economically_eligible,
                     "research_eligible": self._buy_score_allowed(economics, statistics),
+                    "forward_evidence_complete": self._forward_evidence_complete(economics, statistics),
+                    "evidence_ratio": economics.evidence_ratio,
+                    "missing_fields": list(economics.missing_fields),
+                    "economics_components": dict(economics.component_scores),
                     "economics_reasons": list(economics.reasons),
                     "buy_executability": executable.buy.reason,
                     "sell_executability": executable.sell.reason,
@@ -1118,6 +1225,7 @@ class MarketMakerWorker:
                 self._kill_switch("worker shutdown")
             except Exception:
                 pass
+            self._rest_executor.shutdown(wait=False, cancel_futures=True)
 
 
 def build_venue(config: CoreConfig) -> ShadowVenue | PyClobVenue:

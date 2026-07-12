@@ -71,6 +71,8 @@ sudo systemctl enable --now \
 scripts/run_trading_core.sh <mode>
 ```
 
-可用模式：`init` / `audit` / `account-sync` / `onchain-cache-sync` / `collateral-sync` / `rebuild-history` / `clob-stream` / `shadow-once` / `refresh-universe` / `geoblock-check` / `import-external-positions` / `market-make-once` / `market-make` / `maker-admission` / `maker-user-stream` / `dashboard`
+可用模式：`init` / `audit` / `account-sync` / `onchain-cache-sync` / `collateral-sync` / `rebuild-history` / `clob-stream` / `shadow-once` / `refresh-universe` / `geoblock-check` / `import-external-positions` / `market-make-once` / `market-make` / `maker-admission` / `maker-user-stream` / `arm-live` / `revoke-live` / `dashboard`
+
+生产 Dashboard 必须通过 `POLYMARKET_DASHBOARD_HOST` 绑定主机的 Tailscale IPv4；默认 localhost，禁止 `0.0.0.0`。服务单元设置 `PYTHONDONTWRITEBYTECODE=1`，release 目录不得生成运行时 bytecode。
 
 `audit` 返回退出码 2 表示证据门未满足；systemd 将 2 视为预期的"尚不可实盘"，不是服务崩溃。

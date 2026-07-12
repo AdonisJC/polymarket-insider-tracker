@@ -38,6 +38,10 @@ polymarket-smart-money.env
 *.tgz
 *.zip
 deploy-backups/
+/_private/
+/archives/
+/backups/
+/releases/
 
 # OS/editor
 .DS_Store

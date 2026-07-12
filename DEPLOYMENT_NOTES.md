@@ -1,11 +1,11 @@
 # Polymarket Market Maker Deployment Notes
 
-Deployment date: `2026-07-12` (maker-production-r20)
+Deployment date: `2026-07-12` (maker-bootstrap-r21)
 Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 
 ## Layout
 
-- Release directory: `/srv/polymarket-insider-tracker/releases/20260712-maker-production-r20`
+- Release directory: `/srv/polymarket-insider-tracker/releases/20260712-maker-bootstrap-r21`
 - Current symlink: `/srv/polymarket-insider-tracker/current`
 - Shared data: `/srv/polymarket-insider-tracker/shared/data`
 - Shared virtualenv: `/srv/polymarket-insider-tracker/shared/venv`
@@ -59,16 +59,16 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://localhost:8787/api/overview` returns JSON with `mode: shadow`
-6. `python -m unittest discover -s src/tests` passes (146 tests)
+6. `python -m unittest discover -s src/tests` passes (154 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
-## r20 promotion contract
+## r21 promotion contract
 
-- Promotion is complete only after `current` resolves to `20260712-maker-production-r20`.
+- Promotion is complete only after `current` resolves to `20260712-maker-bootstrap-r21`.
 - CLOB, Dashboard, and Maker services must be active; Maker Admission timer must be enabled.
 - Maker user stream must remain inactive in Shadow.
-- 146 tests must pass on the host and SQLite `quick_check` must be `ok` before r20 promotion.
-- Maker strategy/evidence identity is `maker-as-v3 / maker-feed-v2:<evidence_profile fingerprint>`; r19 or mismatched critical-config evidence is retained but excluded from r20 Admission.
+- 154 tests must pass on the host and SQLite `quick_check` must be `ok` before r21 promotion.
+- Maker strategy/evidence identity is `maker-as-v3 / maker-feed-v2:<evidence_profile fingerprint>`; r20 or mismatched critical-config evidence is retained but excluded from r21 Admission.
 - CLOB subscribes only to the bounded hot execution universe and follows atomic Token-file changes without restarting the systemd service.
 - `polymarket-trading-core-shadow.timer` must remain disabled as a redundant legacy direction worker; Maker Shadow is the only active trading-research worker.
 - `polymarket-trading-core-geoblock.timer` must publish fail-closed trading-egress eligibility every five minutes.
@@ -113,10 +113,13 @@ scripts/run_trading_core.sh revoke-live
 
 ## Deployment procedure
 
-1. Copy new code to `releases/<new-version>/`
-2. Run `py_compile` and `systemd-analyze verify`
-3. Atomically switch `current` symlink: `ln -sfn <new-version> /srv/polymarket-insider-tracker/current`
-4. `systemctl daemon-reload`
-5. Restart only affected services
-6. Run verification checklist
-7. Clean up old release after confirmation
+1. Confirm Shadow mode, all Live flags off, no valid arm, no real Live order, and no `ACK_UNKNOWN`.
+2. Build `releases/<new-version>/` from the committed Git tracked-file list only; never copy `.git`, `_private`, `backups`, `archives`, runtime data, caches, or bytecode.
+3. Write `RELEASE_COMMIT` and `SHA256SUMS`; link the persistent shared data and venv.
+4. Run the full tests, `compileall`, `git diff --check`, and `systemd-analyze verify` before switching.
+5. If units changed, explicitly copy the changed units to `/etc/systemd/system/`, then run `systemctl daemon-reload`.
+6. Atomically switch `current`: `ln -sfn <new-version> /srv/polymarket-insider-tracker/current`.
+7. Restart only affected services. Keep CLOB connected when only Maker changes; if CLOB changes, stop Maker first and wait for current-epoch per-token snapshots before restarting it.
+8. Verify commit/hash manifest, service state, effective Shadow environment, WS watermarks, Maker cursor, orders/fills, database locks, and all Live-zero invariants.
+9. A code rollback switches the release and units but preserves the current shared database. Restore a database backup only for confirmed database corruption or an incompatible migration, never as a routine code rollback.
+10. Retain current, previous, and one known-stable release until the observation window finishes; do not clean early.

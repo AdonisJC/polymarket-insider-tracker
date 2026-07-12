@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from concurrent.futures import Future
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -296,10 +297,52 @@ class TestMakerDurability(unittest.TestCase):
         self.assertAlmostEqual(stats.exit_depth_usdc, 4.0)
         economics = type("Economics", (), {
             "economically_eligible": True, "score": 100.0,
+            "evidence_ratio": .9,
             "missing_fields": ("maker_markout_1s",),
         })()
         self.assertFalse(worker._buy_score_allowed(economics, stats))
         self.assertEqual(worker._order_risk({"size": 10, "filled_size": 0, "price": .6, "side": "SELL"}), 0.0)
+
+    def test_forward_evidence_allows_only_optional_one_second_markout(self):
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = CoreConfig()
+        stats = type("Statistics", (), {"trade_arrival_rate_per_minute": 2.0})()
+
+        def economics(*, missing=(), ratio=1.0, score=60.0, eligible=True):
+            return type("Economics", (), {
+                "economically_eligible": eligible,
+                "score": score,
+                "evidence_ratio": ratio,
+                "missing_fields": missing,
+            })()
+
+        one_second_missing = economics(missing=("maker_markout_1s",), ratio=.9)
+        self.assertTrue(worker._forward_evidence_complete(one_second_missing, stats))
+        self.assertTrue(worker._buy_score_allowed(one_second_missing, stats))
+        for field in ("maker_markout_10s", "maker_markout_60s", "exit_depth_usdc"):
+            incomplete = economics(missing=(field,), ratio=.9)
+            self.assertFalse(worker._forward_evidence_complete(incomplete, stats))
+            self.assertFalse(worker._buy_score_allowed(incomplete, stats))
+        multiple_missing = economics(
+            missing=("maker_markout_1s", "maker_markout_10s"), ratio=.8,
+        )
+        self.assertFalse(worker._buy_score_allowed(multiple_missing, stats))
+
+        worker.config = replace(CoreConfig(), mode=ExecutionMode.SHADOW)
+        research = economics(score=40.0, eligible=False)
+        self.assertTrue(worker._buy_score_allowed(research, stats))
+        worker.config = replace(CoreConfig(), mode=ExecutionMode.LIVE)
+        self.assertFalse(worker._buy_score_allowed(research, stats))
+
+    def test_stale_trades_do_not_keep_arrival_evidence_alive(self):
+        worker = object.__new__(MarketMakerWorker)
+        old = utc_now() - timedelta(minutes=16)
+        worker._trade_history = {"yes": [(.4, "SELL", 10.0, old)]}
+        prices, toxicity, sensitivity, arrival = worker._market_state("yes")
+        self.assertEqual(prices, [])
+        self.assertEqual(toxicity, 0.0)
+        self.assertEqual(sensitivity, 80.0)
+        self.assertEqual(arrival, 0.0)
 
     def test_local_feed_gap_does_not_reset_unaffected_admission_history(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -511,15 +554,235 @@ class TestMakerDurability(unittest.TestCase):
             with patch("trading_core.maker_worker.PolymarketCLOBAPI") as api:
                 api.return_value.order_book.return_value = payload
                 worker._reconcile_books(["a", "b", "c", "d"])
+                for future in list(worker._rest_futures):
+                    future.result(timeout=1)
+                worker._reconcile_books(["a", "b", "c", "d"])
                 self.assertEqual(api.return_value.order_book.call_count, 2)
                 self.assertEqual(api.call_args.kwargs["timeout"], .25)
                 worker._last_rest_reconcile = 0
+                worker._reconcile_books(["a", "b", "c", "d"])
+                for future in list(worker._rest_futures):
+                    future.result(timeout=1)
                 worker._reconcile_books(["a", "b", "c", "d"])
                 self.assertEqual(api.return_value.order_book.call_count, 4)
             self.assertEqual(
                 {token for token in ("a", "b", "c", "d") if worker.book_manager.book(token)},
                 {"a", "b", "c", "d"},
             )
+
+    def test_late_rest_response_cannot_overwrite_newer_ws_book(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "maker.sqlite3")
+            db.migrate()
+            manager = LiveOrderBookManager()
+            now = utc_now()
+            manager.apply_event(_make_snapshot_event(
+                "yes", [{"price": ".45", "size": "100"}],
+                [{"price": ".55", "size": "100"}], ts=now - timedelta(seconds=2),
+            ))
+            worker = MarketMakerWorker(
+                replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False),
+                ShadowVenue(), db=db, book_manager=manager,
+                state_file=root / "state.json", rest_reconcile_interval=9999,
+            )
+            submitted_update = manager.book("yes").last_update_ts
+            future = Future()
+            worker._rest_futures[future] = ("yes", submitted_update)
+            manager.apply_event(_make_delta_event(
+                "yes", "BUY", .46, 25, ts=now - timedelta(seconds=1),
+            ))
+            future.set_result({
+                "bids": [{"price": .30, "size": 10}],
+                "asks": [{"price": .70, "size": 10}],
+                "raw": {},
+            })
+            worker._last_rest_reconcile = __import__("time").monotonic()
+            worker._reconcile_books(["yes"])
+            self.assertEqual(manager.book("yes").best_bid().price, .46)
+            self.assertEqual(manager.book("yes").best_ask().price, .55)
+
+    def test_hydration_uses_newest_window_and_snapshot_anchor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "maker.sqlite3")
+            db.migrate()
+            events = EventStore(db)
+            now = utc_now()
+            events.append(_make_snapshot_event(
+                "yes", [{"price": ".10", "size": "10"}],
+                [{"price": ".90", "size": "10"}], ts=now - timedelta(minutes=20),
+            ))
+            events.append(_make_delta_event(
+                "yes", "BUY", .11, 10, ts=now - timedelta(minutes=19),
+            ))
+            fresh_snapshot = _make_snapshot_event(
+                "yes", [{"price": ".45", "size": "100"}],
+                [{"price": ".55", "size": "100"}], ts=now - timedelta(seconds=2),
+            )
+            events.append(fresh_snapshot)
+            events.append(_make_delta_event(
+                "yes", "BUY", .46, 25, ts=now - timedelta(seconds=1),
+            ))
+            worker = MarketMakerWorker(
+                replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False),
+                ShadowVenue(), db=db, state_file=root / "state.json",
+                hydrate_event_limit=2,
+            )
+            worker._hydrate_recent_events({"yes"})
+            book = worker.book_manager.book("yes")
+            self.assertIsNotNone(book)
+            self.assertEqual(book.best_bid().price, .46)
+            self.assertEqual(book.last_ws_snapshot_ts, fresh_snapshot.available_at.isoformat())
+
+    def test_restart_catches_up_shadow_trades_without_regressing_hydrated_book(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "maker.sqlite3")
+            db.migrate()
+            now = utc_now()
+            store = MakerStore(db)
+            order_id = store.create_order(
+                client_order_id="restart-order", mode=ExecutionMode.SHADOW,
+                strategy_version=CoreConfig().maker_strategy_version,
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.45, size=2, queue_ahead=0,
+                now=now - timedelta(seconds=15),
+            )
+            store.transition(
+                order_id, "RESTING", "accepted", exchange_order_id="shadow",
+                now=now - timedelta(seconds=15),
+            )
+            trade_at = now - timedelta(seconds=10)
+            events = EventStore(db)
+            events.append_many([
+                _make_snapshot_event(
+                    "yes", [{"price": ".10", "size": "10"}],
+                    [{"price": ".90", "size": "10"}], ts=now - timedelta(seconds=20),
+                ),
+                _make_delta_event("yes", "BUY", .20, 10, ts=now - timedelta(seconds=19)),
+                CanonicalEvent(
+                    event_id="restart-trade", source="clob_market_ws", source_id="restart-trade-source",
+                    event_time=trade_at, available_at=trade_at, ingested_at=trade_at,
+                    event_type="CLOB_TRADE", market_id="m1", token_id="yes",
+                    economic_side="SELL", shares=10, notional_usdc=4, price=.40,
+                    normalizer_version="test", quality="complete", payload={},
+                ),
+                _make_snapshot_event(
+                    "yes", [{"price": ".45", "size": "100"}],
+                    [{"price": ".55", "size": "100"}], ts=now - timedelta(seconds=2),
+                ),
+                _make_delta_event("yes", "BUY", .46, 25, ts=now - timedelta(seconds=1)),
+            ])
+            worker = MarketMakerWorker(
+                replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False),
+                ShadowVenue(), db=db, state_file=root / "state.json",
+            )
+            store.set_cursor(worker._worker_name, 0)
+            worker._hydrate_recent_events({"yes"})
+            self.assertEqual(worker.book_manager.book("yes").best_bid().price, .46)
+            self.assertEqual(worker._consume_market_events({"yes"}), 1)
+            self.assertEqual(worker.book_manager.book("yes").best_bid().price, .46)
+            self.assertEqual(worker._consume_market_events({"yes"}), 0)
+            self.assertEqual(store.inventory(ExecutionMode.SHADOW, "yes").shares, 2)
+
+    def test_first_cursor_starts_at_hydration_highwater_without_event_race(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "maker.sqlite3")
+            db.migrate()
+            now = utc_now()
+            store = MakerStore(db)
+            order_id = store.create_order(
+                client_order_id="race-order", mode=ExecutionMode.SHADOW,
+                strategy_version=CoreConfig().maker_strategy_version,
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.45, size=2, queue_ahead=0,
+                now=now - timedelta(seconds=5),
+            )
+            store.transition(order_id, "RESTING", "accepted", exchange_order_id="shadow", now=now - timedelta(seconds=5))
+            events = EventStore(db)
+            events.append(_make_snapshot_event(
+                "yes", [{"price": ".45", "size": "100"}],
+                [{"price": ".55", "size": "100"}], ts=now - timedelta(seconds=2),
+            ))
+            worker = MarketMakerWorker(
+                replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False),
+                ShadowVenue(), db=db, state_file=root / "state.json",
+            )
+            worker._hydrate_recent_events({"yes"})
+            trade_at = now - timedelta(seconds=1)
+            events.append(CanonicalEvent(
+                event_id="race-trade", source="clob_market_ws", source_id="race-trade-source",
+                event_time=trade_at, available_at=trade_at, ingested_at=trade_at,
+                event_type="CLOB_TRADE", market_id="m1", token_id="yes",
+                economic_side="SELL", shares=10, notional_usdc=4, price=.40,
+                normalizer_version="test", quality="complete", payload={},
+            ))
+            self.assertEqual(worker._consume_market_events({"yes"}), 1)
+            self.assertEqual(store.inventory(ExecutionMode.SHADOW, "yes").shares, 2)
+
+    def test_new_hot_token_is_hydrated_without_replaying_existing_tokens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "maker.sqlite3")
+            db.migrate()
+            now = utc_now()
+            events = EventStore(db)
+            events.append(_make_snapshot_event(
+                "a", [{"price": ".45", "size": "100"}],
+                [{"price": ".55", "size": "100"}], ts=now - timedelta(seconds=2),
+            ))
+            worker = MarketMakerWorker(
+                replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False),
+                ShadowVenue(), db=db, state_file=root / "state.json",
+            )
+            worker._hydrate_recent_events({"a"})
+            first_update = worker.book_manager.book("a").last_update_ts
+            events.append(_make_snapshot_event(
+                "b", [{"price": ".40", "size": "100"}],
+                [{"price": ".60", "size": "100"}], ts=now - timedelta(seconds=1),
+            ))
+            worker._hydrate_recent_events({"a", "b"})
+            self.assertEqual(worker.book_manager.book("a").last_update_ts, first_update)
+            self.assertEqual(worker.book_manager.book("b").best_bid().price, .40)
+            self.assertEqual(worker._hydrated_tokens, {"a", "b"})
+
+    def test_ws_only_cold_start_quotes_without_rest_dependency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "maker.sqlite3")
+            db.migrate()
+            now = utc_now()
+            seed, _manager, _watermarks, _generation, _epoch = self._two_market_worker(
+                root, db, now,
+            )
+            EventStore(db).append_many([
+                _make_snapshot_event(
+                    token,
+                    [{"price": ".45", "size": "1000"}],
+                    [{"price": ".55", "size": "1000"}],
+                    ts=now - timedelta(seconds=1), market_id=market_id,
+                )
+                for market_id, tokens in (
+                    ("m1", ("yes-1", "no-1")),
+                    ("m2", ("yes-2", "no-2")),
+                )
+                for token in tokens
+            ])
+            with patch.dict("os.environ", {"POLYMARKET_CORE_CLOB_SHARD_SIZE": "2"}):
+                fresh = MarketMakerWorker(
+                    seed.config, ShadowVenue(), db=db,
+                    token_file=seed.token_file, catalog_file=seed.catalog_file,
+                    state_file=root / "cold-state.json", rest_reconcile_interval=5,
+                )
+                with patch("trading_core.maker_worker.PolymarketCLOBAPI") as api:
+                    api.return_value.order_book.side_effect = AssertionError("REST must not be required")
+                    with patch.object(fresh, "_buy_score_allowed", return_value=True):
+                        result = fresh.run_once()
+            self.assertEqual(result.orders_submitted, 4, result)
+            self.assertEqual(result.resting_count, 4)
+            api.return_value.order_book.assert_not_called()
 
     def test_admission_fails_without_forward_metrics(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -810,12 +1073,12 @@ def _make_snapshot_event(token_id, bids, asks, *, ts=None, market_id="test_marke
     )
 
 
-def _make_delta_event(token_id, side, price, size):
+def _make_delta_event(token_id, side, price, size, *, ts=None, market_id="test_market"):
     """Helper: build a CanonicalEvent-like object for BOOK_DELTA."""
     from datetime import datetime, timezone
     from trading_core.contracts import CanonicalEvent, stable_id
 
-    ts = datetime(2026, 7, 11, 10, 0, 1, tzinfo=timezone.utc)
+    ts = ts or datetime(2026, 7, 11, 10, 0, 1, tzinfo=timezone.utc)
     source_id = stable_id("test_delta", {"token": token_id, "side": side, "price": price, "ts": str(ts)})
     return CanonicalEvent(
         event_id=stable_id("event", {"source": "clob_market_ws", "source_id": source_id}),
@@ -825,7 +1088,7 @@ def _make_delta_event(token_id, side, price, size):
         available_at=ts,
         ingested_at=ts,
         event_type="BOOK_DELTA:0",
-        market_id="test_market",
+        market_id=market_id,
         token_id=token_id,
         economic_side=side if side in ("BUY", "SELL") else "",
         shares=float(size),

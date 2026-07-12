@@ -33,6 +33,8 @@ case "${MODE}" in
   market-make) exec "${PYTHON}" scripts/trading_core.py market-make ;;
   maker-admission) exec "${PYTHON}" scripts/trading_core.py maker-admission ;;
   maker-user-stream) exec "${PYTHON}" scripts/trading_core.py maker-user-stream ;;
+  arm-live) shift; exec "${PYTHON}" scripts/trading_core.py arm-live "$@" ;;
+  revoke-live) shift; exec "${PYTHON}" scripts/trading_core.py revoke-live "$@" ;;
   dashboard) exec "${PYTHON}" -m trading_core.dashboard_api ;;
   *) echo "unknown trading core mode: ${MODE}" >&2; exit 2 ;;
 esac

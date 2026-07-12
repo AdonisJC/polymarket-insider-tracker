@@ -94,19 +94,34 @@ class CoreConfig:
         Runtime mode is deliberately excluded so Shadow evidence can gate the
         identical tiny-Live policy.
         """
+        from .maker_market_selection import MarketSelectionPolicy
+
+        selection = MarketSelectionPolicy()
         return {
-            "profile_schema": 2,
+            "profile_schema": 3,
             "strategy_version": self.maker_strategy_version,
             "data_quality_base": self.maker_data_quality_version,
             "require_ws": self.maker_require_ws,
             "fill_model": "trade-through-queue-v1",
             "clob_persistence": "bounded-atomic-microbatch-500ms-v1",
+            "ws_bootstrap": "newest-window-snapshot-anchored-replay-v1",
             "market_selection": "maker-market-economics-v1",
+            "market_selection_policy": {
+                "minimum_score": selection.minimum_score,
+                "arrival_reference_per_minute": selection.arrival_reference_per_minute,
+                "depth_reference_multiple": selection.depth_reference_multiple,
+                "hard_stop_hours_to_resolution": selection.hard_stop_hours_to_resolution,
+                "full_resolution_score_hours": selection.full_resolution_score_hours,
+                "missing_component_score": selection.missing_component_score,
+                "confidence_floor": selection.confidence_floor,
+                "weights": dict(selection.weights),
+            },
             "executability": "shadow-live-executability-v1",
-            "markout_model": "side-specific-bounded-horizon-v1",
+            "markout_model": "side-specific-bounded-horizon-recent15m-v2",
+            "forward_evidence_policy": "arrival-positive-only-1s-optional-evidence90-v1",
             "inventory_accounting": "maker-versioned-inventory-v1",
             "valuation_policy": "fail-closed-complete-mid-v1",
-            "rest_reconcile": "bounded-progressive-6x3s-v1",
+            "rest_reconcile": "background-progressive-stale-response-safe-6x12s-v2",
             "admission_policy": "continuous-complete-exposure-v1",
             "evidence_gap_policy": "per-order-censor-ratio-gated-v1",
             "max_censored_ratio": self.max_censored_ratio,

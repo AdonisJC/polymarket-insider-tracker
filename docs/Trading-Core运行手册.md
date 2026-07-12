@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
 > 最后更新：2026-07-11
-> 当前版本：maker-production-r20（逐 Token 健康与可执行 Shadow）
+> 当前版本：maker-bootstrap-r21（WS 冷启动、后台 REST 与前向证据修复）
 
 ## 安全默认值
 
@@ -137,17 +137,17 @@ python scripts/trading_core.py revoke-live
 
 ```bash
 python -m trading_core.dashboard_api
-# 默认监听 0.0.0.0:8787
+# 默认仅监听 127.0.0.1:8787
 ```
 
-通过 Tailscale 访问 `http://<主机IP>:8787`。
+生产主机必须设置 `POLYMARKET_DASHBOARD_HOST=<Tailscale IPv4>` 后，通过 Tailscale 访问 `http://<主机IP>:8787`；禁止绑定 `0.0.0.0`。
 
 ## 验证
 
 ```bash
-python -m unittest discover -s src/tests -v   # 146 tests
+python -m unittest discover -s src/tests -v   # 154 tests
 python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```
 
-当前 r20 生产合同：CLOB、Dashboard、Maker Shadow 应正常；Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。`maker-as-v3 / maker-feed-v2:<evidence_profile 指纹>` 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。
+当前 r21 生产合同：CLOB、Dashboard、Maker Shadow 应正常；Maker 必须能够仅凭当前 epoch 的 WS 快照冷启动，REST 只允许作为不阻塞且不覆盖更新 WS 盘口的后台修复。Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。新 evidence profile 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。

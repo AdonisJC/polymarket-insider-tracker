@@ -42,7 +42,11 @@ with sqlite3.connect(path, timeout=120) as conn:
     min_free_mb = float(os.getenv('POLYMARKET_CACHE_VACUUM_MIN_FREE_MB', '1024'))
     min_free_ratio = float(os.getenv('POLYMARKET_CACHE_VACUUM_MIN_FREE_RATIO', '0.20'))
     free_ratio = (freelist_count / page_count) if page_count else 0.0
-    live_enabled = os.getenv('POLYMARKET_LIVE_TRADING_ENABLED', '0').strip().lower() in {'1', 'true', 'yes', 'on'}
+    truthy = {'1', 'true', 'yes', 'on'}
+    legacy_live = os.getenv('POLYMARKET_LIVE_TRADING_ENABLED', '0').strip().lower() in truthy
+    core_mode_live = os.getenv('POLYMARKET_CORE_MODE', 'shadow').strip().lower() == 'live'
+    core_live_enabled = os.getenv('POLYMARKET_CORE_LIVE_ENABLED', '0').strip().lower() in truthy
+    live_enabled = legacy_live or core_mode_live or core_live_enabled
     if live_enabled and (free_mb >= min_free_mb or free_ratio >= min_free_ratio):
         print('[cache-maintenance] vacuum=deferred_live_trading_enabled')
     elif free_mb >= min_free_mb or free_ratio >= min_free_ratio:

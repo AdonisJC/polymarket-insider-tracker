@@ -4,4 +4,20 @@ Description=Polymarket Smart Money weekly cache database maintenance
 [Service]
 Type=oneshot
 EnvironmentFile=-/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/srv/polymarket-insider-tracker/current/scripts/maintain_cache_db.sh
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+UMask=0077
