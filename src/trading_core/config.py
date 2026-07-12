@@ -109,6 +109,7 @@ class CoreConfig:
             "ws_bootstrap": "materialized-current-book-plus-bounded-trade-mid-history-v2",
             "ws_book_freshness": "continuous-transport-current-epoch-snapshot-v1",
             "market_selection": "maker-market-economics-v1",
+            "quote_placement": "inventory-aware-visible-touch-v1",
             "market_selection_policy": {
                 "minimum_score": selection.minimum_score,
                 "arrival_reference_per_minute": selection.arrival_reference_per_minute,

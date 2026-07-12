@@ -61,7 +61,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
-6. `python -m unittest discover -s src/tests` passes (160 tests)
+6. `python -m unittest discover -s src/tests` passes (161 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
 ## r23 promotion contract
@@ -70,6 +70,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - Permanent economic facts remain in append-only `canonical_event`; reconstructable book traffic is projected into `clob_book_state` and bounded `clob_mid_sample`.
 - Real normalized `price_change` records must update the in-memory book before state publication.
 - Maker markouts use a 15-minute time window, not a 50-trade count cap.
+- Neutral inventory joins the real best bid/ask touch; inventory skew remains active after fills, and Shadow never treats ask-side BUY prints as evidence that a bid should cross.
 - REST hard coverage misses use an explicit five-minute Token cooldown and expose the concrete reason in logs/state.
 - `maker-as-v3 / maker-feed-v3:<evidence_profile>` starts a new admission partition; r22 evidence is retained but excluded.
 - Maintenance and backup timers are enabled and serialized with a shared flock.

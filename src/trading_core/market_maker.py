@@ -126,6 +126,20 @@ class MarketMakerStrategy:
         bid_price = round(math.floor((reservation - half_spread) / tick + 1e-9) * tick, tick_decimals)
         ask_price = round(math.ceil((reservation + half_spread) / tick - 1e-9) * tick, tick_decimals)
 
+        # A-S produces a continuous reservation quote, but execution happens
+        # on a discrete queue.  At zero inventory, sitting one tick behind the
+        # visible touch has strictly worse time priority and cannot validate a
+        # maker edge when seller flow only reaches best_bid.  Join the current
+        # touch while inventory is neutral.  Once inventory is long, preserve
+        # the lower risk-adding bid but join best_ask to reduce it (and mirror
+        # that rule for a synthetic short).  POST_ONLY clipping below still
+        # prevents either quote from crossing.
+        neutral_inventory = abs(inventory) <= 1e-9
+        if neutral_inventory or inventory < 0:
+            bid_price = max(bid_price, best_bid.price)
+        if neutral_inventory or inventory > 0:
+            ask_price = min(ask_price, best_ask.price)
+
         bid_price = min(bid_price, best_ask.price - tick)
         ask_price = max(ask_price, best_bid.price + tick)
 
@@ -156,7 +170,7 @@ class MarketMakerStrategy:
             spread=ask_price - bid_price,
             inventory_shares=inventory,
             sigma=sigma,
-            reason="avellaneda_stoikov",
+            reason="avellaneda_stoikov_inventory_aware_touch",
         )
 
     def _skew_to_reduce(

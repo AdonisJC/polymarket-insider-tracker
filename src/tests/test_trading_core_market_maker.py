@@ -144,6 +144,16 @@ class TestMarketMakerStrategy(unittest.TestCase):
         self.assertGreater(quote.bid_price, 0)
         self.assertLess(quote.bid_price, quote.ask_price)
         self.assertGreater(quote.spread, 0)
+        self.assertEqual(quote.bid_price, 0.48)
+        self.assertEqual(quote.ask_price, 0.52)
+        self.assertIn("inventory_aware_touch", quote.reason)
+
+    def test_small_long_inventory_joins_ask_but_does_not_force_bid_to_touch(self):
+        strategy = MarketMakerStrategy(gamma=0.5, min_spread=0.02, order_size_usdc=5.0)
+        book = self._make_book(0.48, 0.52)
+        quote = strategy.quote(book, inventory_shares=1.0, sigma=0.05)
+        self.assertEqual(quote.ask_price, 0.52)
+        self.assertLessEqual(quote.bid_price, 0.48)
 
     def test_quote_returns_none_for_one_sided_book(self):
         strategy = MarketMakerStrategy()

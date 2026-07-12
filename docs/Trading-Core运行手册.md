@@ -70,7 +70,7 @@ python scripts/trading_core.py refresh-universe
 python scripts/trading_core.py market-make-once
 ```
 
-执行一个完整的报价周期：加载 token → 读取当前 `clob_book_state` 和最近 15 分钟成交/mid 证据（缺失时才调用 REST）→ 计算 A-S 报价 → 持久化 Shadow 订单 → 用公开成交推进队列/Fill → 写 maker-state.json。
+执行一个完整的报价周期：加载 token → 读取当前 `clob_book_state` 和最近 15 分钟成交/mid 证据（缺失时才调用 REST）→ 计算 A-S 风险价格并映射到真实盘口 touch → 持久化 Shadow 订单 → 用公开成交推进队列/Fill → 写 maker-state.json。零库存 BUY 必须加入 `best_bid`；不能用发生在 `best_ask` 的 BUY 成交证明 bid 应抬到 ask，更不能跨价制造 taker 成交。
 
 ### 持续做市
 
@@ -162,7 +162,7 @@ scripts/run_trading_core.sh backup-core \
 ## 验证
 
 ```bash
-python -m unittest discover -s src/tests -v   # 160 tests
+python -m unittest discover -s src/tests -v   # 161 tests
 python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```

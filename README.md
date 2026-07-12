@@ -116,7 +116,7 @@ python -m trading_core.dashboard_api
 
 系统无法保证盈利，也不会声称任何 shadow 结果证明未来收益。做市策略的 edge 来自提供流动性获得的价格补偿，但库存风险可能导致净 PnL 为负。
 
-`maker-state-plane-r23` 使用 `maker-as-v3 / maker-feed-v3:<evidence_profile 指纹>` 重新开始盈利取证。永久经济事实与高频盘口传输已经分层：成交、账户和链上事实继续写入 append-only `canonical_event`；当前盘口覆盖写入 `clob_book_state`，mid 按秒写入有界 `clob_mid_sample`。WS 增量会真实应用到盘口，15 分钟成交和 mid 历史按时间保留，REST 仅做带退避的渐进修复。旧 r22 或不同关键配置的指标不会混入新准入。当前结论仍是“可投产运行 Shadow”，不是“已证明可投真实资金 Live”。
+`maker-state-plane-r23` 使用 `maker-as-v3 / maker-feed-v3:<evidence_profile 指纹>` 重新开始盈利取证。永久经济事实与高频盘口传输已经分层：成交、账户和链上事实继续写入 append-only `canonical_event`；当前盘口覆盖写入 `clob_book_state`，mid 按秒写入有界 `clob_mid_sample`。WS 增量会真实应用到盘口，15 分钟成交和 mid 历史按时间保留，REST 仅做带退避的渐进修复。零库存时报价加入真实 visible touch；有库存后保留 A-S 风险偏移并优先在 ask 减仓，避免长期挂在买一下一档等待穿价。旧 r22 或不同关键配置的指标不会混入新准入。当前结论仍是“可投产运行 Shadow”，不是“已证明可投真实资金 Live”。
 
 Live arm 只是一把短时操作钥匙，不会绕过准入门。首次 Live 之前还必须启动 `maker-user-stream`，并显式设置 `POLYMARKET_CORE_MAKER_LIVE_READY=1`：
 
@@ -140,7 +140,7 @@ python scripts/trading_core.py revoke-live
 
 ```text
 src/trading_core/   做市交易内核（策略、账本、执行、审计、API）
-src/tests/          测试套件（160 tests）
+src/tests/          测试套件（161 tests）
 dashboard/          前端静态资源（index.html / app.js / style.css）
 scripts/            运维入口（run_trading_core.sh / trading_core.py）
 ops/systemd/        systemd 服务模板

@@ -6,6 +6,8 @@
 
 Shadow Fill 采用 `trade-through-queue-v1`：同价成交先消耗下单时看到的队列前置量；市场成交价格严格穿过报价时，按价格优先规则成交剩余挂单。该模型有意不假设“挂单就成交”。
 
+零库存报价采用 `inventory-aware-visible-touch-v1`：BUY 加入真实 `best_bid`，而不是把 ask 成交价误当作买一或挂在买一下一档。这样 Shadow 只利用真实同价/穿价 SELL 流量并完整扣除可见队列前置量；不会用“假设自己的不可见订单能吸引新流量”伪造成交。获得库存后，A-S 库存偏移可以降低继续买入意愿，SELL 只使用已确认库存并加入 `best_ask`。不得以 Shadow 订单对市场不可见为由绕过 Admission 直接 tiny-live。
+
 `maker-feed-v3` 是可读的基础标签；系统会把 `require_ws`、盘口状态投影、Fill 模型、markout 历史、队列假设、报价参数、风险上限和市场筛选阈值生成稳定的 `evidence_profile` 指纹。Maker 订单、Fill、库存、指标和 Admission 必须使用完全相同的派生 `evidence_version`。关键参数变化会撤销旧配置订单并开启独立证据窗口，不能靠保持同一个人工版本名混用结果。当前指纹可从 `maker-state.json` 和 Admission 报告审计。
 
 ## 数据闭环
