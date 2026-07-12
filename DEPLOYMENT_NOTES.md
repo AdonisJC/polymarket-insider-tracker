@@ -61,7 +61,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
-6. `python -m unittest discover -s src/tests` passes (161 tests)
+6. `python -m unittest discover -s src/tests` passes (162 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
 ## r23 promotion contract

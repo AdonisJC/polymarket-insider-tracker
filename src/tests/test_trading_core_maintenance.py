@@ -1,9 +1,13 @@
 from datetime import datetime, timedelta, timezone
+import argparse
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import tempfile
 import unittest
 
 from trading_core.database import TradingCoreDB
+from trading_core.cli import command_backup_core, command_maintain_core
 from trading_core.event_store import EventStore
 from trading_core.maintenance import CoreMaintenance
 from trading_core.sqlite_runtime import wal_reset_safe
@@ -28,6 +32,31 @@ def state(*, available_at=NOW, bid=.4, ask=.6):
 
 
 class CoreMaintenanceTests(unittest.TestCase):
+    def test_cli_maintenance_and_backup_use_requested_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "core.sqlite3"
+            TradingCoreDB(database).migrate()
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(
+                    command_maintain_core(
+                        argparse.Namespace(
+                            db=str(database),
+                            mid_retention_minutes=120,
+                            inactive_book_retention_hours=24,
+                        )
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    command_backup_core(
+                        argparse.Namespace(db=str(database), directory=str(root / "backups"))
+                    ),
+                    0,
+                )
+            self.assertEqual(len(list((root / "backups").glob("*.sqlite3"))), 1)
+
     def test_book_state_is_upserted_and_mid_samples_are_second_bounded(self):
         with tempfile.TemporaryDirectory() as directory:
             db = TradingCoreDB(Path(directory) / "core.sqlite3")

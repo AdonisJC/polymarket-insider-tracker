@@ -449,7 +449,7 @@ def command_maker_user_stream(args: argparse.Namespace) -> int:
 def command_maintain_core(args: argparse.Namespace) -> int:
     from .maintenance import CoreMaintenance
 
-    db, _store = _runtime()
+    db = _database(args.db)
     report = CoreMaintenance(db).prune_transient_state(
         mid_retention_minutes=args.mid_retention_minutes,
         inactive_book_retention_hours=args.inactive_book_retention_hours,
@@ -461,7 +461,7 @@ def command_maintain_core(args: argparse.Namespace) -> int:
 def command_backup_core(args: argparse.Namespace) -> int:
     from .maintenance import CoreMaintenance
 
-    db, _store = _runtime()
+    db = _database(args.db)
     report = CoreMaintenance(db).create_backup(args.directory)
     print(json.dumps(report, indent=2))
     return 0
