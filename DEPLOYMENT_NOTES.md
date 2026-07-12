@@ -5,7 +5,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 
 ## Layout
 
-- Release directory: `/srv/polymarket-insider-tracker/releases/20260712-maker-bootstrap-r22`
+- Release directory: `/srv/polymarket-insider-tracker/releases/20260712-maker-bootstrap-r22-final`
 - Current symlink: `/srv/polymarket-insider-tracker/current`
 - Shared data: `/srv/polymarket-insider-tracker/shared/data`
 - Shared virtualenv: `/srv/polymarket-insider-tracker/shared/venv`
@@ -58,13 +58,13 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 2. `shared/data/trading-core/trading-core-v2.sqlite3` exists and is readable
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
-5. `curl -s http://localhost:8787/api/overview` returns JSON with `mode: shadow`
+5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
 6. `python -m unittest discover -s src/tests` passes (155 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
 ## r22 promotion contract
 
-- Promotion is complete only after `current` resolves to `20260712-maker-bootstrap-r22`.
+- Promotion is complete only after `current` resolves to `20260712-maker-bootstrap-r22-final`.
 - CLOB, Dashboard, and Maker services must be active; Maker Admission timer must be enabled.
 - Maker user stream must remain inactive in Shadow.
 - 155 tests must pass on the host and SQLite `quick_check` must be `ok` before r22 promotion.
@@ -80,6 +80,11 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - The post-microbatch canary persisted 47,948 CLOB events with 110 throttled shard/aggregate watermark records and observed zero backpressure disconnects or SQLite lock errors. This is a short deployment canary, not the required 24-hour reliability proof.
 - A later Hanoi path outage produced one heartbeat deadline at 05:30:30 UTC; CLOB reconnected at 05:30:37 and Maker resumed by 05:30:54. Recovery was fail-closed with no SQLite backpressure/lock, but this confirms the current proxy path is Shadow-grade rather than Live-grade.
 - The final Maker snapshot had 2 resting Shadow orders, zero worker errors, no unsubscribed target markets, and `degraded` status because only healthy/economic markets remain active. Counts are observations, not profitability evidence.
+- The r22 canary held the same 2 POST_ONLY Shadow BUY orders through six consecutive 5-second samples with zero cancels, zero worker errors, cursor lag between 358 and 1,000 high-rate WS rows, and no Maker/CLOB lock, traceback, backpressure, or reconnect anomaly.
+- The quiet-book correction reduced false feed blocks from 20 markets to one market genuinely missing its current-epoch token snapshot. Nineteen rejected markets now expose their economics score, component scores, missing fields, and reasons instead of being mislabeled as stale feed.
+- Final audit passed SQLite, ledger sealing, reconciliation, ACK_UNKNOWN, duplicate facts, all six watermarks, freshness, facts, and account-truth checks. Live remains fail-closed only on 33 historical imported `unlinked_positions` plus the independent Maker Admission sample requirements.
+- Dashboard listens only on `100.76.34.30:8787`; Mihomo mixed-port listens only on `127.0.0.1:7890` with `allow-lan: false`. Critical service security exposure improved from 9.0 UNSAFE to 3.8 OK.
+- Release commit `8c2a1b6` is built from Git-tracked files, verified by `SHA256SUMS`, and remains free of `.git`, private/backup trees, pytest caches, and bytecode. `PYTHONDONTWRITEBYTECODE=1` is enforced for the shared runtime.
 - Mihomo fallback selected Hanoi: 3/3 checks succeeded at 535–578 ms; Japan succeeded 1/3 and remains backup only. The official geoblock endpoint reported the Hanoi/VN egress unblocked during deployment.
 - Consistent pre-r20 backup (WAL checkpoint clean, SHA-256 verified): `/srv/polymarket-insider-tracker/shared/backups/r20-pre-consistent-20260712T044628Z`.
 
