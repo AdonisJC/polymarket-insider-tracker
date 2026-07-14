@@ -298,7 +298,7 @@ class TestMakerDurability(unittest.TestCase):
 
     def test_buy_markout_is_side_specific_and_rejects_stale_future_mid(self):
         worker = object.__new__(MarketMakerWorker)
-        start = utc_now()
+        start = utc_now().replace(microsecond=0)
         worker._trade_history = {
             "yes": [
                 (.40, "SELL", 4.0, start),
@@ -405,11 +405,11 @@ class TestMakerDurability(unittest.TestCase):
         worker = object.__new__(MarketMakerWorker)
         old = utc_now() - timedelta(minutes=16)
         worker._trade_history = {"yes": [(.4, "SELL", 10.0, old)]}
-        prices, toxicity, sensitivity, arrival = worker._market_state("yes")
+        prices, toxicity, sensitivity = worker._market_state("yes")
         self.assertEqual(prices, [])
         self.assertEqual(toxicity, 0.0)
         self.assertEqual(sensitivity, 80.0)
-        self.assertEqual(arrival, 0.0)
+        self.assertEqual(worker._compatible_trade_arrival_rate("yes", taker_side="SELL"), 0.0)
 
     def test_local_feed_gap_does_not_reset_unaffected_admission_history(self):
         with tempfile.TemporaryDirectory() as directory:

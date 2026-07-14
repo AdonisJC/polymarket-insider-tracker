@@ -18,6 +18,20 @@ Shadow Fill 采用 `trade-through-queue-v1`：同价成交先消耗下单时看�
 4. `maker_inventory` 从 Fill 投影签名库存、成本、费用、返利和已实现 PnL。
 5. `maker_metric_snapshot` 保存资金占用、库存估值和净 PnL 曲线。
 6. Live 只接受认证 User WebSocket 的 `CONFIRMED` 成交。
+7. `market_registry` 永久保存 market/token 身份；`active-markets.json` 只负责当前可交易视图。
+8. `MARKET_RESOLVED` 经 `market_resolution` 投影为逐 token payout vector；活跃库存使用健康 mid，已结算库存使用已确认 payout，未知状态禁止猜零。
+9. `maker_settlement` 是不可更新、不可删除的终态经济事实。Shadow 在结算确认后幂等落账；Live 只做终态估值，必须等待赎回/账户真值确认后才增加可用现金。
+
+## 报价盈利门
+
+综合经济分只用于排序与 Shadow 研究。每个报价同时记录基于同方向成交到达率、可见队列、60 秒 Maker markout、样本标准误和退出半价差计算的净 EV 与单侧下界。
+
+- Shadow 可在完整前向证据下进行有限研究，不把研究成交当作盈利保证。
+- Live 新增 BUY 除全部全局生产门外，还要求至少 30 个可用 markout 样本且单侧净 EV 下界 `> 0`。
+- 库存减少型 SELL 不因 BUY 的 EV 门而被阻止。
+- 未经真实到账证明的流动性奖励不得被当成确定收益。
+
+候选池采用有界探索：默认 75% 使用奖励、24h 成交量和流动性稳定优选，25% 每六小时轮换；库存和活跃订单市场永远受保护。探索只改变研究覆盖，不放宽 Live 门。
 
 ## Live 必须同时满足
 
@@ -48,6 +62,7 @@ export POLYMARKET_CORE_LIVE_ENABLED=0
 export POLYMARKET_CORE_MAKER_LIVE_READY=0
 scripts/run_trading_core.sh refresh-universe
 scripts/run_trading_core.sh market-make-once
+scripts/run_trading_core.sh maker-reconcile-lifecycle
 sudo systemctl enable --now polymarket-trading-core-maker.service
 sudo systemctl enable --now polymarket-trading-core-maker-admission.timer
 

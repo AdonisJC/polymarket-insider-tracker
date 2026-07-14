@@ -436,6 +436,56 @@ def command_maker_admission(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 2
 
 
+def command_maker_reconcile_lifecycle(args: argparse.Namespace) -> int:
+    from .maker_store import IncompleteMakerValuationError, MakerStore
+    from .market_lifecycle import MarketLifecycleStore
+
+    config = CoreConfig.from_env()
+    db = _database(args.db)
+    lifecycle = MarketLifecycleStore(db)
+    store = MakerStore(db)
+    totals = {"scanned": 0, "applied": 0, "duplicate": 0, "conflict": 0, "rejected": 0}
+    while True:
+        report = lifecycle.project_resolutions(limit=args.batch_size)
+        for key in totals:
+            totals[key] += int(getattr(report, key))
+        if report.scanned < args.batch_size:
+            break
+    inventory_tokens = store.open_inventory_tokens(config.mode)
+    payouts = lifecycle.terminal_payouts(inventory_tokens)
+    settlements = (
+        store.settle_shadow_inventory(payouts)
+        if config.mode is ExecutionMode.SHADOW else []
+    )
+    remaining_tokens = store.open_inventory_tokens(config.mode)
+    terminal_prices = {
+        token: payout.payout_rate
+        for token, payout in lifecycle.terminal_payouts(remaining_tokens).items()
+    }
+    try:
+        lifetime_metrics = store.lifetime_metrics(
+            config.mode,
+            {},
+            terminal_prices=terminal_prices,
+        )
+        valuation_error = ""
+    except IncompleteMakerValuationError as exc:
+        lifetime_metrics = {}
+        valuation_error = str(exc)
+    blocking_issues = lifecycle.blocking_issue_count(remaining_tokens)
+    result = {
+        "mode": config.mode.value,
+        "resolution_projection": totals,
+        "settlements": settlements,
+        "remaining_inventory_tokens": remaining_tokens,
+        "blocking_resolution_issues": blocking_issues,
+        "lifetime_metrics": lifetime_metrics,
+        "valuation_error": valuation_error,
+    }
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if not blocking_issues and not valuation_error else 2
+
+
 def command_maker_user_stream(args: argparse.Namespace) -> int:
     from .maker_user_stream import MakerUserStream
 
@@ -585,6 +635,12 @@ def parser() -> argparse.ArgumentParser:
         "maker-admission", help="publish a fail-closed maker shadow admission report"
     )
     maker_admission.set_defaults(func=command_maker_admission)
+    maker_lifecycle = subcommands.add_parser(
+        "maker-reconcile-lifecycle",
+        help="project terminal payouts and idempotently settle Shadow Maker inventory",
+    )
+    maker_lifecycle.add_argument("--batch-size", type=int, default=1000)
+    maker_lifecycle.set_defaults(func=command_maker_reconcile_lifecycle)
     maker_user = subcommands.add_parser(
         "maker-user-stream", help="ingest authenticated confirmed maker fills"
     )

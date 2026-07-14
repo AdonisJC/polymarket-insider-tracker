@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
 > 最后更新：2026-07-12
-> 当前版本：maker-state-plane-r23（盘口状态平面、markout 时间窗口、SQLite 生产防护）
+> 当前版本：maker-lifecycle-r24（终态 payout、幂等 Maker 结算、净 EV 下界与有界候选探索）
 
 ## 安全默认值
 
@@ -118,6 +118,14 @@ python scripts/trading_core.py resolve-break \
 Shadow 阶段不要执行。即使签发 arm，live gate 仍会复核 admission、数据水位、Account Truth、orphan、ACK_UNKNOWN 和 reconciliation。
 
 `maker-admission` 的退出码 `2` 表示证据不足而被正常拒绝。r20 的默认最低条件为 28 天、500 Fill、净 MTM PnL > 0、单侧 95% 日 PnL 置信下界 > 0，以及最大回撤不超过 25 USDC。Live 还要求 `maker-user-stream` 新鲜、官方 geoblock 允许开仓，并且只使用认证频道的 `CONFIRMED` Fill。
+
+### `maker-reconcile-lifecycle`
+
+```bash
+scripts/run_trading_core.sh maker-reconcile-lifecycle
+```
+
+只消费已经进入 `canonical_event` 的结算事实，不访问交易接口。命令会重放 `MARKET_RESOLVED`、生成逐 token payout、幂等结算 Shadow Maker 库存并输出 lifetime metrics。重复执行不会重复确认收益。Live 模式只投影终态估值，不会伪造赎回或提前增加自由现金。若同一市场出现冲突 payout，相关库存保持隔离且退出码为 `2`。
 
 ```bash
 python scripts/trading_core.py arm-live \

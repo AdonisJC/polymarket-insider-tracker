@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import statistics
 import time
 from typing import Any, Mapping, Sequence
 
@@ -27,6 +28,7 @@ from .maker_executability import (
 )
 from .maker_market_selection import MakerMarketEconomicsSelector, MakerMarketStatistics
 from .maker_store import IncompleteMakerValuationError, MakerStore
+from .market_lifecycle import MarketLifecycleStore, TerminalPayout
 from .market_maker import MarketMakerStrategy, estimate_sigma
 from .polymarket_api import PolymarketCLOBAPI, SourceCoverageError
 from .venues import PyClobVenue, ShadowVenue
@@ -68,6 +70,7 @@ class MakerCycleResult:
     fills_recorded: int = 0
     gate_status: str = "shadow"
     metrics: dict[str, Any] | None = None
+    lifetime_metrics: dict[str, Any] | None = None
 
 
 class MarketMakerWorker:
@@ -93,6 +96,7 @@ class MarketMakerWorker:
         self.db = db or TradingCoreDB(config.core_db_path)
         self.db.migrate()
         self.store = MakerStore(self.db)
+        self.lifecycle = MarketLifecycleStore(self.db)
         self.gate = MakerLiveGate(
             self.db, config.maker_strategy_version, config.maker_evidence_version,
             max_arm_ttl_seconds=config.live_arm_max_ttl_seconds,
@@ -136,6 +140,39 @@ class MarketMakerWorker:
         self._hydrated_tokens: set[str] = set()
         self._hydrated_through_rowid = -1
         self._book_state_seen: dict[str, str] = {}
+        self._terminal_payouts: dict[str, TerminalPayout] = {}
+
+    def _project_market_lifecycle(self, now: datetime) -> tuple[list[dict[str, Any]], bool]:
+        try:
+            report = self.lifecycle.project_resolutions()
+            inventory_tokens = self.store.open_inventory_tokens(self.config.mode)
+            monitored_tokens = set(inventory_tokens)
+            monitored_tokens.update(
+                str(order["token_id"]) for order in self.store.active_orders()
+            )
+            blocking_issues = self.lifecycle.blocking_issue_count(sorted(monitored_tokens))
+            self._terminal_payouts = self.lifecycle.terminal_payouts(inventory_tokens)
+            settlements = (
+                self.store.settle_shadow_inventory(self._terminal_payouts, now=now)
+                if self.config.mode is ExecutionMode.SHADOW else []
+            )
+        except Exception as exc:
+            LOGGER.exception("market lifecycle projection failed")
+            return [{"reason": "market lifecycle projection failed", "error": str(exc)}], True
+        details: list[dict[str, Any]] = []
+        if report.scanned:
+            details.append({
+                "reason": "market lifecycle events projected",
+                "scanned": report.scanned,
+                "applied": report.applied,
+                "duplicate": report.duplicate,
+                "conflict": report.conflict,
+                "rejected": report.rejected,
+                "blocking_issues": blocking_issues,
+            })
+        for settlement in settlements:
+            details.append({"reason": "maker inventory terminally settled", **settlement})
+        return details, blocking_issues > 0
 
     def _load_targets(self) -> list[TargetMarket]:
         if not self.catalog_file.exists():
@@ -621,7 +658,7 @@ class MarketMakerWorker:
             return False
         return min(book.depth_usdc("BUY"), book.depth_usdc("SELL")) >= self.config.maker_min_book_depth_usdc
 
-    def _market_state(self, token_id: str) -> tuple[list[float], float, float, float]:
+    def _market_state(self, token_id: str) -> tuple[list[float], float, float]:
         now = utc_now()
         cutoff = now - timedelta(seconds=_MARKET_TRADE_WINDOW_SECONDS)
         rows = [row for row in self._trade_history.get(token_id, []) if row[3] >= cutoff]
@@ -632,14 +669,7 @@ class MarketMakerWorker:
         # Cold-start conservatism belongs in the explicit spread and toxicity
         # terms. A low k would mechanically produce unusably wide 10c quotes.
         arrival_sensitivity = max(80.0, min(300.0, 80.0 + 4.0 * len(rows)))
-        arrival_rate = 0.0
-        if rows:
-            observed_seconds = max(
-                60.0,
-                (now - min(row[3] for row in rows)).total_seconds(),
-            )
-            arrival_rate = len(rows) * 60.0 / observed_seconds
-        return prices, toxicity, arrival_sensitivity, arrival_rate
+        return prices, toxicity, arrival_sensitivity
 
     def _market_statistics(
         self,
@@ -649,12 +679,25 @@ class MarketMakerWorker:
         *,
         bid_price: float,
         bid_size: float,
-        arrival_rate: float,
+        arrival_rate: float = 0.0,
     ) -> MakerMarketStatistics:
         mid = book.mid_price()
-        markout_1s, markout_10s, markout_60s = self._maker_markouts(token_id, maker_side="BUY")
+        if hasattr(self, "_trade_history") and hasattr(self, "_mid_history"):
+            markouts, markout_count, markout_stderr = self._maker_markout_evidence(
+                token_id,
+                maker_side="BUY",
+            )
+            compatible_arrival = self._compatible_trade_arrival_rate(
+                token_id,
+                taker_side="SELL",
+            )
+        else:
+            markouts = self._maker_markouts(token_id, maker_side="BUY")
+            markout_count, markout_stderr = 0, None
+            compatible_arrival = arrival_rate
+        markout_1s, markout_10s, markout_60s = markouts
         return MakerMarketStatistics(
-            trade_arrival_rate_per_minute=arrival_rate,
+            trade_arrival_rate_per_minute=compatible_arrival,
             queue_ahead_shares=self._queue_at_price(book, "BUY", bid_price),
             quoted_size_shares=bid_size,
             order_notional_usdc=bid_price * bid_size,
@@ -665,7 +708,23 @@ class MarketMakerWorker:
             maker_markout_1s=markout_1s,
             maker_markout_10s=markout_10s,
             maker_markout_60s=markout_60s,
+            markout_sample_count=markout_count,
+            maker_markout_stderr=markout_stderr,
+            quote_horizon_seconds=float(self.config.maker_requote_interval_seconds),
+            exit_half_spread_cents=max(0.0, mid - book.best_bid().price) * 100.0,
         )
+
+    def _compatible_trade_arrival_rate(self, token_id: str, *, taker_side: str) -> float:
+        now = utc_now()
+        cutoff = now - timedelta(seconds=_MARKET_TRADE_WINDOW_SECONDS)
+        rows = [
+            row for row in self._trade_history.get(token_id, [])
+            if row[1] == taker_side.upper() and row[3] >= cutoff
+        ]
+        if not rows:
+            return 0.0
+        observed_seconds = max(60.0, (now - min(row[3] for row in rows)).total_seconds())
+        return len(rows) * 60.0 / observed_seconds
 
     def _remember_mid(self, token_id: str, observed_at: datetime) -> None:
         book = self.book_manager.book(token_id)
@@ -694,11 +753,20 @@ class MarketMakerWorker:
         *,
         maker_side: str,
     ) -> tuple[float | None, float | None, float | None]:
+        return self._maker_markout_evidence(token_id, maker_side=maker_side)[0]
+
+    def _maker_markout_evidence(
+        self,
+        token_id: str,
+        *,
+        maker_side: str,
+    ) -> tuple[tuple[float | None, float | None, float | None], int, float | None]:
         cutoff = utc_now() - timedelta(seconds=_MARKET_TRADE_WINDOW_SECONDS)
         trades = [row for row in self._trade_history.get(token_id, []) if row[3] >= cutoff]
         mids = self._mid_history.get(token_id, [])
         compatible_taker_side = "SELL" if maker_side.upper() == "BUY" else "BUY"
         values: list[float | None] = []
+        samples_by_horizon: list[list[float]] = []
         for horizon in (1, 10, 60):
             samples = []
             for price, taker_side, _notional, occurred_at in trades:
@@ -711,8 +779,14 @@ class MarketMakerWorker:
                     continue
                 maker_sign = 1.0 if maker_side.upper() == "BUY" else -1.0
                 samples.append(maker_sign * (future - price))
+            samples_by_horizon.append(samples)
             values.append(sum(samples) / len(samples) if samples else None)
-        return values[0], values[1], values[2]
+        terminal_samples = samples_by_horizon[-1]
+        stderr = (
+            statistics.stdev(terminal_samples) / math.sqrt(len(terminal_samples))
+            if len(terminal_samples) >= 2 else None
+        )
+        return (values[0], values[1], values[2]), len(terminal_samples), stderr
 
     @staticmethod
     def _forward_evidence_complete(economics, statistics: MakerMarketStatistics) -> bool:
@@ -726,6 +800,12 @@ class MarketMakerWorker:
 
     def _buy_score_allowed(self, economics, statistics: MakerMarketStatistics) -> bool:
         complete_forward_evidence = self._forward_evidence_complete(economics, statistics)
+        if self.config.mode is ExecutionMode.LIVE:
+            return bool(
+                economics.economically_eligible
+                and complete_forward_evidence
+                and bool(getattr(economics, "expected_value_eligible", False))
+            )
         return bool(
             economics.economically_eligible and complete_forward_evidence
             or (
@@ -967,6 +1047,22 @@ class MarketMakerWorker:
 
     def run_once(self) -> MakerCycleResult:
         now = utc_now()
+        lifecycle_details, lifecycle_blocked = self._project_market_lifecycle(now)
+        if lifecycle_blocked:
+            try:
+                self._kill_switch("market lifecycle evidence conflict")
+            except Exception:
+                pass
+            self._record_evidence_state(
+                "market_lifecycle_blocked",
+                complete=False,
+                details={"events": lifecycle_details},
+                now=now,
+            )
+            return MakerCycleResult(
+                iso_utc(now), 0, 0, 0, len(self.store.active_orders()),
+                1, 0.0, lifecycle_details, gate_status="blocked",
+            )
         version_canceled, version_errors = self._cancel_stale_strategy_orders()
         targets = self._load_targets()
         tokens = [token for market in targets for token in market.token_ids]
@@ -983,7 +1079,7 @@ class MarketMakerWorker:
             return MakerCycleResult(
                 iso_utc(now), 0, 0, canceled, len(self.store.active_orders()),
                 errors + 1, 0.0,
-                [{"reason": "market catalog missing or no eligible markets; all known orders canceled"}],
+                lifecycle_details + [{"reason": "market catalog missing or no eligible markets; all known orders canceled"}],
                 gate_status="blocked",
             )
         if len(targets) < self.config.maker_min_markets:
@@ -997,7 +1093,7 @@ class MarketMakerWorker:
             return MakerCycleResult(
                 iso_utc(now), len(tokens), 0, canceled, len(self.store.active_orders()),
                 failed + 1, 0.0,
-                [{"reason": f"catalog markets {len(targets)} < required {self.config.maker_min_markets}; all orders canceled"}],
+                lifecycle_details + [{"reason": f"catalog markets {len(targets)} < required {self.config.maker_min_markets}; all orders canceled"}],
                 gate_status="blocked",
             )
         selected_target_count = len(targets)
@@ -1009,7 +1105,7 @@ class MarketMakerWorker:
         token_health = self._token_feed_health(tokens)
         ready_targets: list[TargetMarket] = []
         affected_tokens: set[str] = set()
-        health_details: list[dict[str, Any]] = []
+        health_details: list[dict[str, Any]] = list(lifecycle_details)
         for market in targets:
             unhealthy = [token_health[token] for token in market.token_ids if not token_health[token].ready]
             if not unhealthy:
@@ -1075,7 +1171,7 @@ class MarketMakerWorker:
                     data_quality_version=self.config.maker_evidence_version,
                 )
                 has_inventory = has_inventory or inventory.shares > 1e-9
-                prices, toxicity, arrival_sensitivity, arrival_rate = self._market_state(token_id)
+                prices, toxicity, arrival_sensitivity = self._market_state(token_id)
                 sigma = estimate_sigma(prices)
                 quote = self.strategy.quote(
                     book, inventory_shares=inventory.shares,
@@ -1087,7 +1183,7 @@ class MarketMakerWorker:
                     continue
                 statistics = self._market_statistics(
                     market, token_id, book, bid_price=quote.bid_price,
-                    bid_size=quote.bid_size, arrival_rate=arrival_rate,
+                    bid_size=quote.bid_size,
                 )
                 economics = self._economics.score(
                     market,
@@ -1107,6 +1203,10 @@ class MarketMakerWorker:
                     "forward_evidence_complete": self._forward_evidence_complete(economics, statistics),
                     "buy_allowed": self._buy_score_allowed(economics, statistics),
                     "evidence_ratio": economics.evidence_ratio,
+                    "fill_probability": economics.fill_probability,
+                    "expected_net_ev_usdc": economics.expected_net_ev_usdc,
+                    "expected_net_ev_lcb_usdc": economics.expected_net_ev_lcb_usdc,
+                    "expected_value_eligible": economics.expected_value_eligible,
                     "missing_fields": list(economics.missing_fields),
                     "component_scores": dict(economics.component_scores),
                     "reasons": list(economics.reasons),
@@ -1145,12 +1245,21 @@ class MarketMakerWorker:
                 if token_health[token].ready
                 and (book := self.book_manager.book(token)) is not None
             }
+            terminal_prices = {
+                token: payout.payout_rate for token, payout in self._terminal_payouts.items()
+            }
             try:
                 metrics = self.store.snapshot_metrics(
                     self.config.mode,
                     mids,
+                    terminal_prices=terminal_prices,
                     strategy_version=self.config.maker_strategy_version,
                     data_quality_version=self.config.maker_evidence_version,
+                )
+                lifetime_metrics = self.store.lifetime_metrics(
+                    self.config.mode,
+                    mids,
+                    terminal_prices=terminal_prices,
                 )
             except IncompleteMakerValuationError as exc:
                 self._record_evidence_state(
@@ -1158,6 +1267,7 @@ class MarketMakerWorker:
                     details={"missing_tokens": list(exc.token_ids)}, now=now,
                 )
                 metrics = {}
+                lifetime_metrics = {}
             return MakerCycleResult(
                 iso_utc(now), len(tokens), 0, canceled, len(self.store.active_orders()),
                 failed, 0.0,
@@ -1165,6 +1275,7 @@ class MarketMakerWorker:
                 fills_recorded=fills,
                 gate_status="economic_abstain" if metrics else "blocked",
                 metrics=metrics,
+                lifetime_metrics=lifetime_metrics,
             )
         submitted = 0
         errors = failed
@@ -1178,6 +1289,10 @@ class MarketMakerWorker:
             if token_health[token].ready
             and (book := self.book_manager.book(token)) is not None
         }
+        terminal_prices = {
+            token: payout.payout_rate for token, payout in self._terminal_payouts.items()
+        }
+        valuation_prices = {**valuation_mids, **terminal_prices}
         strategy_inventories = self.store.inventories(
             self.config.mode,
             strategy_version=self.config.maker_strategy_version,
@@ -1186,8 +1301,15 @@ class MarketMakerWorker:
         missing_inventory_prices = [
             inventory.token_id
             for inventory in strategy_inventories
-            if inventory.token_id not in valuation_mids
-            or not 0 < float(valuation_mids[inventory.token_id]) < 1
+            if inventory.token_id not in valuation_prices
+            or (
+                inventory.token_id not in terminal_prices
+                and not 0 < float(valuation_prices[inventory.token_id]) < 1
+            )
+            or (
+                inventory.token_id in terminal_prices
+                and not 0 <= float(valuation_prices[inventory.token_id]) <= 1
+            )
         ]
         if missing_inventory_prices:
             orphan_canceled, orphan_failed = self._cancel_orphan_orders(set())
@@ -1205,7 +1327,7 @@ class MarketMakerWorker:
                 fills_recorded=fills, gate_status="blocked",
             )
         inventory_total = sum(
-            abs(inventory.shares * valuation_mids[inventory.token_id])
+            abs(inventory.shares * valuation_prices[inventory.token_id])
             for inventory in strategy_inventories
         )
         committed_notional, trimmed, trim_errors = self._trim_order_exposure(
@@ -1287,7 +1409,13 @@ class MarketMakerWorker:
                             "maker_markout_1s": statistics.maker_markout_1s,
                             "maker_markout_10s": statistics.maker_markout_10s,
                             "maker_markout_60s": statistics.maker_markout_60s,
+                            "markout_sample_count": statistics.markout_sample_count,
+                            "maker_markout_stderr": statistics.maker_markout_stderr,
                             "economics_score": economics.score,
+                            "fill_probability": economics.fill_probability,
+                            "expected_net_ev_usdc": economics.expected_net_ev_usdc,
+                            "expected_net_ev_lcb_usdc": economics.expected_net_ev_lcb_usdc,
+                            "expected_value_eligible": economics.expected_value_eligible,
                         },
                     )
                     submitted += int(ok)
@@ -1308,8 +1436,14 @@ class MarketMakerWorker:
                     "maker_markout_1s": statistics.maker_markout_1s,
                     "maker_markout_10s": statistics.maker_markout_10s,
                     "maker_markout_60s": statistics.maker_markout_60s,
+                    "markout_sample_count": statistics.markout_sample_count,
+                    "maker_markout_stderr": statistics.maker_markout_stderr,
                     "economics_score": economics.score,
                     "economically_eligible": economics.economically_eligible,
+                    "fill_probability": economics.fill_probability,
+                    "expected_net_ev_usdc": economics.expected_net_ev_usdc,
+                    "expected_net_ev_lcb_usdc": economics.expected_net_ev_lcb_usdc,
+                    "expected_value_eligible": economics.expected_value_eligible,
                     "research_eligible": self._buy_score_allowed(economics, statistics),
                     "forward_evidence_complete": self._forward_evidence_complete(economics, statistics),
                     "evidence_ratio": economics.evidence_ratio,
@@ -1328,8 +1462,14 @@ class MarketMakerWorker:
             metrics = self.store.snapshot_metrics(
                 self.config.mode,
                 valuation_mids,
+                terminal_prices=terminal_prices,
                 strategy_version=self.config.maker_strategy_version,
                 data_quality_version=self.config.maker_evidence_version,
+            )
+            lifetime_metrics = self.store.lifetime_metrics(
+                self.config.mode,
+                valuation_mids,
+                terminal_prices=terminal_prices,
             )
         except IncompleteMakerValuationError as exc:
             self._record_evidence_state(
@@ -1344,7 +1484,7 @@ class MarketMakerWorker:
             )
         return MakerCycleResult(
             iso_utc(now), len(tokens), submitted, canceled, resting, errors,
-            inventory_total, details[:20], fills, gate_status, metrics,
+            inventory_total, details[:20], fills, gate_status, metrics, lifetime_metrics,
         )
 
     def _write_state(self, result: MakerCycleResult) -> None:
@@ -1360,6 +1500,7 @@ class MarketMakerWorker:
             "errors": result.errors, "inventory_total_usdc": result.inventory_total_usdc,
             "gate_status": result.gate_status, "details": result.details,
             "metrics": result.metrics or {},
+            "lifetime_metrics": result.lifetime_metrics or {},
         }
         self._state_file.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._state_file.with_suffix(".tmp")

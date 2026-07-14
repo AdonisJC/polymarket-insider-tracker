@@ -67,6 +67,7 @@ class CoreConfig:
     maker_min_markets: int = 3
     maker_max_markets: int = 20
     maker_candidate_markets: int = 40
+    maker_exploration_fraction: float = 0.25
     maker_min_market_liquidity_usdc: float = 10000.0
     maker_min_time_to_resolution_seconds: int = 86400
     maker_strategy_version: str = "maker-as-v3"
@@ -98,7 +99,7 @@ class CoreConfig:
 
         selection = MarketSelectionPolicy()
         return {
-            "profile_schema": 4,
+            "profile_schema": 5,
             "strategy_version": self.maker_strategy_version,
             "data_quality_base": self.maker_data_quality_version,
             "require_ws": self.maker_require_ws,
@@ -109,6 +110,9 @@ class CoreConfig:
             "ws_bootstrap": "materialized-current-book-plus-bounded-trade-mid-history-v2",
             "ws_book_freshness": "continuous-transport-current-epoch-snapshot-v1",
             "market_selection": "maker-market-economics-v1",
+            "candidate_selection": "reward-volume-liquidity-plus-bounded-rotation-v1",
+            "candidate_exploration_fraction": self.maker_exploration_fraction,
+            "candidate_rotation_bucket_hours": 6,
             "quote_placement": "inventory-aware-visible-touch-v1",
             "market_selection_policy": {
                 "minimum_score": selection.minimum_score,
@@ -118,13 +122,19 @@ class CoreConfig:
                 "full_resolution_score_hours": selection.full_resolution_score_hours,
                 "missing_component_score": selection.missing_component_score,
                 "confidence_floor": selection.confidence_floor,
+                "min_ev_samples": selection.min_ev_samples,
+                "one_sided_z": selection.one_sided_z,
+                "min_quote_ev_lcb_usdc": selection.min_quote_ev_lcb_usdc,
                 "weights": dict(selection.weights),
             },
             "executability": "shadow-live-executability-v1",
             "markout_model": "side-specific-second-observations-recent15m-v4",
             "forward_evidence_policy": "arrival-positive-only-1s-optional-evidence90-v1",
-            "inventory_accounting": "maker-versioned-inventory-v1",
-            "valuation_policy": "fail-closed-complete-mid-v1",
+            "quote_profitability_gate": "shadow-research-live-positive-ev-lcb-v1",
+            "market_lifecycle": "canonical-resolution-payout-v1",
+            "inventory_accounting": "maker-versioned-fill-plus-terminal-settlement-v2",
+            "settlement_model": "idempotent-payout-vector-v1",
+            "valuation_policy": "fail-closed-active-mid-or-confirmed-terminal-payout-v2",
             "rest_reconcile": "background-progressive-coverage-backoff-6x12s-v3",
             "admission_policy": "continuous-complete-exposure-v1",
             "evidence_gap_policy": "per-order-censor-ratio-gated-v1",
@@ -195,6 +205,7 @@ class CoreConfig:
             maker_min_markets=_int("POLYMARKET_CORE_MAKER_MIN_MARKETS", 3),
             maker_max_markets=_int("POLYMARKET_CORE_MAKER_MAX_MARKETS", 20),
             maker_candidate_markets=_int("POLYMARKET_CORE_MAKER_CANDIDATE_MARKETS", 40),
+            maker_exploration_fraction=_float("POLYMARKET_CORE_MAKER_EXPLORATION_FRACTION", 0.25),
             maker_min_market_liquidity_usdc=_float("POLYMARKET_CORE_MAKER_MIN_LIQUIDITY", 10000.0),
             maker_min_time_to_resolution_seconds=_int("POLYMARKET_CORE_MAKER_MIN_TTR_SECONDS", 86400),
             maker_strategy_version=os.getenv("POLYMARKET_CORE_MAKER_STRATEGY_VERSION", "maker-as-v3"),
@@ -247,6 +258,8 @@ class CoreConfig:
             raise ContractError("maker market counts are invalid")
         if self.maker_candidate_markets < self.maker_max_markets:
             raise ContractError("maker candidate markets must cover maker max markets")
+        if not 0 <= self.maker_exploration_fraction <= 0.5:
+            raise ContractError("maker exploration fraction must be within [0,0.5]")
         if not 0 <= self.maker_shadow_queue_fraction <= 5:
             raise ContractError("maker shadow queue fraction must be within [0,5]")
         if self.maker_max_total_exposure_usdc < self.maker_max_inventory_usdc:

@@ -498,6 +498,91 @@ MIGRATIONS: tuple[str, ...] = (
         ON canonical_event(available_at,token_id,event_id)
         WHERE source='clob_market_ws' AND event_type='CLOB_TRADE';
     """,
+    """
+    CREATE TABLE IF NOT EXISTS market_registry (
+        market_id TEXT PRIMARY KEY,
+        event_id TEXT NOT NULL DEFAULT '',
+        question TEXT NOT NULL DEFAULT '',
+        end_date TEXT NOT NULL DEFAULT '',
+        active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+        resolved INTEGER NOT NULL DEFAULT 0 CHECK(resolved IN (0,1)),
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS market_registry_token (
+        market_id TEXT NOT NULL REFERENCES market_registry(market_id),
+        token_id TEXT NOT NULL UNIQUE,
+        outcome_index INTEGER NOT NULL CHECK(outcome_index >= 0),
+        outcome_label TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(market_id,token_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_market_registry_state
+        ON market_registry(resolved,active,last_seen_at,market_id);
+
+    CREATE TABLE IF NOT EXISTS market_resolution (
+        resolution_id TEXT PRIMARY KEY,
+        source_event_id TEXT NOT NULL UNIQUE,
+        source TEXT NOT NULL,
+        market_id TEXT NOT NULL,
+        resolved_at TEXT NOT NULL,
+        payout_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('APPLIED','DUPLICATE','CONFLICT','REJECTED')),
+        conflict_with TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_market_resolution_market
+        ON market_resolution(market_id,resolved_at,resolution_id);
+    CREATE TABLE IF NOT EXISTS market_terminal_payout (
+        market_id TEXT NOT NULL REFERENCES market_registry(market_id),
+        token_id TEXT NOT NULL UNIQUE,
+        payout_rate REAL NOT NULL CHECK(payout_rate >= 0 AND payout_rate <= 1),
+        resolution_id TEXT NOT NULL REFERENCES market_resolution(resolution_id),
+        resolved_at TEXT NOT NULL,
+        PRIMARY KEY(market_id,token_id)
+    );
+    CREATE TABLE IF NOT EXISTS market_lifecycle_cursor (
+        worker_name TEXT PRIMARY KEY,
+        event_rowid INTEGER NOT NULL DEFAULT 0 CHECK(event_rowid >= 0),
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_core_resolution_row
+        ON canonical_event(event_type,event_id)
+        WHERE event_type='MARKET_RESOLVED';
+
+    CREATE TABLE IF NOT EXISTS maker_settlement (
+        settlement_id TEXT PRIMARY KEY,
+        resolution_id TEXT NOT NULL REFERENCES market_resolution(resolution_id),
+        mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+        market_id TEXT NOT NULL,
+        token_id TEXT NOT NULL,
+        strategy_version TEXT NOT NULL,
+        data_quality_version TEXT NOT NULL,
+        shares REAL NOT NULL CHECK(shares > 0),
+        payout_rate REAL NOT NULL CHECK(payout_rate >= 0 AND payout_rate <= 1),
+        proceeds_usdc REAL NOT NULL CHECK(proceeds_usdc >= 0),
+        cost_basis_released_usdc REAL NOT NULL CHECK(cost_basis_released_usdc >= 0),
+        realized_pnl_delta_usdc REAL NOT NULL,
+        occurred_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(resolution_id,mode,token_id,strategy_version,data_quality_version)
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_settlement_time
+        ON maker_settlement(mode,occurred_at,token_id);
+
+    CREATE TRIGGER IF NOT EXISTS trg_market_resolution_no_update
+    BEFORE UPDATE ON market_resolution BEGIN SELECT RAISE(ABORT, 'market resolutions are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_market_resolution_no_delete
+    BEFORE DELETE ON market_resolution BEGIN SELECT RAISE(ABORT, 'market resolutions are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_market_terminal_no_update
+    BEFORE UPDATE ON market_terminal_payout BEGIN SELECT RAISE(ABORT, 'terminal payouts are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_market_terminal_no_delete
+    BEFORE DELETE ON market_terminal_payout BEGIN SELECT RAISE(ABORT, 'terminal payouts are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_settlement_no_update
+    BEFORE UPDATE ON maker_settlement BEGIN SELECT RAISE(ABORT, 'maker settlements are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_settlement_no_delete
+    BEFORE DELETE ON maker_settlement BEGIN SELECT RAISE(ABORT, 'maker settlements are immutable'); END;
+    """,
 )
 
 

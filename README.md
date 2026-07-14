@@ -39,6 +39,7 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 | `market_maker.py` | Avellaneda-Stoikov 报价策略 |
 | `maker_worker.py` | 做市 worker（报价 → 挂单 → 撤单 → 重新报价循环） |
 | `maker_store.py` | 可审计订单状态、不可变 Fill、库存成本和 PnL 投影 |
+| `market_lifecycle.py` | 持久 market/token 身份、结算 payout、冲突隔离和确定性重放 |
 | `maker_user_stream.py` | 认证用户频道，只接纳 CONFIRMED 实盘成交 |
 | `maker_gate.py` | Maker 专用 fail-closed 实盘闸门与资金预算 |
 | `maker_admission.py` | Shadow 前向收益、置信下界与回撤准入 |
@@ -55,6 +56,7 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 - `event_time / available_at / ingested_at / decision_at` 四个时间严格防止未来数据泄漏。
 - `shadow / live` 永久隔离，不允许样本不足时跨模式回退。
 - PnL 只能由 Fill、费用、返利和实时库存估值派生；Shadow Fill 明确标记其队列模型版本。
+- 活跃库存按健康双边盘口估值；已确认结算库存按 payout vector 估值并通过不可变 `maker_settlement` 落账，绝不把缺失盘口猜成零。
 - Live 必须同时满足：`mode=live`、全局开关、Maker 专用开关、有效 Maker Admission、完整新鲜数据水位、认证用户频道、最新账户真值、无未解释差异、短时数据库 arm。
 - POST_ONLY 确保做市单不会意外吃单——会穿越对手最优价时订单被拒绝而非变成 taker 单。
 - POST_ONLY 只保证订单身份，不保证成交、价差收入或盈利；库存重估、逆向选择、费用和排队失败仍可能令净 PnL 为负。
@@ -116,7 +118,7 @@ python -m trading_core.dashboard_api
 
 系统无法保证盈利，也不会声称任何 shadow 结果证明未来收益。做市策略的 edge 来自提供流动性获得的价格补偿，但库存风险可能导致净 PnL 为负。
 
-`maker-state-plane-r23` 使用 `maker-as-v3 / maker-feed-v3:<evidence_profile 指纹>` 重新开始盈利取证。永久经济事实与高频盘口传输已经分层：成交、账户和链上事实继续写入 append-only `canonical_event`；当前盘口覆盖写入 `clob_book_state`，mid 按秒写入有界 `clob_mid_sample`。WS 增量会真实应用到盘口，15 分钟成交和 mid 历史按时间保留，REST 仅做带退避的渐进修复。零库存时报价加入真实 visible touch；有库存后保留 A-S 风险偏移并优先在 ask 减仓，避免长期挂在买一下一档等待穿价。旧 r22 或不同关键配置的指标不会混入新准入。当前结论仍是“可投产运行 Shadow”，不是“已证明可投真实资金 Live”。
+`maker-lifecycle-r24` 在 r23 状态平面上补齐市场终态：CLOB `MARKET_RESOLVED` 被确定性投影为 payout vector，Shadow 库存幂等结算，Live 将经济结算与真实赎回现金严格分离。综合经济分只做排序/研究，Live BUY 还要求按同方向成交、队列、60 秒 markout、退出价差和样本误差得到的净 EV 单侧下界为正。候选订阅保留有界轮换探索，避免固定 Top 40 形成机会盲区。新结算与盈利门进入 evidence profile 指纹，旧 r23 指标不能混入新准入。当前结论仍是“可投产运行 Shadow”，不是“已证明可投真实资金 Live”。
 
 Live arm 只是一把短时操作钥匙，不会绕过准入门。首次 Live 之前还必须启动 `maker-user-stream`，并显式设置 `POLYMARKET_CORE_MAKER_LIVE_READY=1`：
 

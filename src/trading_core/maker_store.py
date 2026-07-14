@@ -10,6 +10,7 @@ from typing import Any, Mapping
 
 from .contracts import ExecutionMode, iso_utc, stable_id, stable_json, utc_now
 from .database import TradingCoreDB
+from .market_lifecycle import TerminalPayout
 
 
 ACTIVE_ORDER_STATUSES = ("PENDING", "RESTING", "PARTIAL", "CANCEL_PENDING", "ACK_UNKNOWN")
@@ -246,6 +247,189 @@ class MakerStore:
             for row in rows
         ]
 
+    def open_inventory_tokens(self, mode: ExecutionMode) -> list[str]:
+        conn = self.db.connect_read_only()
+        try:
+            rows = conn.execute(
+                """SELECT token_id FROM maker_inventory
+                     WHERE mode=? AND ABS(shares)>1e-9
+                     UNION
+                   SELECT token_id FROM maker_inventory_versioned
+                     WHERE mode=? AND ABS(shares)>1e-9
+                     ORDER BY token_id""",
+                (mode.value, mode.value),
+            ).fetchall()
+            return [str(row["token_id"]) for row in rows]
+        finally:
+            conn.close()
+
+    def settle_shadow_inventory(
+        self,
+        payouts: Mapping[str, TerminalPayout],
+        *,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Settle every Shadow inventory version from confirmed terminal payouts.
+
+        Resolution is an economic fact, not a synthetic trade.  Each versioned
+        inventory is settled exactly once and the legacy aggregate projection is
+        closed in the same transaction.  Live balances are intentionally not
+        mutated here; they require confirmed redemption/account truth.
+        """
+        if not payouts:
+            return []
+        now = now or utc_now()
+        created_at = iso_utc(now)
+        settled: list[dict[str, Any]] = []
+        with self.db.transaction() as conn:
+            for token_id, payout in sorted(payouts.items()):
+                versioned = conn.execute(
+                    """SELECT * FROM maker_inventory_versioned
+                         WHERE mode='shadow' AND token_id=? AND ABS(shares)>1e-9
+                         ORDER BY strategy_version,data_quality_version""",
+                    (token_id,),
+                ).fetchall()
+                versioned_shares = sum(float(row["shares"]) for row in versioned)
+                versioned_basis = sum(float(row["cost_basis_usdc"]) for row in versioned)
+                if any(float(row["shares"]) < -1e-9 for row in versioned):
+                    raise ValueError(f"cannot terminal-settle naked maker inventory {token_id}")
+                for row in versioned:
+                    result = self._settle_projection_row(
+                        conn,
+                        table="maker_inventory_versioned",
+                        row=row,
+                        payout=payout,
+                        strategy_version=str(row["strategy_version"]),
+                        data_quality_version=str(row["data_quality_version"]),
+                        created_at=created_at,
+                    )
+                    if result is not None:
+                        settled.append(result)
+
+                legacy = conn.execute(
+                    "SELECT * FROM maker_inventory WHERE mode='shadow' AND token_id=?",
+                    (token_id,),
+                ).fetchone()
+                if legacy is None or abs(float(legacy["shares"])) <= 1e-9:
+                    continue
+                legacy_shares = float(legacy["shares"])
+                legacy_basis = float(legacy["cost_basis_usdc"])
+                if legacy_shares < -1e-9:
+                    raise ValueError(f"cannot terminal-settle naked legacy maker inventory {token_id}")
+                unversioned_shares = legacy_shares - versioned_shares
+                unversioned_basis = legacy_basis - versioned_basis
+                if unversioned_shares < -1e-7 or unversioned_basis < -1e-7:
+                    raise RuntimeError(f"maker inventory projections diverged for {token_id}")
+                if unversioned_shares > 1e-9:
+                    synthetic = {
+                        "mode": "shadow",
+                        "token_id": token_id,
+                        "shares": unversioned_shares,
+                        "cost_basis_usdc": max(0.0, unversioned_basis),
+                        "realized_pnl_usdc": 0.0,
+                    }
+                    result = self._settle_projection_row(
+                        conn,
+                        table="legacy-only",
+                        row=synthetic,
+                        payout=payout,
+                        strategy_version="legacy-unversioned",
+                        data_quality_version="legacy-unversioned",
+                        created_at=created_at,
+                    )
+                    if result is not None:
+                        settled.append(result)
+                realized_delta = legacy_shares * payout.payout_rate - legacy_basis
+                conn.execute(
+                    """UPDATE maker_inventory SET shares=0,cost_basis_usdc=0,
+                           realized_pnl_usdc=realized_pnl_usdc+?,updated_at=?
+                         WHERE mode='shadow' AND token_id=?""",
+                    (realized_delta, created_at, token_id),
+                )
+        return settled
+
+    @staticmethod
+    def _settle_projection_row(
+        conn,
+        *,
+        table: str,
+        row,
+        payout: TerminalPayout,
+        strategy_version: str,
+        data_quality_version: str,
+        created_at: str,
+    ) -> dict[str, Any] | None:
+        shares = float(row["shares"])
+        basis = float(row["cost_basis_usdc"])
+        if shares <= 1e-9:
+            return None
+        proceeds = shares * payout.payout_rate
+        realized_delta = proceeds - basis
+        settlement_id = stable_id(
+            "maker_settlement",
+            {
+                "resolution_id": payout.resolution_id,
+                "mode": "shadow",
+                "token_id": payout.token_id,
+                "strategy_version": strategy_version,
+                "data_quality_version": data_quality_version,
+            },
+        )
+        inserted = conn.execute(
+            """INSERT OR IGNORE INTO maker_settlement(
+                   settlement_id,resolution_id,mode,market_id,token_id,
+                   strategy_version,data_quality_version,shares,payout_rate,
+                   proceeds_usdc,cost_basis_released_usdc,realized_pnl_delta_usdc,
+                   occurred_at,created_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                settlement_id,
+                payout.resolution_id,
+                "shadow",
+                payout.market_id,
+                payout.token_id,
+                strategy_version,
+                data_quality_version,
+                shares,
+                payout.payout_rate,
+                proceeds,
+                basis,
+                realized_delta,
+                payout.resolved_at,
+                created_at,
+            ),
+        ).rowcount
+        if not inserted:
+            return None
+        if table == "maker_inventory_versioned":
+            conn.execute(
+                """UPDATE maker_inventory_versioned
+                      SET shares=0,cost_basis_usdc=0,
+                          realized_pnl_usdc=realized_pnl_usdc+?,updated_at=?
+                    WHERE mode='shadow' AND token_id=? AND strategy_version=?
+                      AND data_quality_version=?""",
+                (
+                    realized_delta,
+                    created_at,
+                    payout.token_id,
+                    strategy_version,
+                    data_quality_version,
+                ),
+            )
+        return {
+            "settlement_id": settlement_id,
+            "resolution_id": payout.resolution_id,
+            "market_id": payout.market_id,
+            "token_id": payout.token_id,
+            "strategy_version": strategy_version,
+            "data_quality_version": data_quality_version,
+            "shares": shares,
+            "payout_rate": payout.payout_rate,
+            "proceeds_usdc": proceeds,
+            "cost_basis_released_usdc": basis,
+            "realized_pnl_delta_usdc": realized_delta,
+        }
+
     def cursor(self, worker_name: str) -> int:
         conn = self.db.connect()
         try:
@@ -270,9 +454,11 @@ class MakerStore:
         mode: ExecutionMode,
         mid_prices: Mapping[str, float],
         *,
+        terminal_prices: Mapping[str, float] | None = None,
         strategy_version: str = "legacy-unversioned",
         data_quality_version: str = "legacy-unversioned",
     ) -> dict[str, Any]:
+        terminal_prices = terminal_prices or {}
         conn = self.db.connect()
         try:
             inventories = conn.execute(
@@ -295,44 +481,14 @@ class MakerStore:
             ).fetchone()[0]
         finally:
             conn.close()
-        inventory_value = unrealized = realized = fees = rebates = 0.0
-        def valid_mid(token_id: str) -> bool:
-            try:
-                value = float(mid_prices[token_id])
-            except (KeyError, TypeError, ValueError):
-                return False
-            return math.isfinite(value) and 0 < value < 1
-
-        missing_prices = [
-            str(row["token_id"])
-            for row in inventories
-            if abs(float(row["shares"])) > 1e-9 and not valid_mid(str(row["token_id"]))
-        ]
-        if missing_prices:
-            raise IncompleteMakerValuationError(missing_prices)
-        for row in inventories:
-            token = str(row["token_id"])
-            mid = float(mid_prices[token]) if abs(float(row["shares"])) > 1e-9 else 0.0
-            q = float(row["shares"])
-            basis = float(row["cost_basis_usdc"])
-            inventory_value += abs(q * mid)
-            if q > 0:
-                unrealized += q * mid - basis
-            elif q < 0:
-                unrealized += (-basis) - (-q * mid)
-            realized += float(row["realized_pnl_usdc"])
-            fees += float(row["fee_usdc"])
-            rebates += float(row["rebate_usdc"])
+        payload = self._calculate_metrics(
+            inventories,
+            active=float(active or 0),
+            fill_count=int(fill_count),
+            mid_prices=mid_prices,
+            terminal_prices=terminal_prices,
+        )
         now = utc_now()
-        payload = {
-            "cash_reserved_usdc": float(active or 0),
-            "inventory_value_usdc": inventory_value,
-            "realized_pnl_usdc": realized,
-            "unrealized_pnl_usdc": unrealized,
-            "fee_usdc": fees,
-            "rebate_usdc": rebates,
-            "fill_count": int(fill_count),
-        }
         snapshot_id = stable_id("maker_metric", {
             "mode": mode.value,
             "strategy": strategy_version,
@@ -349,7 +505,9 @@ class MakerStore:
                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     snapshot_id, mode.value, iso_utc(now), payload["cash_reserved_usdc"],
-                    inventory_value, realized, unrealized, fees, rebates, int(fill_count),
+                    payload["inventory_value_usdc"], payload["realized_pnl_usdc"],
+                    payload["unrealized_pnl_usdc"], payload["fee_usdc"],
+                    payload["rebate_usdc"], payload["fill_count"],
                     stable_json(payload), strategy_version, data_quality_version,
                 ),
             )
@@ -364,6 +522,99 @@ class MakerStore:
                 now=now,
             )
         return {"snapshot_id": snapshot_id, "observed_at": iso_utc(now), **payload}
+
+    def lifetime_metrics(
+        self,
+        mode: ExecutionMode,
+        mid_prices: Mapping[str, float],
+        *,
+        terminal_prices: Mapping[str, float] | None = None,
+    ) -> dict[str, Any]:
+        terminal_prices = terminal_prices or {}
+        conn = self.db.connect_read_only()
+        try:
+            inventories = conn.execute(
+                "SELECT * FROM maker_inventory WHERE mode=?",
+                (mode.value,),
+            ).fetchall()
+            active = conn.execute(
+                """SELECT COALESCE(SUM(
+                       CASE WHEN side='BUY' THEN price*(size-filled_size) ELSE 0 END
+                   ),0) FROM maker_order
+                     WHERE mode=? AND status IN
+                     ('PENDING','RESTING','PARTIAL','CANCEL_PENDING','ACK_UNKNOWN')""",
+                (mode.value,),
+            ).fetchone()[0]
+            fill_count = conn.execute(
+                "SELECT COUNT(*) FROM maker_fill WHERE mode=?",
+                (mode.value,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        return self._calculate_metrics(
+            inventories,
+            active=float(active or 0),
+            fill_count=int(fill_count),
+            mid_prices=mid_prices,
+            terminal_prices=terminal_prices,
+        )
+
+    @staticmethod
+    def _calculate_metrics(
+        inventories,
+        *,
+        active: float,
+        fill_count: int,
+        mid_prices: Mapping[str, float],
+        terminal_prices: Mapping[str, float],
+    ) -> dict[str, Any]:
+        inventory_value = unrealized = realized = fees = rebates = 0.0
+
+        def valid_price(token_id: str) -> bool:
+            try:
+                value = float(
+                    terminal_prices[token_id]
+                    if token_id in terminal_prices
+                    else mid_prices[token_id]
+                )
+            except (KeyError, TypeError, ValueError):
+                return False
+            if not math.isfinite(value):
+                return False
+            return 0 <= value <= 1 if token_id in terminal_prices else 0 < value < 1
+
+        missing_prices = [
+            str(row["token_id"])
+            for row in inventories
+            if abs(float(row["shares"])) > 1e-9 and not valid_price(str(row["token_id"]))
+        ]
+        if missing_prices:
+            raise IncompleteMakerValuationError(missing_prices)
+        for row in inventories:
+            token = str(row["token_id"])
+            q = float(row["shares"])
+            mid = (
+                float(terminal_prices[token] if token in terminal_prices else mid_prices[token])
+                if abs(q) > 1e-9 else 0.0
+            )
+            basis = float(row["cost_basis_usdc"])
+            inventory_value += abs(q * mid)
+            if q > 0:
+                unrealized += q * mid - basis
+            elif q < 0:
+                unrealized += (-basis) - (-q * mid)
+            realized += float(row["realized_pnl_usdc"])
+            fees += float(row["fee_usdc"])
+            rebates += float(row["rebate_usdc"])
+        return {
+            "cash_reserved_usdc": active,
+            "inventory_value_usdc": inventory_value,
+            "realized_pnl_usdc": realized,
+            "unrealized_pnl_usdc": unrealized,
+            "fee_usdc": fees,
+            "rebate_usdc": rebates,
+            "fill_count": fill_count,
+        }
 
     def record_evidence_observation(
         self,

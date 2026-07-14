@@ -54,6 +54,10 @@ class MakerMarketStatistics:
     maker_markout_1s: float | None = None
     maker_markout_10s: float | None = None
     maker_markout_60s: float | None = None
+    markout_sample_count: int | None = None
+    maker_markout_stderr: float | None = None
+    quote_horizon_seconds: float | None = None
+    exit_half_spread_cents: float | None = None
 
     def __post_init__(self) -> None:
         non_negative = (
@@ -73,6 +77,12 @@ class MakerMarketStatistics:
             value = getattr(self, name)
             if value is not None and not math.isfinite(float(value)):
                 raise ValueError(f"{name} must be finite")
+        if self.markout_sample_count is not None and self.markout_sample_count < 0:
+            raise ValueError("markout_sample_count must be non-negative")
+        for name in ("maker_markout_stderr", "quote_horizon_seconds", "exit_half_spread_cents"):
+            value = getattr(self, name)
+            if value is not None and (not math.isfinite(float(value)) or float(value) < 0):
+                raise ValueError(f"{name} must be finite and non-negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +96,9 @@ class MarketSelectionPolicy:
     full_resolution_score_hours: float = 168.0
     missing_component_score: float = 0.15
     confidence_floor: float = 0.35
+    min_ev_samples: int = 30
+    one_sided_z: float = 1.6448536269514722
+    min_quote_ev_lcb_usdc: float = 0.0
     weights: Mapping[str, float] = field(default_factory=lambda: {
         "trade_arrival": 0.20,
         "queue_position": 0.15,
@@ -107,6 +120,8 @@ class MarketSelectionPolicy:
             raise ValueError("full resolution horizon must exceed the hard stop")
         if not 0 <= self.missing_component_score <= 1 or not 0 <= self.confidence_floor <= 1:
             raise ValueError("missing/confidence scores must be within [0, 1]")
+        if self.min_ev_samples <= 1 or self.one_sided_z <= 0:
+            raise ValueError("quote EV sample and confidence policy must be positive")
         expected = {
             "trade_arrival", "queue_position", "book_depth", "exit_depth",
             "markout", "reward_eligibility", "resolution_risk",
@@ -128,6 +143,10 @@ class MarketEconomicsScore:
     component_scores: Mapping[str, float]
     reasons: tuple[str, ...]
     missing_fields: tuple[str, ...]
+    fill_probability: float | None
+    expected_net_ev_usdc: float | None
+    expected_net_ev_lcb_usdc: float | None
+    expected_value_eligible: bool
 
 
 class MakerMarketEconomicsSelector:
@@ -175,6 +194,10 @@ class MakerMarketEconomicsSelector:
             "reward_eligibility": self._reward_score(market, statistics, reasons),
             "resolution_risk": self._resolution_score(market.end_date, now, reasons),
         }
+        fill_probability, expected_ev, expected_ev_lcb, ev_eligible = self._expected_quote_value(
+            statistics,
+            reasons,
+        )
         raw = sum(components[name] * float(self.policy.weights[name]) for name in components)
         confidence = self.policy.confidence_floor + (1.0 - self.policy.confidence_floor) * evidence_ratio
         final = 100.0 * raw * confidence
@@ -200,6 +223,10 @@ class MakerMarketEconomicsSelector:
             component_scores={key: round(value, 6) for key, value in components.items()},
             reasons=tuple(dict.fromkeys(reasons)),
             missing_fields=missing,
+            fill_probability=None if fill_probability is None else round(fill_probability, 8),
+            expected_net_ev_usdc=None if expected_ev is None else round(expected_ev, 8),
+            expected_net_ev_lcb_usdc=None if expected_ev_lcb is None else round(expected_ev_lcb, 8),
+            expected_value_eligible=ev_eligible,
         )
 
     def rank(
@@ -304,6 +331,52 @@ class MakerMarketEconomicsSelector:
             reasons.append("time-to-resolution leaves elevated jump and unwind risk")
         return score
 
+    def _expected_quote_value(
+        self,
+        stats: MakerMarketStatistics,
+        reasons: list[str],
+    ) -> tuple[float | None, float | None, float | None, bool]:
+        required = (
+            stats.trade_arrival_rate_per_minute,
+            stats.queue_ahead_shares,
+            stats.quoted_size_shares,
+            stats.maker_markout_60s,
+            stats.maker_markout_stderr,
+            stats.quote_horizon_seconds,
+            stats.exit_half_spread_cents,
+        )
+        if any(value is None for value in required):
+            reasons.append("quote EV cannot be measured from complete fill, markout, and exit evidence")
+            return None, None, None, False
+        size = max(float(stats.quoted_size_shares), 1e-12)
+        horizon = float(stats.quote_horizon_seconds)
+        arrival_probability = 1.0 - math.exp(
+            -float(stats.trade_arrival_rate_per_minute) * horizon / 60.0
+        )
+        queue_probability = 1.0 / (1.0 + float(stats.queue_ahead_shares) / size)
+        fill_probability = max(0.0, min(1.0, arrival_probability * queue_probability))
+        exit_cost = float(stats.exit_half_spread_cents) / 100.0
+        mean_edge = float(stats.maker_markout_60s) - exit_cost
+        lower_edge = (
+            float(stats.maker_markout_60s)
+            - self.policy.one_sided_z * float(stats.maker_markout_stderr)
+            - exit_cost
+        )
+        expected = fill_probability * size * mean_edge
+        lower = fill_probability * size * lower_edge
+        sample_count = int(stats.markout_sample_count or 0)
+        eligible = (
+            sample_count >= self.policy.min_ev_samples
+            and lower > self.policy.min_quote_ev_lcb_usdc
+        )
+        if sample_count < self.policy.min_ev_samples:
+            reasons.append(
+                f"quote EV samples {sample_count} < required {self.policy.min_ev_samples}"
+            )
+        if lower <= self.policy.min_quote_ev_lcb_usdc:
+            reasons.append("quote EV one-sided lower bound is not positive")
+        return fill_probability, expected, lower, eligible
+
     @staticmethod
     def _hours_to_resolution(end_date: str, now: datetime) -> float | None:
         try:
@@ -313,4 +386,3 @@ class MakerMarketEconomicsSelector:
         if end.tzinfo is None:
             end = end.replace(tzinfo=timezone.utc)
         return (end - now).total_seconds() / 3600.0
-

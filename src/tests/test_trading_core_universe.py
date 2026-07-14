@@ -86,6 +86,35 @@ class TradingCoreUniverseTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8").splitlines(), ["t5", "t6"])
             self.assertEqual(len(discovery.read_text(encoding="utf-8").splitlines()), 6)
 
+    def test_hot_universe_reserves_bounded_rotation_slots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "core.sqlite3")
+            markets = []
+            for index in range(8):
+                markets.append({
+                    "id": f"m{index}", "conditionId": f"m{index}",
+                    "active": True, "closed": False, "acceptingOrders": True,
+                    "enableOrderBook": True, "liquidityNum": 20000 - index,
+                    "rewardPool": 100 - index,
+                    "volume24hr": 1000 - index,
+                    "clobTokenIds": [f"t{index}a", f"t{index}b"],
+                })
+            target = root / "tokens.txt"
+            with patch.dict(
+                "os.environ",
+                {"POLYMARKET_CORE_MAKER_EXPLORATION_FRACTION": "0.5"},
+            ):
+                result = ActiveMarketUniverse(
+                    EventStore(db),
+                    Session([{"events": [{"id": "e1", "markets": markets}], "next_cursor": ""}]),
+                ).refresh(target, candidate_market_limit=4)
+            selected = set(target.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(result["candidate_market_count"], 4)
+            self.assertEqual(result["exploration_market_count"], 2)
+            self.assertTrue({"t0a", "t0b", "t1a", "t1b"}.issubset(selected))
+            self.assertEqual(len(selected), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

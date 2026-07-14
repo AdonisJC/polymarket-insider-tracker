@@ -15,6 +15,7 @@ import requests
 
 from .contracts import CanonicalEvent, stable_id, utc_now
 from .event_store import EventStore
+from .market_lifecycle import MarketLifecycleStore
 from .polymarket_api import SourceCoverageError
 
 
@@ -154,6 +155,7 @@ class ActiveMarketUniverse:
                     "event_slug": str(event.get("slug") or ""),
                     "question": str(market.get("question") or event.get("title") or ""),
                     "token_ids": list(market_tokens),
+                    "outcomes": list(_tokens(market.get("outcomes"))),
                     "liquidity_usdc": liquidity,
                     "end_date": str(market.get("endDate") or event.get("endDate") or ""),
                     "game_start_time": str(market.get("gameStartTime") or ""),
@@ -163,6 +165,9 @@ class ActiveMarketUniverse:
                     "min_incentive_size": float(market.get("rewardsMinSize") or market.get("minIncentiveSize") or 0),
                     "max_incentive_spread": float(market.get("rewardsMaxSpread") or market.get("maxIncentiveSpread") or 0),
                     "reward_pool_usdc": float(market.get("rewardsDailyRate") or market.get("rewardPool") or 0),
+                    "volume_24h_usdc": float(
+                        market.get("volume24hr") or market.get("volume24h") or market.get("volume1d") or 0
+                    ),
                 })
                 market_metadata = {
                     key: market.get(key)
@@ -195,6 +200,10 @@ class ActiveMarketUniverse:
                     )
                 )
         inserted = sum(result.inserted for result in self.events.append_many(canonical))
+        MarketLifecycleStore(self.events.db).register_active_markets(
+            market_catalog,
+            observed_at=observed_at,
+        )
         self.events.record_watermark(
             source="gamma",
             stream="active_events",
@@ -238,14 +247,45 @@ class ActiveMarketUniverse:
             if protected_tokens.intersection(market_tokens):
                 selected_markets.append(row)
         selected_ids = {str(row.get("market_id") or "") for row in selected_markets}
-        for row in ranked_markets:
-            if len(selected_markets) >= candidate_market_limit:
-                break
-            market_id = str(row.get("market_id") or "")
-            if market_id in selected_ids:
-                continue
-            selected_markets.append(row)
-            selected_ids.add(market_id)
+        remaining = [
+            row for row in ranked_markets
+            if str(row.get("market_id") or "") not in selected_ids
+        ]
+        capacity = max(0, candidate_market_limit - len(selected_markets))
+        try:
+            exploration_fraction = float(os.getenv(
+                "POLYMARKET_CORE_MAKER_EXPLORATION_FRACTION", "0.25"
+            ))
+        except ValueError:
+            exploration_fraction = 0.25
+        exploration_fraction = max(0.0, min(0.5, exploration_fraction))
+        exploration_slots = 0
+        if capacity > 0 and exploration_fraction > 0 and len(remaining) > capacity:
+            exploration_slots = max(1, int(round(capacity * exploration_fraction)))
+        exploitation_slots = max(0, capacity - exploration_slots)
+        exploitation = remaining[:exploitation_slots]
+        selected_markets.extend(exploitation)
+        selected_ids.update(str(row.get("market_id") or "") for row in exploitation)
+        exploration_pool = [
+            row for row in remaining[exploitation_slots:]
+            if str(row.get("market_id") or "") not in selected_ids
+        ]
+        rotation_bucket = int(observed_at.timestamp()) // (6 * 3600)
+        exploration_pool.sort(key=lambda row: sha256(
+            f"{rotation_bucket}:{row.get('market_id') or ''}".encode("utf-8")
+        ).hexdigest())
+        exploration = exploration_pool[:exploration_slots]
+        selected_markets.extend(exploration)
+        if len(selected_markets) < candidate_market_limit:
+            selected_ids.update(str(row.get("market_id") or "") for row in selected_markets)
+            for row in remaining:
+                market_id = str(row.get("market_id") or "")
+                if market_id in selected_ids:
+                    continue
+                selected_markets.append(row)
+                selected_ids.add(market_id)
+                if len(selected_markets) >= candidate_market_limit:
+                    break
         execution_tokens = set(protected_tokens)
         for row in selected_markets:
             execution_tokens.update(_tokens(row.get("token_ids")))
@@ -267,6 +307,9 @@ class ActiveMarketUniverse:
             "token_count": len(token_ids),
             "execution_token_count": len(execution_tokens),
             "candidate_market_count": len(selected_markets),
+            "exploration_market_count": len(exploration),
+            "exploration_fraction": exploration_fraction,
+            "rotation_bucket_hours": 6,
             "events_inserted": inserted,
             "page_count": page_count,
             "event_liquidity_min": event_liquidity_min,
@@ -299,6 +342,7 @@ class ActiveMarketUniverse:
             markets,
             key=lambda row: (
                 -float(row.get("reward_pool_usdc") or 0),
+                -float(row.get("volume_24h_usdc") or 0),
                 -float(row.get("liquidity_usdc") or 0),
                 str(row.get("market_id") or ""),
             ),

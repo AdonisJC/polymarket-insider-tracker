@@ -45,6 +45,10 @@ def _strong_stats(**changes):
         "maker_markout_1s": 0.001,
         "maker_markout_10s": 0.002,
         "maker_markout_60s": 0.003,
+        "markout_sample_count": 60,
+        "maker_markout_stderr": 0.0002,
+        "quote_horizon_seconds": 5.0,
+        "exit_half_spread_cents": 0.1,
     }
     values.update(changes)
     return MakerMarketStatistics(**values)
@@ -57,6 +61,8 @@ class TestMakerMarketEconomics(unittest.TestCase):
         self.assertEqual(result.evidence_ratio, 1.0)
         self.assertGreater(result.score, 60.0)
         self.assertEqual(result.component_scores["reward_eligibility"], 1.0)
+        self.assertTrue(result.expected_value_eligible)
+        self.assertGreater(result.expected_net_ev_lcb_usdc, 0.0)
         self.assertTrue(any("satisfies catalog reward" in reason for reason in result.reasons))
 
     def test_missing_evidence_is_conservatively_downweighted(self):
@@ -91,6 +97,20 @@ class TestMakerMarketEconomics(unittest.TestCase):
         self.assertGreater(strong.score, toxic.score)
         self.assertEqual(toxic.component_scores["markout"], 0.0)
         self.assertTrue(any("adverse" in reason for reason in toxic.reasons))
+        self.assertFalse(toxic.expected_value_eligible)
+
+    def test_quote_ev_requires_sampled_positive_lower_bound(self):
+        selector = MakerMarketEconomicsSelector()
+        sparse = selector.score(
+            _market(), _strong_stats(markout_sample_count=5), observed_at=NOW,
+        )
+        uncertain = selector.score(
+            _market(), _strong_stats(maker_markout_stderr=0.01), observed_at=NOW,
+        )
+        self.assertFalse(sparse.expected_value_eligible)
+        self.assertFalse(uncertain.expected_value_eligible)
+        self.assertTrue(any("samples" in reason for reason in sparse.reasons))
+        self.assertTrue(any("lower bound" in reason for reason in uncertain.reasons))
 
     def test_resolution_hard_stop_rejects_even_a_high_score(self):
         selector = MakerMarketEconomicsSelector(MarketSelectionPolicy(minimum_score=0.0))
