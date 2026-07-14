@@ -295,6 +295,27 @@ class ExternalRedemptionTests(unittest.TestCase):
             self.assertEqual(AccountingLedger(db).balance(POSITION_COST_PREFIX + winner[0], asset=winner[0]), 0)
             self.assertEqual(AccountingLedger(db).balance(POSITION_COST_PREFIX + loser[0], asset=loser[0]), 0)
 
+    def test_rounded_zero_value_accepts_confirmed_sub_cent_payout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = self.make_db(directory)
+            token, condition = "103", "0x" + "f" * 64
+            root = import_position(db, token, condition, 18.3215)
+            gateway = Gateway({token: 0.004614})
+            service = ExternalRedemptionService(
+                db,
+                gateway=gateway,
+                api=API([official_row(token, condition, 0.0)]),
+            )
+
+            with patch.dict(os.environ, {"POLYMARKET_REDEMPTION_ENABLED": "1"}):
+                result = service.execute(max_conditions=1, confirmation=CONFIRMATION)
+
+            self.assertEqual(result["results"][0]["actual_proceeds_usdc"], 0.004614)
+            position = PositionLifecycleService(db).get(root)
+            self.assertEqual(position.status.value, "SETTLED")
+            self.assertAlmostEqual(position.realized_pnl_usdc, -18.316886, places=6)
+            self.assertEqual(AccountingLedger(db).balance(POSITION_COST_PREFIX + token, asset=token), 0)
+
     def test_execute_requires_both_gates(self):
         with tempfile.TemporaryDirectory() as directory:
             db = self.make_db(directory)

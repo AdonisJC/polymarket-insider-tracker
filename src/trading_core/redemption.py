@@ -889,7 +889,12 @@ class ExternalRedemptionService:
             )
         weights = [item.expected_proceeds_usdc for item in plan.items]
         if actual > 0 and sum(weights) <= 0:
-            raise RedemptionError("positive proceeds cannot be allocated to zero-value positions")
+            # The Data API rounds tiny resolved payouts to zero.  The adapter's
+            # confirmed balance delta is authoritative, but only accept this
+            # fallback inside the strict 2-cent reconciliation tolerance above.
+            # Token units provide a deterministic neutral allocation when a
+            # condition contains more than one such residual position.
+            weights = [float(item.token_units) for item in plan.items]
         occurred_at = utc_now()
         allocated = 0.0
         for index, item in enumerate(plan.items):
