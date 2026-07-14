@@ -64,6 +64,8 @@ scripts/run_trading_core.sh redeem-account-positions \
 
 正价值仓位应先单独执行并重新同步账户事实；确认现金增量、账本和官方 positions 一致后，才能继续零价值残仓。环境门仅用于当次命令，不应写入持久环境文件。
 
+网关会优先复用系统 `POLYGON_RPC_URL`，并以只读 `eth_chainId` 健康探测确认 Polygon 主网；若不可用才回退到专用 RPC 或公共默认端点。RPC 探测失败只会阻止计划生成，不会创建 attempt 或提交 relayer 交易。
+
 ## 抵押品资金流
 
 ```bash

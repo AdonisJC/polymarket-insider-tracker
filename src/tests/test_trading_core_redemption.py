@@ -25,6 +25,7 @@ from trading_core.redemption import (
     ExternalRedemptionService,
     RedemptionError,
     RedemptionPending,
+    _select_polygon_rpc,
 )
 
 
@@ -150,6 +151,31 @@ class ExternalRedemptionTests(unittest.TestCase):
         db = TradingCoreDB(Path(directory) / "core.sqlite3")
         db.migrate()
         return db
+
+    def test_rpc_selection_falls_back_to_a_healthy_polygon_endpoint(self):
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"result": "0x89"}
+
+        class Session:
+            def __init__(self):
+                self.urls = []
+
+            def post(self, url, **kwargs):
+                self.urls.append(url)
+                if url == "https://slow.invalid":
+                    raise requests.Timeout("slow")
+                return Response()
+
+        session = Session()
+        selected = _select_polygon_rpc(
+            session, ("https://slow.invalid", "https://healthy.invalid")
+        )
+        self.assertEqual(selected, "https://healthy.invalid")
+        self.assertEqual(session.urls, ["https://slow.invalid", "https://healthy.invalid"])
 
     def test_winner_then_zero_value_positions_close_ledger_and_ignore_api_lag(self):
         with tempfile.TemporaryDirectory() as directory:

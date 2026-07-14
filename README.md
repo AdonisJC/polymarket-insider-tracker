@@ -146,7 +146,7 @@ python scripts/trading_core.py revoke-live
 
 ```text
 src/trading_core/   做市交易内核（策略、账本、执行、审计、API）
-src/tests/          测试套件（179 tests）
+src/tests/          测试套件（180 tests）
 dashboard/          前端静态资源（index.html / app.js / style.css）
 scripts/            运维入口（run_trading_core.sh / trading_core.py）
 ops/systemd/        systemd 服务模板

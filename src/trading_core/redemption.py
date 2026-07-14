@@ -160,6 +160,29 @@ def _address_from_env(name: str) -> str:
         raise RedemptionError(f"{name} is not a valid address") from exc
 
 
+def _select_polygon_rpc(session: requests.Session, candidates: Iterable[str]) -> str:
+    """Choose a configured Polygon endpoint by a bounded, read-only chain probe."""
+
+    seen: set[str] = set()
+    for raw in candidates:
+        url = str(raw or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        try:
+            response = session.post(
+                url,
+                json={"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []},
+                timeout=8,
+            )
+            response.raise_for_status()
+            if int(str(response.json().get("result") or "0"), 16) == CHAIN_ID:
+                return url
+        except (requests.RequestException, ValueError, TypeError):
+            continue
+    raise RedemptionError("no configured Polygon RPC passed the chain-id health probe")
+
+
 class DepositWalletGateway:
     """Official relayer-key authenticated deposit-wallet calls."""
 
@@ -174,7 +197,6 @@ class DepositWalletGateway:
         self.relayer_url = os.getenv("POLYMARKET_RELAYER_URL", "https://relayer-v2.polymarket.com").rstrip("/")
         self.relayer_api_key = os.getenv("POLYMARKET_RELAYER_API_KEY", "").strip()
         self.relayer_key_address = _address_from_env("POLYMARKET_RELAYER_API_KEY_ADDRESS")
-        rpc_url = os.getenv("POLYMARKET_ONCHAIN_RPC_URL", "https://polygon-bor-rpc.publicnode.com")
         if not mnemonic or not self.relayer_api_key:
             raise RedemptionError("deposit-wallet redemption credentials are incomplete")
         self.account = Account.from_mnemonic(mnemonic)
@@ -183,6 +205,11 @@ class DepositWalletGateway:
         if self.relayer_key_address.lower() != self.owner.lower():
             raise RedemptionError("relayer API key owner does not match wallet owner")
         self.session = session or requests.Session()
+        rpc_url = _select_polygon_rpc(self.session, (
+            os.getenv("POLYGON_RPC_URL", ""),
+            os.getenv("POLYMARKET_ONCHAIN_RPC_URL", ""),
+            "https://polygon-bor-rpc.publicnode.com",
+        ))
         self.w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
         self.pusd = self.w3.eth.contract(address=PUSD, abi=ERC20_ABI)
         self.usdce = self.w3.eth.contract(address=USDCE, abi=ERC20_ABI)
