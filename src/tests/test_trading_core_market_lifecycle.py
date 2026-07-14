@@ -38,15 +38,20 @@ class TestMarketLifecycle(unittest.TestCase):
         winner: str = "yes-token",
         timestamp: int = 1783875600000,
         payouts=None,
+        outcomes=("Yes", "No"),
+        winning_outcome: str | None = None,
     ):
         payload = {
             "event_type": "market_resolved",
             "market": market,
             "assets_ids": ["yes-token", "no-token"],
-            "outcomes": ["Yes", "No"],
             "winning_asset_id": winner,
             "timestamp": str(timestamp),
         }
+        if outcomes is not None:
+            payload["outcomes"] = list(outcomes)
+        if winning_outcome is not None:
+            payload["winning_outcome"] = winning_outcome
         if payouts is not None:
             payload["payouts"] = payouts
             payload.pop("winning_asset_id")
@@ -94,6 +99,50 @@ class TestMarketLifecycle(unittest.TestCase):
         payouts = self.lifecycle.terminal_payouts()
         self.assertEqual(payouts["yes-token"].payout_rate, 0.5)
         self.assertEqual(payouts["no-token"].payout_rate, 0.5)
+
+    def test_half_payout_winning_outcome_text_is_supported_without_labels(self):
+        self._append_resolution(
+            winner="",
+            outcomes=None,
+            winning_outcome="Over: 0.5, Under: 0.5",
+        )
+        report = self.lifecycle.project_resolutions()
+        self.assertTrue(report.healthy)
+        payouts = self.lifecycle.terminal_payouts()
+        self.assertEqual(payouts["yes-token"].payout_rate, 0.5)
+        self.assertEqual(payouts["no-token"].payout_rate, 0.5)
+
+    def test_parser_upgrade_appends_correction_without_rewriting_rejection(self):
+        self._append_resolution(
+            winner="",
+            outcomes=None,
+            winning_outcome="Yes: 0.7, No: 0.3",
+        )
+        rejected = self.lifecycle.project_resolutions(worker_name="market-lifecycle-v1")
+        self.assertEqual(rejected.rejected, 1)
+        self.lifecycle.register_active_markets([{
+            "market_id": "market-1",
+            "event_id": "event-1",
+            "question": "Question?",
+            "end_date": "2026-07-13T00:00:00Z",
+            "token_ids": ["yes-token", "no-token"],
+            "outcomes": ["Yes", "No"],
+        }], observed_at=NOW)
+        corrected = self.lifecycle.project_resolutions()
+        self.assertEqual(corrected.applied, 1)
+        payouts = self.lifecycle.terminal_payouts()
+        self.assertEqual(payouts["yes-token"].payout_rate, 0.7)
+        self.assertEqual(payouts["no-token"].payout_rate, 0.3)
+        self.assertEqual(self.lifecycle.blocking_issue_count(["yes-token"]), 0)
+        conn = self.db.connect_read_only()
+        try:
+            rows = conn.execute(
+                "SELECT status,source_event_id FROM market_resolution ORDER BY created_at"
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual([row["status"] for row in rows], ["REJECTED", "APPLIED"])
+        self.assertTrue(rows[1]["source_event_id"].endswith("#market-lifecycle-v2"))
 
     def test_conflicting_resolution_is_quarantined_without_overwrite(self):
         self._append_resolution(winner="yes-token")

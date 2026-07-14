@@ -6,11 +6,15 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 import math
+import re
 import sqlite3
 from typing import Any, Mapping, Sequence
 
 from .contracts import iso_utc, stable_id, stable_json, utc_now
 from .database import TradingCoreDB
+
+
+PROJECTION_VERSION = "market-lifecycle-v2"
 
 
 class MarketIdentityConflict(RuntimeError):
@@ -86,7 +90,7 @@ class MarketLifecycleStore:
     def project_resolutions(
         self,
         *,
-        worker_name: str = "market-lifecycle-v1",
+        worker_name: str = PROJECTION_VERSION,
         limit: int = 1000,
     ) -> ResolutionProjectionReport:
         counts = {"APPLIED": 0, "DUPLICATE": 0, "CONFLICT": 0, "REJECTED": 0}
@@ -164,19 +168,36 @@ class MarketLifecycleStore:
                        FROM market_resolution r
                        JOIN market_registry_token t ON t.market_id=r.market_id
                       WHERE r.status IN ('CONFLICT','REJECTED')
-                        AND t.token_id IN ({placeholders})""",
+                        AND t.token_id IN ({placeholders})
+                        AND NOT EXISTS (
+                            SELECT 1 FROM market_terminal_payout p
+                             WHERE p.market_id=r.market_id AND p.token_id=t.token_id
+                        )""",
                 unique,
             ).fetchone()[0])
         finally:
             conn.close()
 
     def _project_resolution_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> str:
-        source_event_id = str(row["event_id"])
+        original_source_event_id = str(row["event_id"])
         existing_source = conn.execute(
             "SELECT status FROM market_resolution WHERE source_event_id=?",
-            (source_event_id,),
+            (original_source_event_id,),
         ).fetchone()
-        if existing_source is not None:
+        if existing_source is not None and str(existing_source["status"]) != "REJECTED":
+            return "DUPLICATE"
+
+        # A parser upgrade may make a previously rejected immutable source
+        # event actionable.  Preserve the rejected attempt and append one
+        # versioned projection instead of rewriting history.
+        source_event_id = (
+            f"{original_source_event_id}#{PROJECTION_VERSION}"
+            if existing_source is not None else original_source_event_id
+        )
+        if source_event_id != original_source_event_id and conn.execute(
+            "SELECT 1 FROM market_resolution WHERE source_event_id=?",
+            (source_event_id,),
+        ).fetchone() is not None:
             return "DUPLICATE"
 
         try:
@@ -192,6 +213,18 @@ class MarketLifecycleStore:
             or message.get("clob_token_ids") or ()
         ) if token)
         outcomes = tuple(str(value) for value in message.get("outcomes") or ())
+        if len(outcomes) != len(assets) or any(not label for label in outcomes):
+            registered = {
+                str(value["token_id"]): str(value["outcome_label"])
+                for value in conn.execute(
+                    """SELECT token_id,outcome_label FROM market_registry_token
+                         WHERE market_id=? ORDER BY outcome_index""",
+                    (market_id,),
+                ).fetchall()
+            }
+            registered_outcomes = tuple(registered.get(token, "") for token in assets)
+            if len(registered_outcomes) == len(assets) and all(registered_outcomes):
+                outcomes = registered_outcomes
         payout_map = self._payout_map(message, assets, outcomes)
         resolution_id = stable_id(
             "market_resolution",
@@ -232,7 +265,14 @@ class MarketLifecycleStore:
                 stable_json(payout_map or {}),
                 status,
                 conflict_with,
-                stable_json(dict(message)),
+                stable_json({
+                    **dict(message),
+                    "_projection_version": PROJECTION_VERSION,
+                    "_reprocess_of": (
+                        original_source_event_id
+                        if source_event_id != original_source_event_id else ""
+                    ),
+                }),
                 now,
             ),
         )
@@ -287,20 +327,82 @@ class MarketLifecycleStore:
                 values = None
         if values is None:
             winner = str(message.get("winning_asset_id") or "")
-            if not winner and message.get("winning_outcome") is not None and outcomes:
-                winning_label = str(message.get("winning_outcome"))
-                winner = next(
-                    (assets[index] for index, label in enumerate(outcomes) if label == winning_label),
-                    "",
-                )
-            if winner not in assets:
-                return None
-            values = [1.0 if token == winner else 0.0 for token in assets]
+            if not winner and message.get("winning_outcome") is not None:
+                winning_label = str(message.get("winning_outcome")).strip()
+                if outcomes:
+                    winner = next(
+                        (
+                            assets[index] for index, label in enumerate(outcomes)
+                            if label.strip().casefold() == winning_label.casefold()
+                        ),
+                        "",
+                    )
+                if not winner and outcomes:
+                    weighted = MarketLifecycleStore._weighted_outcome_values(
+                        winning_label, outcomes,
+                    )
+                    if weighted is not None:
+                        values = weighted
+                if values is None and not winner:
+                    values = MarketLifecycleStore._equal_split_values(
+                        winning_label, len(assets),
+                    )
+            if values is None:
+                if winner not in assets:
+                    return None
+                values = [1.0 if token == winner else 0.0 for token in assets]
         if any(not math.isfinite(value) or value < 0 or value > 1 for value in values):
             return None
         if not math.isclose(sum(values), 1.0, abs_tol=1e-9):
             return None
         return dict(zip(assets, values))
+
+    @staticmethod
+    def _weighted_outcome_values(
+        text: str,
+        outcomes: tuple[str, ...],
+    ) -> list[float] | None:
+        """Parse Polymarket's ``Outcome: 0.5, Other: 0.5`` tie form."""
+
+        if len(outcomes) != 2 or not all(label.strip() for label in outcomes):
+            return None
+        values: list[float] = []
+        for label in outcomes:
+            pattern = re.compile(
+                rf"(?:^|,\s*){re.escape(label.strip())}\s*:\s*"
+                r"([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?=\s*(?:,|$))",
+                re.IGNORECASE,
+            )
+            match = pattern.search(text.strip())
+            if match is None:
+                return None
+            try:
+                values.append(float(match.group(1)))
+            except ValueError:
+                return None
+        return values
+
+    @staticmethod
+    def _equal_split_values(text: str, outcome_count: int) -> list[float] | None:
+        """Accept an unambiguous equal split even when labels are unavailable."""
+
+        if outcome_count < 2:
+            return None
+        matches = re.findall(
+            r"(?:^|,)\s*[^,:]+\s*:\s*"
+            r"([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?=\s*(?:,|$))",
+            text.strip(),
+        )
+        if len(matches) != outcome_count:
+            return None
+        try:
+            values = [float(value) for value in matches]
+        except ValueError:
+            return None
+        expected = 1.0 / outcome_count
+        if not all(math.isclose(value, expected, abs_tol=1e-9) for value in values):
+            return None
+        return values
 
     @staticmethod
     def _upsert_market(

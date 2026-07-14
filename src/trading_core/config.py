@@ -99,7 +99,7 @@ class CoreConfig:
 
         selection = MarketSelectionPolicy()
         return {
-            "profile_schema": 5,
+            "profile_schema": 6,
             "strategy_version": self.maker_strategy_version,
             "data_quality_base": self.maker_data_quality_version,
             "require_ws": self.maker_require_ws,
@@ -131,7 +131,7 @@ class CoreConfig:
             "markout_model": "side-specific-second-observations-recent15m-v4",
             "forward_evidence_policy": "arrival-positive-only-1s-optional-evidence90-v1",
             "quote_profitability_gate": "shadow-research-live-positive-ev-lcb-v1",
-            "market_lifecycle": "canonical-resolution-payout-v1",
+            "market_lifecycle": "canonical-resolution-payout-revision-v2",
             "inventory_accounting": "maker-versioned-fill-plus-terminal-settlement-v2",
             "settlement_model": "idempotent-payout-vector-v1",
             "valuation_policy": "fail-closed-active-mid-or-confirmed-terminal-payout-v2",

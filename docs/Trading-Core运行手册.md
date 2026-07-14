@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
 > 最后更新：2026-07-12
-> 当前版本：maker-lifecycle-r24（终态 payout、幂等 Maker 结算、净 EV 下界与有界候选探索）
+> 当前版本：maker-lifecycle-r24c（终态 payout、50/50 文本终局、幂等 Maker 结算、净 EV 下界与有界候选探索）
 
 ## 安全默认值
 
