@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+import time
+from typing import Any, Callable
 
 import requests
 
@@ -28,17 +29,35 @@ class PolymarketGeoblockMonitor:
         events: EventStore,
         *,
         session: requests.Session | None = None,
-        timeout: float = 10.0,
+        timeout: float = 6.0,
+        max_attempts: int = 3,
+        retry_base_seconds: float = 1.0,
+        sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self.events = events
         self.session = session or requests.Session()
         self.timeout = max(1.0, float(timeout))
+        self.max_attempts = max(1, int(max_attempts))
+        self.retry_base_seconds = max(0.0, float(retry_base_seconds))
+        self.sleeper = sleeper
+
+    def _fetch_payload(self) -> Any:
+        last_error: requests.RequestException | None = None
+        for attempt in range(self.max_attempts):
+            try:
+                response = self.session.get(GEOBLOCK_ENDPOINT, timeout=self.timeout)
+                response.raise_for_status()
+                return response.json()
+            except requests.RequestException as exc:
+                last_error = exc
+                if attempt + 1 >= self.max_attempts:
+                    raise
+                self.sleeper(self.retry_base_seconds * (2**attempt))
+        raise last_error or RuntimeError("Polymarket geoblock request exhausted retries")
 
     def run(self) -> GeoblockStatus:
         try:
-            response = self.session.get(GEOBLOCK_ENDPOINT, timeout=self.timeout)
-            response.raise_for_status()
-            payload: Any = response.json()
+            payload = self._fetch_payload()
             if not isinstance(payload, dict) or not isinstance(payload.get("blocked"), bool):
                 raise RuntimeError("Polymarket geoblock response is malformed")
         except Exception as exc:

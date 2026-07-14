@@ -3,6 +3,8 @@ import json
 import tempfile
 import unittest
 
+import requests
+
 from trading_core.database import TradingCoreDB
 from trading_core.event_store import EventStore
 from trading_core.geoblock import PolymarketGeoblockMonitor
@@ -33,7 +35,33 @@ class _FailingSession:
         raise TimeoutError(f"egress check exceeded {timeout}")
 
 
+class _TransientSslSession:
+    def __init__(self):
+        self.calls = 0
+
+    def get(self, _url, *, timeout):
+        self.calls += 1
+        if self.calls < 3:
+            raise requests.exceptions.SSLError("transient TLS EOF")
+        return _Response({"blocked": False, "country": "VN"})
+
+
 class GeoblockTests(unittest.TestCase):
+    def test_transient_request_failures_are_retried_within_service_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "core.sqlite3")
+            db.migrate()
+            session = _TransientSslSession()
+            delays = []
+            status = PolymarketGeoblockMonitor(
+                EventStore(db),
+                session=session,
+                sleeper=delays.append,
+            ).run()
+            self.assertFalse(status.blocked)
+            self.assertEqual(session.calls, 3)
+            self.assertEqual(delays, [1.0, 2.0])
+
     def test_network_failure_immediately_overwrites_green_state_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             db = TradingCoreDB(Path(directory) / "core.sqlite3")

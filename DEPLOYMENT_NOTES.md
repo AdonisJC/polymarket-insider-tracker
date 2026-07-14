@@ -61,7 +61,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
-6. `python -m unittest discover -s src/tests` passes (187 tests)
+6. `python -m unittest discover -s src/tests` passes (188 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
 ## r23 promotion contract
@@ -86,6 +86,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - CLOB subscribes only to the bounded hot execution universe and follows atomic Token-file changes without restarting the systemd service.
 - `polymarket-trading-core-shadow.timer` must remain disabled as a redundant legacy direction worker; Maker Shadow is the only active trading-research worker.
 - `polymarket-trading-core-geoblock.timer` must publish fail-closed trading-egress eligibility every five minutes.
+- The geoblock request retries transient `requests` transport failures up to three times within the 30-second systemd deadline; malformed or blocked responses and exhausted retries remain fail-closed.
 - Stable Shadow quotes must retain queue priority; verified active risk must remain below the configured 100 USDC cap.
 - Live maker orders, active arms, and `ACK_UNKNOWN` maker orders must all be zero.
 - Maker Admission is fail-closed until at least 28 days, 500 fills, positive net PnL, positive daily-PnL lower confidence bound, and acceptable drawdown.
