@@ -246,5 +246,5 @@ curl http://localhost:8787/api/overview
 - 故障边界：当前连接 epoch 的 Token 快照、真实盘口新鲜度和双边深度同时通过才可报价；单市场异常只撤对应 YES/NO，账户/用户流/未知订单才触发全局 kill switch。
 - 性能与稳定性：WebSocket 事件使用 `0.5s / 1000 events / 500 frames` 有界微批并与 shard 水位单事务落库；REST 每分钟最多渐进补偿 6 个 Token、单请求 3 秒，不能拖住健康市场。稳定报价保留队列位置，默认每 `5s` 发起下一次检查。
 - 安全状态：Live 开关关闭，真实 Maker 订单、有效 arm、`ACK_UNKNOWN` 均为零；风险预算不超过 `100 USDC`。
-- 当前阻断：Maker Admission 尚无足够的 28 天/500 Fill 前向样本，也没有正净 PnL 与正的单侧 95% 日 PnL 置信下界；历史导入的 33 个可赎回持仓仍触发 `unlinked_positions`。
+- 当前阻断：33 个历史外部持仓已全部赎回、结算并通过账户对账，`unlinked_positions=0`；Live 仍只因 Maker Admission 尚无足够的 28 天/500 Fill 前向样本、正净 PnL 与正的单侧 95% 日 PnL 置信下界而保持关闭。
 - 直接判断：r22 修复了 WS 冷启动、重启回放、静态盘口误判 stale、REST 关键路径和前向证据双重否决；是否真正赚钱仍只能由新 evidence profile 下至少 28 天/500 Fill 的前向证据和后续 tiny-live 证明。

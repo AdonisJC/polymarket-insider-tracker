@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
 > 最后更新：2026-07-14
-> 当前版本：account-redemption-r26（r25 做市证据合同 + deposit-wallet 历史仓位赎回闭环）
+> 当前版本：account-redemption-r26g（r25 做市证据合同 + deposit-wallet 历史仓位赎回闭环 + 热库备份修复）
 
 ## 安全默认值
 
@@ -208,8 +208,8 @@ scripts/run_trading_core.sh backup-core \
 ```
 
 - `maintain-core` 每 15 分钟删除超过 120 分钟的 mid 样本和超过 24 小时的非活跃盘口状态，只处理可重建投影，不删除 `canonical_event`、订单、Fill、账本或指标。
-- `backup-core` 使用 SQLite Backup API 在线生成一致性副本，并在原子发布前执行 `quick_check`。禁止用裸 `cp`、`immutable=1` 或 `nolock` 复制/检查活跃 WAL 数据库。
-- `polymarket-trading-core-maintenance.timer` 与 `polymarket-trading-core-backup.timer` 共享 `flock`，不会相互重叠。
+- `backup-core` 使用 SQLite `VACUUM INTO` 在线生成压缩的一致性快照，并在原子发布前执行 `quick_check`。持续写入会让增量 Backup API 反复重启，因此禁止恢复旧实现，也禁止用裸 `cp`、`immutable=1` 或 `nolock` 复制/检查活跃 WAL 数据库。
+- `polymarket-trading-core-maintenance.timer` 与 `polymarket-trading-core-backup.timer` 各自使用独立的单实例 `flock`；备份不会再长期占用维护锁。异常退出留下的受控 partial 会在下次备份开始前清理。
 
 ## 验证
 
@@ -219,4 +219,4 @@ python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```
 
-当前 r25 生产合同：CLOB、Dashboard、Maker Shadow 应正常；盘口状态必须来自当前 epoch 的真实 WS 快照及后续增量，mid/成交历史必须覆盖 markout 时间窗口。REST 只允许作为不阻塞、不覆盖更新 WS 盘口且对硬覆盖缺失带退避的后台修复。Shadow 公开成交必须通过按 `(order_id, source_event_id)` 去重的原子应用更新队列、Fill 和库存；已失效的 v1 证据不得进入可信统计或准入。SQLite 必须通过运行时版本门和 `quick_check`。Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。新 evidence profile 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。
+当前 r26g 生产合同：CLOB、Dashboard、Maker Shadow 应正常；盘口状态必须来自当前 epoch 的真实 WS 快照及后续增量，mid/成交历史必须覆盖 markout 时间窗口。REST 只允许作为不阻塞、不覆盖更新 WS 盘口且对硬覆盖缺失带退避的后台修复。Shadow 公开成交必须通过按 `(order_id, source_event_id)` 去重的原子应用更新队列、Fill 和库存；已失效的 v1 证据不得进入可信统计或准入。SQLite 必须通过运行时版本门和 `quick_check`。33 个历史持仓已经完成赎回、账本结算与官方账户对账，`unlinked_positions=0`。Live 开关仍保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`；新 evidence profile 必须从零满足 Maker Admission，技术审计通过不能解释为盈利能力已经成立。

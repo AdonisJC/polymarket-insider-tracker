@@ -901,7 +901,13 @@ class TradingCoreDB:
             conn.close()
 
     def backup_to(self, destination: str | Path) -> Path:
-        """Create and validate an atomic online backup using SQLite's API."""
+        """Create and validate an atomic compact snapshot of a live database.
+
+        Incremental ``sqlite3_backup`` restarts whenever another process writes
+        to the source.  A continuously ingested market database can therefore
+        starve forever.  ``VACUUM INTO`` holds one WAL read snapshot instead,
+        so writers continue and the copy has bounded forward progress.
+        """
 
         target = Path(destination)
         if target.exists():
@@ -910,22 +916,30 @@ class TradingCoreDB:
         temporary = target.with_name(f".{target.name}.partial-{os.getpid()}")
         if temporary.exists():
             temporary.unlink()
-        source = self.connect_read_only()
-        backup = sqlite3.connect(temporary, timeout=30.0)
+        source = sqlite3.connect(
+            f"file:{self.path.resolve().as_posix()}?mode=rw",
+            uri=True,
+            timeout=30.0,
+            isolation_level=None,
+        )
+        source.execute("PRAGMA busy_timeout=30000")
+        backup: sqlite3.Connection | None = None
         try:
-            source.backup(backup, pages=4096, sleep=0.05)
-            backup.commit()
+            source.execute("VACUUM INTO ?", (str(temporary.resolve()),))
+            source.close()
+            backup = sqlite3.connect(temporary, timeout=30.0)
             result = str(backup.execute("PRAGMA quick_check").fetchone()[0])
             if result != "ok":
                 raise RuntimeError(f"backup quick_check failed: {result}")
-        except Exception:
             backup.close()
+        except Exception:
+            if backup is not None:
+                backup.close()
             source.close()
             temporary.unlink(missing_ok=True)
+            for suffix in ("-journal", "-wal", "-shm"):
+                Path(str(temporary) + suffix).unlink(missing_ok=True)
             raise
-        else:
-            backup.close()
-            source.close()
         if os.name != "nt":
             descriptor = os.open(temporary, os.O_RDONLY)
             try:

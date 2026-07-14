@@ -40,7 +40,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 | polymarket-trading-core-universe | 15 min | Refresh active token universe |
 | polymarket-trading-core-maker-admission | daily | Publish maker forward admission |
 | polymarket-trading-core-maintenance | 15 min | Prune bounded mid/state projections |
-| polymarket-trading-core-backup | daily | Validated SQLite Backup API snapshot |
+| polymarket-trading-core-backup | daily | Validated SQLite `VACUUM INTO` snapshot |
 | polymarket-smart-money-onchain-indexer | 3 min | Polygon OrderFilled indexer |
 | polymarket-smart-money-account-truth | 5 min | Account truth publisher |
 | polymarket-smart-money-log-cleanup | daily | Log cleanup |
@@ -61,7 +61,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
-6. `python -m unittest discover -s src/tests` passes (163 tests)
+6. `python -m unittest discover -s src/tests` passes (186 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
 ## r23 promotion contract
@@ -73,7 +73,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - Neutral inventory joins the real best bid/ask touch; inventory skew remains active after fills, and Shadow never treats ask-side BUY prints as evidence that a bid should cross.
 - REST hard coverage misses use an explicit five-minute Token cooldown and expose the concrete reason in logs/state.
 - `maker-as-v3 / maker-feed-v3:<evidence_profile>` starts a new admission partition; r22 evidence is retained but excluded.
-- Maintenance and backup timers are enabled and serialized with a shared flock.
+- Maintenance and backup timers are enabled with independent single-instance flocks. Backup uses `VACUUM INTO`, so continuous external writes cannot restart the copy and starve maintenance.
 - Shadow/Live isolation, POST_ONLY, inventory-backed SELL, 100 USDC total exposure, account truth, geoblock, user stream and arm gates remain unchanged.
 
 ## r22 predecessor evidence (historical)
@@ -105,6 +105,9 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - A separate durable collateral-normalization command wraps any legacy USDC.e left by a pre-adapter direct redemption. It verifies pUSD increase, USDC.e decrease and unchanged combined stablecoin value; it does not create a second PnL event.
 - External submission ambiguity is a first-class fail-closed state. A timeout between submit and acknowledgement is never treated as a safe retry.
 - Redemption is an isolated account-maintenance operation. It does not arm Maker Live, change the r25 strategy/evidence fingerprint, or relax Maker Admission.
+- Production cleanup completed on 2026-07-14: 33/33 attempts are `RECONCILED`, all 33 imported roots are `SETTLED`, official open positions and unresolved breaks are zero, USDC.e is zero, and official/on-chain pUSD cash and equity are both 28.189073 USDC. Total redemption proceeds were 15.777199 USDC; sub-cent payouts rounded to zero by the Data API are accepted only inside the existing 0.02 USDC reconciliation tolerance and are allocated deterministically by token units.
+- Release `20260714-account-redemption-r26g` at commit `1a12b80` passes 186 tests and the full system audit (`passed=true`, `live_eligible=true`). This technical eligibility is not Maker Admission and is not evidence of profitability; Live remains disarmed in Shadow.
+- Hot-database backups now use the official `VACUUM INTO` snapshot path. Incremental Backup API was retired after continuous CLOB writes repeatedly restarted a daily copy and starved maintenance. Stale partials are removed under a dedicated backup lock; the maintenance timer has its own lock and resumed successfully.
 - Dashboard listens only on `100.76.34.30:8787`; Mihomo mixed-port listens only on `127.0.0.1:7890` with `allow-lan: false`. Critical service security exposure improved from 9.0 UNSAFE to 3.8 OK.
 - Release commit `8c2a1b6` is built from Git-tracked files, verified by `SHA256SUMS`, and remains free of `.git`, private/backup trees, pytest caches, and bytecode. `PYTHONDONTWRITEBYTECODE=1` is enforced for the shared runtime.
 - Mihomo fallback selected Hanoi: 3/3 checks succeeded at 535–578 ms; Japan succeeded 1/3 and remains backup only. The official geoblock endpoint reported the Hanoi/VN egress unblocked during deployment.

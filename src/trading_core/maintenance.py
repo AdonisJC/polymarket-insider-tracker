@@ -55,6 +55,12 @@ class CoreMaintenance:
     def create_backup(self, directory: str | Path) -> dict[str, Any]:
         created_at = utc_now()
         target_dir = Path(directory)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stale_partials_removed = 0
+        for partial in target_dir.glob(".trading-core-v2-*.sqlite3.partial-*"):
+            if partial.is_file() or partial.is_symlink():
+                partial.unlink()
+                stale_partials_removed += 1
         stamp = created_at.strftime("%Y%m%dT%H%M%SZ")
         target = target_dir / f"trading-core-v2-{stamp}.sqlite3"
         self.db.backup_to(target)
@@ -75,6 +81,7 @@ class CoreMaintenance:
             "canonical_events": canonical_events,
             "maker_fills": maker_fills,
             "quick_check": verify.quick_check(),
+            "stale_partial_files_removed": stale_partials_removed,
             "sqlite_runtime": runtime_report(),
         }
         metadata = target.with_suffix(target.suffix + ".json")

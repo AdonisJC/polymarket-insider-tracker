@@ -3,6 +3,7 @@ import argparse
 from contextlib import redirect_stdout
 import io
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -37,6 +38,10 @@ class CoreMaintenanceTests(unittest.TestCase):
             root = Path(directory)
             database = root / "core.sqlite3"
             TradingCoreDB(database).migrate()
+            backup_dir = root / "backups"
+            backup_dir.mkdir()
+            stale_partial = backup_dir / ".trading-core-v2-old.sqlite3.partial-123"
+            stale_partial.write_bytes(b"incomplete")
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(
@@ -51,11 +56,12 @@ class CoreMaintenanceTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     command_backup_core(
-                        argparse.Namespace(db=str(database), directory=str(root / "backups"))
+                        argparse.Namespace(db=str(database), directory=str(backup_dir))
                     ),
                     0,
                 )
             self.assertEqual(len(list((root / "backups").glob("*.sqlite3"))), 1)
+            self.assertFalse(stale_partial.exists())
 
     def test_book_state_is_upserted_and_mid_samples_are_second_bounded(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -89,6 +95,35 @@ class CoreMaintenanceTests(unittest.TestCase):
             db.backup_to(target)
             self.assertTrue(target.exists())
             self.assertEqual(TradingCoreDB(target).quick_check(), "ok")
+
+    def test_online_backup_compacts_freelist_instead_of_copying_hot_pages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "core.sqlite3")
+            db.migrate()
+            conn = db.connect()
+            try:
+                conn.execute("CREATE TABLE backup_compaction_probe(payload TEXT NOT NULL)")
+                conn.executemany(
+                    "INSERT INTO backup_compaction_probe(payload) VALUES(?)",
+                    (("x" * 4096,) for _ in range(512)),
+                )
+                conn.commit()
+                conn.execute("DELETE FROM backup_compaction_probe")
+                conn.commit()
+                source_pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
+                self.assertGreater(int(conn.execute("PRAGMA freelist_count").fetchone()[0]), 0)
+            finally:
+                conn.close()
+
+            target = root / "backups" / "compact.sqlite3"
+            db.backup_to(target)
+            backup = sqlite3.connect(target)
+            try:
+                target_pages = int(backup.execute("PRAGMA page_count").fetchone()[0])
+            finally:
+                backup.close()
+            self.assertLess(target_pages, source_pages)
 
     def test_wal_runtime_policy_accepts_only_fixed_lines(self):
         self.assertFalse(wal_reset_safe("3.37.2"))
