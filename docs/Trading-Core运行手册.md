@@ -170,9 +170,9 @@ scripts/run_trading_core.sh backup-core \
 ## 验证
 
 ```bash
-python -m unittest discover -s src/tests -v   # 163 tests
+python -m unittest discover -s src/tests -v   # 175 tests
 python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```
 
-当前 r23 生产合同：CLOB、Dashboard、Maker Shadow 应正常；盘口状态必须来自当前 epoch 的真实 WS 快照及后续增量，mid/成交历史必须覆盖 markout 时间窗口。REST 只允许作为不阻塞、不覆盖更新 WS 盘口且对硬覆盖缺失带退避的后台修复。SQLite 必须通过运行时版本门和 `quick_check`。Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。新 evidence profile 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。
+当前 r25 生产合同：CLOB、Dashboard、Maker Shadow 应正常；盘口状态必须来自当前 epoch 的真实 WS 快照及后续增量，mid/成交历史必须覆盖 markout 时间窗口。REST 只允许作为不阻塞、不覆盖更新 WS 盘口且对硬覆盖缺失带退避的后台修复。Shadow 公开成交必须通过按 `(order_id, source_event_id)` 去重的原子应用更新队列、Fill 和库存；已失效的 v1 证据不得进入可信统计或准入。SQLite 必须通过运行时版本门和 `quick_check`。Live 开关保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`。新 evidence profile 从零积累证据；历史导入可赎回持仓仍会让 `audit` 以 `unlinked_positions` 失败，因此不得把其他健康项通过解释成 Live 已就绪。
