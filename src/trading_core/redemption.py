@@ -228,6 +228,7 @@ class DepositWalletGateway:
             request_kwargs={"timeout": 20},
             session=self.session,
             exception_retry_configuration=ExceptionRetryConfiguration(
+                errors=(requests.RequestException,),
                 retries=4, backoff_factor=0.5,
             ),
         ))

@@ -341,7 +341,9 @@ class TestMakerDurability(unittest.TestCase):
             bids=[BookLevel(price=.4, size=10)],
             asks=[BookLevel(price=.6, size=10)],
         ))
-        start = utc_now()
+        # Anchor the fixture to a whole second so the 100 ms sample cannot
+        # cross a wall-clock second boundary and make this test flaky.
+        start = utc_now().replace(microsecond=0)
         worker._remember_mid("yes", start)
         worker._remember_mid("yes", start + timedelta(milliseconds=100))
         worker._remember_mid("yes", start + timedelta(seconds=1.1))
