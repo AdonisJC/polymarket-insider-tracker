@@ -169,23 +169,29 @@ def _address_from_env(name: str) -> str:
 def _select_polygon_rpc(session: requests.Session, candidates: Iterable[str]) -> str:
     """Choose a configured Polygon endpoint by a bounded, read-only chain probe."""
 
+    unique: list[str] = []
     seen: set[str] = set()
     for raw in candidates:
         url = str(raw or "").strip()
         if not url or url in seen:
             continue
         seen.add(url)
-        try:
-            response = session.post(
-                url,
-                json={"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []},
-                timeout=8,
-            )
-            response.raise_for_status()
-            if int(str(response.json().get("result") or "0"), 16) == CHAIN_ID:
-                return url
-        except (requests.RequestException, ValueError, TypeError):
-            continue
+        unique.append(url)
+    for round_index in range(3):
+        for url in unique:
+            try:
+                response = session.post(
+                    url,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []},
+                    timeout=15,
+                )
+                response.raise_for_status()
+                if int(str(response.json().get("result") or "0"), 16) == CHAIN_ID:
+                    return url
+            except (requests.RequestException, ValueError, TypeError):
+                continue
+        if round_index < 2:
+            time.sleep(round_index + 1)
     raise RedemptionError("no configured Polygon RPC passed the chain-id health probe")
 
 
@@ -195,6 +201,7 @@ class DepositWalletGateway:
     def __init__(self, *, session: requests.Session | None = None):
         from eth_account import Account
         from web3 import Web3
+        from web3.providers.rpc.utils import ExceptionRetryConfiguration
 
         Account.enable_unaudited_hdwallet_features()
         mnemonic = os.getenv("POLYMARKET_WALLET_MNEMONIC", "").strip()
@@ -216,7 +223,14 @@ class DepositWalletGateway:
             os.getenv("POLYMARKET_ONCHAIN_RPC_URL", ""),
             "https://polygon-bor-rpc.publicnode.com",
         ))
-        self.w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 20}))
+        self.w3 = Web3(Web3.HTTPProvider(
+            rpc_url,
+            request_kwargs={"timeout": 20},
+            session=self.session,
+            exception_retry_configuration=ExceptionRetryConfiguration(
+                retries=4, backoff_factor=0.5,
+            ),
+        ))
         self.pusd = self.w3.eth.contract(address=PUSD, abi=ERC20_ABI)
         self.usdce = self.w3.eth.contract(address=USDCE, abi=ERC20_ABI)
         self.ctf = self.w3.eth.contract(address=CTF, abi=CTF_ABI)
@@ -245,9 +259,18 @@ class DepositWalletGateway:
             from py_builder_relayer_client.client import RelayClient
         except ImportError as exc:
             raise RedemptionError("py-builder-relayer-client 0.0.2 is required") from exc
-        derived = RelayClient(
+        client = RelayClient(
             self.relayer_url, CHAIN_ID, "0x" + self.account.key.hex(), None, rpc_url=rpc_url,
-        ).get_expected_deposit_wallet()
+        )
+        derived = ""
+        for attempt in range(3):
+            try:
+                derived = client.get_expected_deposit_wallet()
+                break
+            except requests.RequestException:
+                if attempt == 2:
+                    raise
+                time.sleep(attempt + 1)
         if derived.lower() != self.wallet.lower():
             raise RedemptionError("configured funder is not the owner's deposit wallet")
         if not self.w3.eth.get_code(self.wallet):

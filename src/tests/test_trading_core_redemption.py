@@ -220,6 +220,30 @@ class ExternalRedemptionTests(unittest.TestCase):
         self.assertEqual(selected, "https://healthy.invalid")
         self.assertEqual(session.urls, ["https://slow.invalid", "https://healthy.invalid"])
 
+    def test_rpc_selection_retries_a_transiently_unhealthy_endpoint(self):
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"result": "0x89"}
+
+        class Session:
+            calls = 0
+
+            def post(self, url, **kwargs):
+                self.calls += 1
+                if self.calls < 3:
+                    raise requests.Timeout("transient")
+                return Response()
+
+        session = Session()
+        with patch("trading_core.redemption.time.sleep") as sleep:
+            selected = _select_polygon_rpc(session, ("https://flaky.invalid",))
+        self.assertEqual(selected, "https://flaky.invalid")
+        self.assertEqual(session.calls, 3)
+        self.assertEqual(sleep.call_count, 2)
+
     def test_winner_then_zero_value_positions_close_ledger_and_ignore_api_lag(self):
         with tempfile.TemporaryDirectory() as directory:
             db = self.make_db(directory)

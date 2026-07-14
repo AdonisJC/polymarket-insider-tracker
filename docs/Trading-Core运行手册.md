@@ -77,7 +77,7 @@ scripts/run_trading_core.sh normalize-account-collateral \
 
 该操作不改变总稳定币价值，也不重复记 PnL；它只把 cash 的链上载体从旧 USDC.e 归一为 CLOB V2 使用、官方账户快照识别的 pUSD。attempt/event 同样 append-only，pending 可恢复，提交歧义禁止重试。
 
-网关会优先复用系统 `POLYGON_RPC_URL`，并以只读 `eth_chainId` 健康探测确认 Polygon 主网；若不可用才回退到专用 RPC 或公共默认端点。RPC 探测失败只会阻止计划生成，不会创建 attempt 或提交 relayer 交易。
+网关会优先复用系统 `POLYGON_RPC_URL`，并以只读 `eth_chainId` 健康探测确认 Polygon 主网；若不可用才回退到专用 RPC 或公共默认端点。健康选择最多三轮短退避，后续只读 RPC 也使用有限重试。RPC 仍不可用时只会阻止计划生成，不会创建 attempt 或提交 relayer 交易。
 
 ## 抵押品资金流
 
