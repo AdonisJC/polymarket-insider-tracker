@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from trading_core.database import TradingCoreDB
 from trading_core.cli import command_backup_core, command_maintain_core
@@ -54,12 +55,17 @@ class CoreMaintenanceTests(unittest.TestCase):
                     ),
                     0,
                 )
-                self.assertEqual(
-                    command_backup_core(
-                        argparse.Namespace(db=str(database), directory=str(backup_dir))
-                    ),
-                    0,
-                )
+                with patch.object(
+                    TradingCoreDB,
+                    "quick_check",
+                    side_effect=AssertionError("backup report must reuse validated result"),
+                ):
+                    self.assertEqual(
+                        command_backup_core(
+                            argparse.Namespace(db=str(database), directory=str(backup_dir))
+                        ),
+                        0,
+                    )
             self.assertEqual(len(list((root / "backups").glob("*.sqlite3"))), 1)
             self.assertFalse(stale_partial.exists())
 

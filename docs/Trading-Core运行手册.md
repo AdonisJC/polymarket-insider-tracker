@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
 > 最后更新：2026-07-14
-> 当前版本：account-redemption-r26g（r25 做市证据合同 + deposit-wallet 历史仓位赎回闭环 + 热库备份修复）
+> 当前版本：account-redemption-r26i（r25 做市证据合同 + deposit-wallet 历史仓位赎回闭环 + 热库备份修复）
 
 ## 安全默认值
 
@@ -219,4 +219,4 @@ python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```
 
-当前 r26g 生产合同：CLOB、Dashboard、Maker Shadow 应正常；盘口状态必须来自当前 epoch 的真实 WS 快照及后续增量，mid/成交历史必须覆盖 markout 时间窗口。REST 只允许作为不阻塞、不覆盖更新 WS 盘口且对硬覆盖缺失带退避的后台修复。Shadow 公开成交必须通过按 `(order_id, source_event_id)` 去重的原子应用更新队列、Fill 和库存；已失效的 v1 证据不得进入可信统计或准入。SQLite 必须通过运行时版本门和 `quick_check`。33 个历史持仓已经完成赎回、账本结算与官方账户对账，`unlinked_positions=0`。Live 开关仍保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`；新 evidence profile 必须从零满足 Maker Admission，技术审计通过不能解释为盈利能力已经成立。
+当前 r26i 生产合同：CLOB、Dashboard、Maker Shadow 应正常；盘口状态必须来自当前 epoch 的真实 WS 快照及后续增量，mid/成交历史必须覆盖 markout 时间窗口。REST 只允许作为不阻塞、不覆盖更新 WS 盘口且对硬覆盖缺失带退避的后台修复。Shadow 公开成交必须通过按 `(order_id, source_event_id)` 去重的原子应用更新队列、Fill 和库存；已失效的 v1 证据不得进入可信统计或准入。SQLite 必须通过运行时版本门和 `quick_check`。33 个历史持仓已经完成赎回、账本结算与官方账户对账，`unlinked_positions=0`。Live 开关仍保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`；新 evidence profile 必须从零满足 Maker Admission，技术审计通过不能解释为盈利能力已经成立。

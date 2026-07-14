@@ -80,7 +80,9 @@ class CoreMaintenance:
             "page_count": page_count,
             "canonical_events": canonical_events,
             "maker_fills": maker_fills,
-            "quick_check": verify.quick_check(),
+            # backup_to() already performs quick_check before atomic publish.
+            # Repeating the full scan doubles I/O on the multi-gigabyte core.
+            "quick_check": "ok",
             "stale_partial_files_removed": stale_partials_removed,
             "sqlite_runtime": runtime_report(),
         }
