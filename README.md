@@ -120,7 +120,7 @@ python -m trading_core.dashboard_api
 
 `maker-lifecycle-r24` 在 r23 状态平面上补齐市场终态：CLOB `MARKET_RESOLVED` 被确定性投影为 payout vector，既支持显式 vector，也支持真实消息中的 `winning_outcome="Over: 0.5, Under: 0.5"` 等额拆分格式。解析器升级只追加版本化修正，不覆盖旧 REJECTED 审计记录。Shadow 库存幂等结算，Live 将经济结算与真实赎回现金严格分离。综合经济分只做排序/研究，Live BUY 还要求按同方向成交、队列、60 秒 markout、退出价差和样本误差得到的净 EV 单侧下界为正。候选订阅保留有界轮换探索，避免固定 Top 40 形成机会盲区。新结算与盈利门进入 evidence profile 指纹，旧 r23 指标不能混入新准入。当前结论仍是“可投产运行 Shadow”，不是“已证明可投真实资金 Live”。
 
-`maker-fill-atomic-r25` 将每个公开成交对每张 Shadow 订单的队列扣减、零 Fill 观察、真实 Fill 和库存投影合并为一个按 `(order_id, source_event_id)` 去重的 SQLite 事务。进程或周期重放不能再次扣队列，也不能把“刚好吃完 queue_ahead”的成交伪造成 Fill。旧 `trade-through-queue-v1` 证据统一标为不可信，保留原始行但不进入新指纹准入；新证据从 `trade-through-queue-v2-atomic-application` 重新积累。
+`maker-fill-atomic-r25` 将每个公开成交对每张 Shadow 订单的队列扣减、零 Fill 观察、真实 Fill 和库存投影合并为一个按 `(order_id, source_event_id)` 去重的 SQLite 事务。进程或周期重放不能再次扣队列，也不能把“刚好吃完 queue_ahead”的成交伪造成 Fill。旧 `trade-through-queue-v1` 证据统一写入不可变 `maker_evidence_invalidation`，保留原始行但不进入新指纹准入、库存保护或终局结算；新证据从 `trade-through-queue-v2-atomic-application` 重新积累。
 
 Live arm 只是一把短时操作钥匙，不会绕过准入门。首次 Live 之前还必须启动 `maker-user-stream`，并显式设置 `POLYMARKET_CORE_MAKER_LIVE_READY=1`：
 

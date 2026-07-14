@@ -602,12 +602,30 @@ MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX IF NOT EXISTS idx_shadow_trade_application_event
         ON maker_shadow_trade_application(source_event_id,order_id);
+    CREATE TABLE IF NOT EXISTS maker_evidence_invalidation (
+        invalidation_id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+        strategy_version TEXT NOT NULL,
+        data_quality_version TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        invalidated_at TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        UNIQUE(mode,strategy_version,data_quality_version,reason)
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_evidence_invalidation_version
+        ON maker_evidence_invalidation(mode,strategy_version,data_quality_version);
     CREATE TRIGGER IF NOT EXISTS trg_shadow_trade_application_no_update
     BEFORE UPDATE ON maker_shadow_trade_application
     BEGIN SELECT RAISE(ABORT, 'shadow trade applications are immutable'); END;
     CREATE TRIGGER IF NOT EXISTS trg_shadow_trade_application_no_delete
     BEFORE DELETE ON maker_shadow_trade_application
     BEGIN SELECT RAISE(ABORT, 'shadow trade applications are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_evidence_invalidation_no_update
+    BEFORE UPDATE ON maker_evidence_invalidation
+    BEGIN SELECT RAISE(ABORT, 'maker evidence invalidations are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_evidence_invalidation_no_delete
+    BEFORE DELETE ON maker_evidence_invalidation
+    BEGIN SELECT RAISE(ABORT, 'maker evidence invalidations are immutable'); END;
     """,
 )
 

@@ -144,6 +144,10 @@ class MarketMakerWorker:
 
     def _project_market_lifecycle(self, now: datetime) -> tuple[list[dict[str, Any]], bool]:
         try:
+            invalidated_versions = (
+                self.store.invalidate_legacy_shadow_fill_evidence(now=now)
+                if self.config.mode is ExecutionMode.SHADOW else 0
+            )
             report = self.lifecycle.project_resolutions()
             inventory_tokens = self.store.open_inventory_tokens(self.config.mode)
             monitored_tokens = set(inventory_tokens)
@@ -160,6 +164,12 @@ class MarketMakerWorker:
             LOGGER.exception("market lifecycle projection failed")
             return [{"reason": "market lifecycle projection failed", "error": str(exc)}], True
         details: list[dict[str, Any]] = []
+        if invalidated_versions:
+            details.append({
+                "reason": "legacy shadow fill evidence invalidated",
+                "invalidated_versions": invalidated_versions,
+                "fill_model": "trade-through-queue-v1",
+            })
         if report.scanned:
             details.append({
                 "reason": "market lifecycle events projected",
@@ -194,16 +204,7 @@ class MarketMakerWorker:
             if not subscribed_tokens:
                 return []
         now = utc_now()
-        conn = self.db.connect()
-        try:
-            inventory_tokens = {
-                str(row[0]) for row in conn.execute(
-                    "SELECT token_id FROM maker_inventory WHERE mode=? AND ABS(shares)>1e-9",
-                    (self.config.mode.value,),
-                )
-            }
-        finally:
-            conn.close()
+        inventory_tokens = set(self.store.open_inventory_tokens(self.config.mode))
         candidates: list[TargetMarket] = []
         for row in payload.get("markets", []):
             tokens = tuple(str(v) for v in row.get("token_ids", []) if v)

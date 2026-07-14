@@ -444,6 +444,10 @@ def command_maker_reconcile_lifecycle(args: argparse.Namespace) -> int:
     db = _database(args.db)
     lifecycle = MarketLifecycleStore(db)
     store = MakerStore(db)
+    invalidated_versions = (
+        store.invalidate_legacy_shadow_fill_evidence()
+        if config.mode is ExecutionMode.SHADOW else 0
+    )
     totals = {"scanned": 0, "applied": 0, "duplicate": 0, "conflict": 0, "rejected": 0}
     while True:
         report = lifecycle.project_resolutions(limit=args.batch_size)
@@ -476,6 +480,7 @@ def command_maker_reconcile_lifecycle(args: argparse.Namespace) -> int:
     result = {
         "mode": config.mode.value,
         "resolution_projection": totals,
+        "invalidated_legacy_evidence_versions": invalidated_versions,
         "settlements": settlements,
         "remaining_inventory_tokens": remaining_tokens,
         "blocking_resolution_issues": blocking_issues,

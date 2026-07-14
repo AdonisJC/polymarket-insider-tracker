@@ -919,6 +919,10 @@ class TestMakerDurability(unittest.TestCase):
             lifetime = store.lifetime_metrics(ExecutionMode.SHADOW, {"yes": 0.4})
             self.assertFalse(lifetime["trusted_for_admission"])
             self.assertEqual(lifetime["untrusted_fill_count"], 1)
+            self.assertEqual(store.open_inventory_tokens(ExecutionMode.SHADOW), ["yes"])
+            self.assertEqual(store.invalidate_legacy_shadow_fill_evidence(now=now), 1)
+            self.assertEqual(store.invalidate_legacy_shadow_fill_evidence(now=now), 0)
+            self.assertEqual(store.open_inventory_tokens(ExecutionMode.SHADOW), [])
 
     def test_round_trip_realizes_spread(self):
         with tempfile.TemporaryDirectory() as directory:

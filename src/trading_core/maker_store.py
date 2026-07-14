@@ -373,17 +373,72 @@ class MakerStore:
         conn = self.db.connect_read_only()
         try:
             rows = conn.execute(
-                """SELECT token_id FROM maker_inventory
-                     WHERE mode=? AND ABS(shares)>1e-9
+                """SELECT legacy.token_id FROM maker_inventory legacy
+                     WHERE legacy.mode=? AND ABS(legacy.shares)>1e-9
+                       AND NOT EXISTS (
+                           SELECT 1 FROM maker_inventory_versioned versioned
+                            WHERE versioned.mode=legacy.mode
+                              AND versioned.token_id=legacy.token_id
+                       )
                      UNION
-                   SELECT token_id FROM maker_inventory_versioned
-                     WHERE mode=? AND ABS(shares)>1e-9
+                   SELECT versioned.token_id FROM maker_inventory_versioned versioned
+                     WHERE versioned.mode=? AND ABS(versioned.shares)>1e-9
+                       AND NOT EXISTS (
+                           SELECT 1 FROM maker_evidence_invalidation invalidation
+                            WHERE invalidation.mode=versioned.mode
+                              AND invalidation.strategy_version=versioned.strategy_version
+                              AND invalidation.data_quality_version=versioned.data_quality_version
+                       )
                      ORDER BY token_id""",
                 (mode.value, mode.value),
             ).fetchall()
             return [str(row["token_id"]) for row in rows]
         finally:
             conn.close()
+
+    def invalidate_legacy_shadow_fill_evidence(
+        self,
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        """Quarantine every evidence lineage produced by the non-atomic v1 model."""
+
+        now = now or utc_now()
+        reason = "trade-through-queue-v1 queue replay was non-atomic"
+        invalidated_at = iso_utc(now)
+        inserted = 0
+        with self.db.transaction() as conn:
+            versions = conn.execute(
+                """SELECT DISTINCT strategy_version,data_quality_version
+                     FROM maker_fill
+                    WHERE mode='shadow' AND metadata_json LIKE
+                    '%\"model\":\"trade-through-queue-v1\"%'"""
+            ).fetchall()
+            for row in versions:
+                strategy_version = str(row["strategy_version"])
+                data_quality_version = str(row["data_quality_version"])
+                invalidation_id = stable_id("maker_evidence_invalidation", {
+                    "mode": "shadow",
+                    "strategy_version": strategy_version,
+                    "data_quality_version": data_quality_version,
+                    "reason": reason,
+                })
+                inserted += conn.execute(
+                    """INSERT OR IGNORE INTO maker_evidence_invalidation(
+                           invalidation_id,mode,strategy_version,data_quality_version,
+                           reason,invalidated_at,metadata_json
+                       ) VALUES(?,?,?,?,?,?,?)""",
+                    (
+                        invalidation_id,
+                        "shadow",
+                        strategy_version,
+                        data_quality_version,
+                        reason,
+                        invalidated_at,
+                        stable_json({"invalidated_fill_model": "trade-through-queue-v1"}),
+                    ),
+                ).rowcount
+        return inserted
 
     def settle_shadow_inventory(
         self,
