@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 import json
 import math
 import os
@@ -18,6 +18,7 @@ from .contracts import ExecutionMode, PositionStatus, iso_utc, stable_id, stable
 from .database import TradingCoreDB
 from .lifecycle import PositionLifecycleService
 from .polymarket_api import PolymarketDataAPI
+from .process_lock import ProcessLockError, exclusive_process_lock
 
 
 CHAIN_ID = 137
@@ -89,36 +90,11 @@ class RedemptionPending(RedemptionError):
 @contextmanager
 def _exclusive_execution_lock(path: Path):
     """Prevent overlapping balance-delta accounting across operator processes."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as handle:
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise RedemptionError("another account redemption process is active") from exc
-        try:
+    try:
+        with exclusive_process_lock(path, blocking=False):
             yield
-        finally:
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except ProcessLockError as exc:
+        raise RedemptionError("another account redemption process is active") from exc
 
 
 @dataclass(frozen=True, slots=True)

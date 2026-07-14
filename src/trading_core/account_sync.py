@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from .accounting import AccountingLedger
@@ -11,6 +12,7 @@ from .contracts import CanonicalEvent, ContractError, iso_utc, stable_id, stable
 from .event_store import EventStore
 from .lifecycle import PositionLifecycleService
 from .polymarket_api import PolymarketDataAPI
+from .process_lock import exclusive_process_lock
 
 
 def _time(value: Any, fallback: datetime) -> datetime:
@@ -46,6 +48,11 @@ class OfficialAccountSync:
         self.lifecycle = PositionLifecycleService(events.db)
 
     def run(self, address: str, *, observed_at: datetime | None = None) -> Mapping[str, Any]:
+        lock_path = Path(str(self.events.db.path) + ".account-sync.lock")
+        with exclusive_process_lock(lock_path):
+            return self._run_locked(address, observed_at=observed_at)
+
+    def _run_locked(self, address: str, *, observed_at: datetime | None = None) -> Mapping[str, Any]:
         observed_at = observed_at or utc_now()
         activity = self.api.activity(address)
         positions = self.api.positions(address)

@@ -1,6 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 
 from trading_core.account_sync import OfficialAccountSync
@@ -45,6 +48,48 @@ class API:
 
 
 class TradingCoreAccountSyncTests(unittest.TestCase):
+    def test_overlapping_syncs_are_serialized_before_fetching_coverage(self):
+        class ConcurrentAPI:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.active = 0
+                self.max_active = 0
+
+            def activity(self, address):
+                with self.lock:
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+                time.sleep(0.1)
+                with self.lock:
+                    self.active -= 1
+                return page([])
+
+            def positions(self, address):
+                return page([])
+
+            def closed_positions(self, address):
+                return page([])
+
+            def accounting_snapshot(self, address):
+                return {"positions.csv": [], "equity.csv": [{"cash": "0", "equity": "0"}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "core.sqlite3")
+            db.migrate()
+            api = ConcurrentAPI()
+            ledger = AccountingLedger(db)
+
+            def sync(index):
+                return OfficialAccountSync(api, EventStore(db), ledger).run(
+                    "0x" + f"{index + 1:040x}"
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(sync, range(2)))
+
+            self.assertEqual(api.max_active, 1)
+            self.assertEqual([result["reconciliation_status"] for result in results], ["OK", "OK"])
+
     def test_official_sync_quarantines_unlinked_redeemable_position(self):
         with tempfile.TemporaryDirectory() as directory:
             db = TradingCoreDB(Path(directory) / "core.sqlite3")

@@ -61,7 +61,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
-6. `python -m unittest discover -s src/tests` passes (186 tests)
+6. `python -m unittest discover -s src/tests` passes (187 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
 ## r23 promotion contract
@@ -109,6 +109,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - Release `20260714-account-redemption-r26g` at commit `1a12b80` passes 186 tests and the full system audit (`passed=true`, `live_eligible=true`). This technical eligibility is not Maker Admission and is not evidence of profitability; Live remains disarmed in Shadow.
 - Hot-database backups now use the official `VACUUM INTO` snapshot path. Incremental Backup API was retired after continuous CLOB writes repeatedly restarted a daily copy and starved maintenance. Stale partials are removed under a dedicated backup lock; the maintenance timer has its own lock and resumed successfully.
 - r26i removes the duplicate report-layer `quick_check`; `backup_to()` remains the single mandatory validation before atomic publish. A live hot-database canary produced an 8,753,135,616-byte backup with 2,136,996 pages, 3,467,805 canonical events and 57 maker fills while maintenance completed concurrently.
+- Account truth synchronization uses a database-specific cross-process lock. Timer, manual and operator-triggered syncs cannot overlap and publish out-of-order coverage watermarks.
 - Dashboard listens only on `100.76.34.30:8787`; Mihomo mixed-port listens only on `127.0.0.1:7890` with `allow-lan: false`. Critical service security exposure improved from 9.0 UNSAFE to 3.8 OK.
 - Release commit `8c2a1b6` is built from Git-tracked files, verified by `SHA256SUMS`, and remains free of `.git`, private/backup trees, pytest caches, and bytecode. `PYTHONDONTWRITEBYTECODE=1` is enforced for the shared runtime.
 - Mihomo fallback selected Hanoi: 3/3 checks succeeded at 535–578 ms; Japan succeeded 1/3 and remains backup only. The official geoblock endpoint reported the Hanoi/VN egress unblocked during deployment.
