@@ -111,6 +111,11 @@ class TradingCoreAccountSyncTests(unittest.TestCase):
                 status = conn.execute("SELECT status FROM root_position").fetchone()[0]
                 self.assertEqual(status, "REDEEMABLE")
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM reconciliation_break").fetchone()[0], 1)
+                watermarks = conn.execute(
+                    "SELECT stream,covered_until FROM source_watermark WHERE source='polymarket_data_api'"
+                ).fetchall()
+                self.assertEqual(len(watermarks), 3)
+                self.assertEqual({row["covered_until"] for row in watermarks}, {NOW.isoformat().replace("+00:00", "Z")})
             finally:
                 conn.close()
             audit = SystemAuditor(db).run()

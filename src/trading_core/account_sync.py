@@ -71,7 +71,11 @@ class OfficialAccountSync:
         ):
             event_times = [event.event_time for event in all_events if event.source == source]
             covered_from = min(event_times, default=observed_at)
-            covered_until = max(event_times, default=observed_at)
+            # These endpoints are complete account snapshots as observed now,
+            # not event-time streams ending at the newest mutable row.  Using
+            # a position endDate as the upper watermark makes a later complete
+            # page appear to regress whenever the returned history changes.
+            covered_until = observed_at
             self.events.record_watermark(
                 source="polymarket_data_api",
                 stream=source,
