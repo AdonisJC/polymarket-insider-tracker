@@ -22,6 +22,8 @@ from trading_core.lifecycle import PositionLifecycleService
 from trading_core.polymarket_api import PageCoverage
 from trading_core.redemption import (
     CONFIRMATION,
+    COLLATERAL_CONFIRMATION,
+    CollateralNormalizationService,
     ExternalRedemptionService,
     RedemptionError,
     RedemptionPending,
@@ -92,6 +94,47 @@ class Gateway:
             self.units[item.token_id] = 0
             self.pusd += self.payouts[item.token_id]
         return "0x" + "a" * 64
+
+
+class NormalizeGateway:
+    owner = OWNER
+    wallet = WALLET
+
+    def __init__(self, *, pending_once=False):
+        self.pusd = 10.0
+        self.usdce = 5.25
+        self.units = 5_250_000
+        self.pending_once = pending_once
+        self.submit_calls = 0
+
+    def collateral_balances(self):
+        return self.pusd, self.usdce
+
+    def usdce_balance_units(self):
+        return self.units
+
+    def build_wrap_call(self, amount_units):
+        assert amount_units == self.units
+        return TARGET, "0xwrap"
+
+    def prepare_calls(self, calls):
+        return {
+            "from": OWNER,
+            "depositWalletParams": {"deadline": str(int(time.time()) + 600)},
+        }
+
+    def submit(self, request):
+        self.submit_calls += 1
+        return "normalization-transaction-id"
+
+    def wait_confirmed(self, transaction_id):
+        if self.pending_once:
+            self.pending_once = False
+            raise RedemptionPending("still pending")
+        self.pusd += self.usdce
+        self.usdce = 0.0
+        self.units = 0
+        return "0x" + "b" * 64
 
 
 def official_row(token, condition, value):
@@ -286,6 +329,49 @@ class ExternalRedemptionTests(unittest.TestCase):
                 )
             finally:
                 conn.close()
+
+    def test_collateral_normalization_is_gated_durable_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = self.make_db(directory)
+            gateway = NormalizeGateway()
+            service = CollateralNormalizationService(db, gateway=gateway)
+            self.assertTrue(service.report()["normalization_required"])
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(RedemptionError, "not enabled"):
+                    service.execute(confirmation=COLLATERAL_CONFIRMATION)
+            with patch.dict(
+                os.environ, {"POLYMARKET_COLLATERAL_NORMALIZATION_ENABLED": "1"}
+            ):
+                result = service.execute(confirmation=COLLATERAL_CONFIRMATION)
+                again = service.execute(confirmation=COLLATERAL_CONFIRMATION)
+            self.assertEqual(result["status"], "RECONCILED")
+            self.assertEqual(result["amount_usdc"], 5.25)
+            self.assertEqual(result["pusd_after_usdc"], 15.25)
+            self.assertEqual(result["usdce_after_usdc"], 0.0)
+            self.assertTrue(again["idempotent"])
+            self.assertEqual(gateway.submit_calls, 1)
+            conn = db.connect_read_only()
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM account_maintenance_event").fetchone()[0],
+                    5,
+                )
+            finally:
+                conn.close()
+
+    def test_collateral_normalization_resumes_a_pending_transaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = self.make_db(directory)
+            gateway = NormalizeGateway(pending_once=True)
+            service = CollateralNormalizationService(db, gateway=gateway)
+            with patch.dict(
+                os.environ, {"POLYMARKET_COLLATERAL_NORMALIZATION_ENABLED": "1"}
+            ):
+                with self.assertRaises(RedemptionPending):
+                    service.execute(confirmation=COLLATERAL_CONFIRMATION)
+                result = service.execute(confirmation=COLLATERAL_CONFIRMATION)
+            self.assertEqual(result["status"], "RECONCILED")
+            self.assertEqual(gateway.submit_calls, 1)
 
 
 if __name__ == "__main__":

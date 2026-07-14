@@ -537,6 +537,21 @@ def command_redeem_account_positions(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_normalize_account_collateral(args: argparse.Namespace) -> int:
+    """Plan or explicitly wrap legacy USDC.e into current pUSD collateral."""
+
+    from .redemption import CollateralNormalizationService
+
+    service = CollateralNormalizationService(_database(args.db))
+    result = (
+        service.execute(confirmation=args.confirm or "")
+        if args.execute
+        else service.report()
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Evidence-gated Polymarket trading core")
     result.add_argument("--db", help="override POLYMARKET_CORE_DB")
@@ -684,6 +699,13 @@ def parser() -> argparse.ArgumentParser:
     redemption.add_argument("--max-conditions", type=int, default=1)
     redemption.add_argument("--confirm")
     redemption.set_defaults(func=command_redeem_account_positions)
+    normalize = subcommands.add_parser(
+        "normalize-account-collateral",
+        help="plan or explicitly wrap legacy USDC.e into current pUSD collateral",
+    )
+    normalize.add_argument("--execute", action="store_true")
+    normalize.add_argument("--confirm")
+    normalize.set_defaults(func=command_normalize_account_collateral)
     return result
 
 

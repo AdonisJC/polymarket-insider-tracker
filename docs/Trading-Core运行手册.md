@@ -64,6 +64,19 @@ scripts/run_trading_core.sh redeem-account-positions \
 
 正价值仓位应先单独执行并重新同步账户事实；确认现金增量、账本和官方 positions 一致后，才能继续零价值残仓。环境门仅用于当次命令，不应写入持久环境文件。
 
+V2 赎回目标不是旧 CTF/NegRisk 合约本身，而是当前官方 `CtfCollateralAdapter` / `NegRiskCtfCollateralAdapter`。adapter 会在一个原子调用里烧毁历史 Token、领取 USDC.e 并返回 pUSD。若历史直接赎回已经留下 USDC.e，先只读检查，再用独立状态机包装为 pUSD：
+
+```bash
+scripts/run_trading_core.sh normalize-account-collateral
+
+POLYMARKET_COLLATERAL_NORMALIZATION_ENABLED=1 \
+scripts/run_trading_core.sh normalize-account-collateral \
+  --execute \
+  --confirm 'WRAP USDC.E TO PUSD'
+```
+
+该操作不改变总稳定币价值，也不重复记 PnL；它只把 cash 的链上载体从旧 USDC.e 归一为 CLOB V2 使用、官方账户快照识别的 pUSD。attempt/event 同样 append-only，pending 可恢复，提交歧义禁止重试。
+
 网关会优先复用系统 `POLYGON_RPC_URL`，并以只读 `eth_chainId` 健康探测确认 Polygon 主网；若不可用才回退到专用 RPC 或公共默认端点。RPC 探测失败只会阻止计划生成，不会创建 attempt 或提交 relayer 交易。
 
 ## 抵押品资金流

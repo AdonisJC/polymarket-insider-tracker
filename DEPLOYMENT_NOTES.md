@@ -101,7 +101,8 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 ## r26 account-redemption closure
 
 - The 33 historical blockers are resolved-position inventory held by the signature-type-3 deposit wallet contract, not by the signer EOA. Direct EOA CTF redemption is therefore not a valid execution path.
-- r26 adds a dry-run-first official-relayer deposit-wallet redemption command, one durable attempt per condition, append-only transitions, exact on-chain token balances, preflight simulation, receipt verification, collateral-delta reconciliation, lifecycle settlement and immutable double-entry postings.
+- r26 adds a dry-run-first official-relayer deposit-wallet redemption command, one durable attempt per condition, append-only transitions, exact on-chain token balances, preflight simulation, receipt verification, collateral-delta reconciliation, lifecycle settlement and immutable double-entry postings. CLOB V2 redemptions route through the official standard/NegRisk collateral adapters so released USDC.e is atomically wrapped to pUSD.
+- A separate durable collateral-normalization command wraps any legacy USDC.e left by a pre-adapter direct redemption. It verifies pUSD increase, USDC.e decrease and unchanged combined stablecoin value; it does not create a second PnL event.
 - External submission ambiguity is a first-class fail-closed state. A timeout between submit and acknowledgement is never treated as a safe retry.
 - Redemption is an isolated account-maintenance operation. It does not arm Maker Live, change the r25 strategy/evidence fingerprint, or relax Maker Admission.
 - Dashboard listens only on `100.76.34.30:8787`; Mihomo mixed-port listens only on `127.0.0.1:7890` with `allow-lan: false`. Critical service security exposure improved from 9.0 UNSAFE to 3.8 OK.

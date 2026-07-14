@@ -24,9 +24,13 @@ CHAIN_ID = 137
 PUSD = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 USDCE = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 CTF = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
-NEG_RISK_ADAPTER = "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
+CTF_COLLATERAL_ADAPTER = "0xAdA100Db00Ca00073811820692005400218FcE1f"
+NEG_RISK_COLLATERAL_ADAPTER = "0xadA2005600Dec949baf300f4C6120000bDB6eAab"
+COLLATERAL_ONRAMP = "0x93070a847efEf7F70739046A929D47a521F5B8ee"
 ZERO_PARENT = b"\x00" * 32
 CONFIRMATION = "REDEEM RESOLVED POSITIONS"
+COLLATERAL_CONFIRMATION = "WRAP USDC.E TO PUSD"
+COLLATERAL_OPERATION = "WRAP_USDCE_TO_PUSD"
 
 ERC20_ABI = [{
     "inputs": [{"name": "account", "type": "address"}],
@@ -63,12 +67,14 @@ CTF_ABI = [
         "stateMutability": "pure", "type": "function",
     },
 ]
-NEG_RISK_ABI = [{
+COLLATERAL_ADAPTER_ABI = [CTF_ABI[1]]
+ONRAMP_ABI = [{
     "inputs": [
-        {"name": "_conditionId", "type": "bytes32"},
-        {"name": "_amounts", "type": "uint256[]"},
+        {"name": "_asset", "type": "address"},
+        {"name": "_to", "type": "address"},
+        {"name": "_amount", "type": "uint256"},
     ],
-    "name": "redeemPositions", "outputs": [], "stateMutability": "nonpayable", "type": "function",
+    "name": "wrap", "outputs": [], "stateMutability": "nonpayable", "type": "function",
 }]
 
 
@@ -214,7 +220,17 @@ class DepositWalletGateway:
         self.pusd = self.w3.eth.contract(address=PUSD, abi=ERC20_ABI)
         self.usdce = self.w3.eth.contract(address=USDCE, abi=ERC20_ABI)
         self.ctf = self.w3.eth.contract(address=CTF, abi=CTF_ABI)
-        self.neg_risk = self.w3.eth.contract(address=NEG_RISK_ADAPTER, abi=NEG_RISK_ABI)
+        self.ctf_adapter = self.w3.eth.contract(
+            address=Web3.to_checksum_address(CTF_COLLATERAL_ADAPTER),
+            abi=COLLATERAL_ADAPTER_ABI,
+        )
+        self.neg_risk_adapter = self.w3.eth.contract(
+            address=Web3.to_checksum_address(NEG_RISK_COLLATERAL_ADAPTER),
+            abi=COLLATERAL_ADAPTER_ABI,
+        )
+        self.onramp = self.w3.eth.contract(
+            address=Web3.to_checksum_address(COLLATERAL_ONRAMP), abi=ONRAMP_ABI,
+        )
         self._verify_wallet_identity(rpc_url)
 
     @property
@@ -257,6 +273,16 @@ class DepositWalletGateway:
     def token_balance(self, token_id: str) -> int:
         return int(self.ctf.functions.balanceOf(self.wallet, int(token_id)).call())
 
+    def usdce_balance_units(self) -> int:
+        return int(self.usdce.functions.balanceOf(self.wallet).call())
+
+    def build_wrap_call(self, amount_units: int) -> tuple[str, str]:
+        if amount_units <= 0:
+            raise RedemptionError("USDC.e wrap amount must be positive")
+        fn = self.onramp.functions.wrap(USDCE, self.wallet, amount_units)
+        fn.call({"from": self.wallet})
+        return COLLATERAL_ONRAMP, fn._encode_transaction_data()
+
     def _standard_collateral(self, condition_id: str, token_ids: Iterable[str]) -> str:
         expected = {int(token_id) for token_id in token_ids}
         condition = bytes.fromhex(condition_id[2:])
@@ -277,20 +303,31 @@ class DepositWalletGateway:
             raise RedemptionError("one condition mixes standard and negative-risk positions")
         condition = bytes.fromhex(condition_id[2:])
         if negative == {True}:
-            amounts = [0, 0]
-            for item in item_list:
-                if item.outcome_index not in {0, 1}:
-                    raise RedemptionError("negative-risk outcome index must be 0 or 1")
-                amounts[item.outcome_index] += item.token_units
-            fn = self.neg_risk.functions.redeemPositions(condition, amounts)
-            fn.call({"from": self.wallet})
-            return NEG_RISK_ADAPTER, fn._encode_transaction_data()
-        collateral = self._standard_collateral(condition_id, (item.token_id for item in item_list))
-        fn = self.ctf.functions.redeemPositions(collateral, ZERO_PARENT, condition, [1, 2])
+            if any(item.outcome_index not in {0, 1} for item in item_list):
+                raise RedemptionError("negative-risk outcome index must be 0 or 1")
+            target = NEG_RISK_COLLATERAL_ADAPTER
+            contract = self.neg_risk_adapter
+        else:
+            collateral = self._standard_collateral(
+                condition_id, (item.token_id for item in item_list)
+            )
+            if collateral.lower() != USDCE.lower():
+                raise RedemptionError("standard legacy position is not backed by USDC.e")
+            target = CTF_COLLATERAL_ADAPTER
+            contract = self.ctf_adapter
+        # The V2 collateral adapters retain the CTF-compatible signature,
+        # pull the legacy outcome tokens, redeem USDC.e, and atomically return
+        # wrapped pUSD to the deposit wallet.
+        fn = contract.functions.redeemPositions(PUSD, ZERO_PARENT, condition, [1, 2])
         fn.call({"from": self.wallet})
-        return CTF, fn._encode_transaction_data()
+        return target, fn._encode_transaction_data()
 
-    def prepare_request(self, plan: RedemptionPlan, *, deadline_seconds: int = 600) -> dict[str, Any]:
+    def prepare_calls(
+        self,
+        calls: Iterable[tuple[str, str]],
+        *,
+        deadline_seconds: int = 600,
+    ) -> dict[str, Any]:
         try:
             from py_builder_relayer_client.builder.deposit_wallet import build_deposit_wallet_batch_request
             from py_builder_relayer_client.config import get_contract_config
@@ -306,13 +343,19 @@ class DepositWalletGateway:
         if nonce in {"", "None"}:
             raise RedemptionError("relayer did not return a WALLET nonce")
         deadline = str(int(time.time()) + deadline_seconds)
+        call_list = tuple(calls)
+        if not call_list:
+            raise RedemptionError("deposit-wallet request has no calls")
         args = DepositWalletTransactionArgs(
             from_address=self.owner,
             chain_id=CHAIN_ID,
             wallet_address=self.wallet,
             nonce=nonce,
             deadline=deadline,
-            calls=[DepositWalletCall(target=plan.target, value="0", data=plan.calldata)],
+            calls=[
+                DepositWalletCall(target=target, value="0", data=calldata)
+                for target, calldata in call_list
+            ],
         )
         request = build_deposit_wallet_batch_request(
             signer=Signer("0x" + self.account.key.hex(), CHAIN_ID),
@@ -320,6 +363,11 @@ class DepositWalletGateway:
             config=get_contract_config(CHAIN_ID),
         ).to_dict()
         return request
+
+    def prepare_request(self, plan: RedemptionPlan, *, deadline_seconds: int = 600) -> dict[str, Any]:
+        return self.prepare_calls(
+            ((plan.target, plan.calldata),), deadline_seconds=deadline_seconds,
+        )
 
     def submit(self, request: Mapping[str, Any]) -> str:
         response = self.session.post(
@@ -364,6 +412,205 @@ class DepositWalletGateway:
                 raise RedemptionError(f"relayer transaction ended as {last_state}")
             time.sleep(2)
         raise RedemptionPending(f"relayer transaction remains {last_state or 'unknown'}")
+
+
+class CollateralNormalizationService:
+    """Durably wrap legacy USDC.e into the pUSD cash asset used by CLOB V2."""
+
+    def __init__(self, db: TradingCoreDB, *, gateway: DepositWalletGateway | None = None):
+        self.db = db
+        self.db.migrate()
+        self.gateway = gateway or DepositWalletGateway()
+
+    def report(self) -> dict[str, Any]:
+        pusd, usdce = self.gateway.collateral_balances()
+        units = self.gateway.usdce_balance_units()
+        return {
+            "operation": COLLATERAL_OPERATION,
+            "pusd_usdc": round(pusd, 6),
+            "usdce_usdc": round(usdce, 6),
+            "wrap_units": units,
+            "normalization_required": units > 0,
+        }
+
+    def execute(self, *, confirmation: str) -> dict[str, Any]:
+        if os.getenv("POLYMARKET_COLLATERAL_NORMALIZATION_ENABLED", "0").strip().lower() not in {
+            "1", "true", "yes",
+        }:
+            raise RedemptionError("POLYMARKET_COLLATERAL_NORMALIZATION_ENABLED is not enabled")
+        if confirmation != COLLATERAL_CONFIRMATION:
+            raise RedemptionError(f"--confirm must equal {COLLATERAL_CONFIRMATION!r}")
+        lock_path = Path(str(self.db.path) + ".redemption.lock")
+        with _exclusive_execution_lock(lock_path):
+            return self._execute_locked()
+
+    def _execute_locked(self) -> dict[str, Any]:
+        attempt = self._attempt()
+        if attempt is not None and str(attempt["status"]) == "RECONCILED":
+            if self.gateway.usdce_balance_units() > 0:
+                raise RedemptionError("new USDC.e exists after the recorded normalization")
+            return self._result(attempt, idempotent=True)
+        if attempt is None:
+            pusd_before, usdce_before = self.gateway.collateral_balances()
+            amount_units = self.gateway.usdce_balance_units()
+            if amount_units <= 0:
+                return {
+                    "operation": COLLATERAL_OPERATION,
+                    "status": "NOT_REQUIRED",
+                    "pusd_usdc": round(pusd_before, 6),
+                    "usdce_usdc": round(usdce_before, 6),
+                }
+            target, calldata = self.gateway.build_wrap_call(amount_units)
+            request = self.gateway.prepare_calls(((target, calldata),))
+            attempt_id = stable_id("account_maintenance_attempt", {
+                "operation": COLLATERAL_OPERATION,
+                "amount_units": amount_units,
+                "wallet": self.gateway.wallet,
+            })
+            now = utc_now()
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO account_maintenance_attempt(
+                           attempt_id,operation,owner_address,wallet_address,status,
+                           request_json,amount_units,pusd_before_usdc,usdce_before_usdc,
+                           created_at,updated_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        attempt_id, COLLATERAL_OPERATION, self.gateway.owner, self.gateway.wallet,
+                        "PREPARED", stable_json(request), amount_units, pusd_before, usdce_before,
+                        iso_utc(now), iso_utc(now),
+                    ),
+                )
+                self._event(conn, attempt_id, "", "PREPARED", now, {})
+            attempt = self._attempt()
+        attempt_id = str(attempt["attempt_id"])
+        status = str(attempt["status"])
+        if status == "FAILED":
+            raise RedemptionError("collateral normalization failed and requires operator review")
+        if status == "PREPARED":
+            current_units = self.gateway.usdce_balance_units()
+            if current_units != int(attempt["amount_units"]):
+                raise RedemptionError("USDC.e balance changed before normalization submission")
+            request = json.loads(str(attempt["request_json"]))
+            deadline = int(request.get("depositWalletParams", {}).get("deadline") or 0)
+            if deadline <= int(time.time()) + 30:
+                target, calldata = self.gateway.build_wrap_call(current_units)
+                request = self.gateway.prepare_calls(((target, calldata),))
+                self._transition(
+                    attempt_id, "PREPARED", {"request_refreshed": True},
+                    request_json=stable_json(request), error="",
+                )
+            self._transition(attempt_id, "SUBMITTING", {})
+            try:
+                transaction_id = self.gateway.submit(request)
+            except Exception as exc:
+                self._transition(
+                    attempt_id, "SUBMISSION_UNKNOWN", {"error": str(exc)},
+                    error=str(exc)[:2000],
+                )
+                raise
+            self._transition(
+                attempt_id, "SUBMITTED", {"relayer_transaction_id": transaction_id},
+                relayer_transaction_id=transaction_id, submitted_at=utc_now(), error="",
+            )
+            status = "SUBMITTED"
+            attempt = self._attempt()
+        if status in {"SUBMITTING", "SUBMISSION_UNKNOWN"}:
+            raise RedemptionError("collateral normalization has ambiguous submission state")
+        if status == "SUBMITTED":
+            try:
+                transaction_hash = self.gateway.wait_confirmed(str(attempt["relayer_transaction_id"]))
+            except RedemptionPending:
+                raise
+            except Exception as exc:
+                self._transition(attempt_id, "FAILED", {"error": str(exc)}, error=str(exc)[:2000])
+                raise
+            self._transition(
+                attempt_id, "CONFIRMED", {"transaction_hash": transaction_hash},
+                transaction_hash=transaction_hash, confirmed_at=utc_now(), error="",
+            )
+            attempt = self._attempt()
+        if str(attempt["status"]) != "CONFIRMED":
+            raise RedemptionError(f"unexpected collateral normalization status: {attempt['status']}")
+        pusd_after, usdce_after = self.gateway.collateral_balances()
+        amount = int(attempt["amount_units"]) / 1e6
+        if usdce_after > 0.000001:
+            raise RedemptionPending("confirmed wrap still has a USDC.e balance")
+        if abs((pusd_after - float(attempt["pusd_before_usdc"])) - amount) > 0.02:
+            raise RedemptionError("pUSD increase does not match wrapped USDC.e")
+        if abs(
+            (pusd_after + usdce_after)
+            - (float(attempt["pusd_before_usdc"]) + float(attempt["usdce_before_usdc"]))
+        ) > 0.02:
+            raise RedemptionError("collateral normalization changed total stablecoin value")
+        self._transition(
+            attempt_id, "RECONCILED", {"pusd_after_usdc": pusd_after, "usdce_after_usdc": usdce_after},
+            pusd_after_usdc=pusd_after, usdce_after_usdc=usdce_after,
+            reconciled_at=utc_now(), error="",
+        )
+        return self._result(self._attempt())
+
+    def _attempt(self):
+        conn = self.db.connect_read_only()
+        try:
+            return conn.execute(
+                "SELECT * FROM account_maintenance_attempt WHERE operation=?",
+                (COLLATERAL_OPERATION,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+    def _transition(self, attempt_id: str, target: str, details: Mapping[str, Any], **updates) -> None:
+        now = utc_now()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM account_maintenance_attempt WHERE attempt_id=?", (attempt_id,),
+            ).fetchone()
+            if row is None:
+                raise RedemptionError(f"unknown account maintenance attempt {attempt_id}")
+            source = str(row["status"])
+            assignments = ["status=?", "updated_at=?"]
+            values: list[Any] = [target, iso_utc(now)]
+            for key, value in updates.items():
+                assignments.append(f"{key}=?")
+                values.append(iso_utc(value) if hasattr(value, "tzinfo") else value)
+            values.append(attempt_id)
+            conn.execute(
+                f"UPDATE account_maintenance_attempt SET {','.join(assignments)} WHERE attempt_id=?",
+                values,
+            )
+            self._event(conn, attempt_id, source, target, now, details)
+
+    @staticmethod
+    def _event(conn, attempt_id: str, source: str, target: str, occurred_at, details) -> None:
+        event_id = stable_id("account_maintenance_event", {
+            "attempt_id": attempt_id,
+            "from": source,
+            "to": target,
+            "occurred_at": iso_utc(occurred_at),
+            "details": dict(details),
+        })
+        conn.execute(
+            """INSERT OR IGNORE INTO account_maintenance_event(
+                   event_id,attempt_id,from_status,to_status,occurred_at,details_json
+               ) VALUES(?,?,?,?,?,?)""",
+            (
+                event_id, attempt_id, source, target, iso_utc(occurred_at),
+                stable_json(dict(details)),
+            ),
+        )
+
+    @staticmethod
+    def _result(attempt, *, idempotent: bool = False) -> dict[str, Any]:
+        return {
+            "operation": str(attempt["operation"]),
+            "status": str(attempt["status"]),
+            "transaction_hash": str(attempt["transaction_hash"]),
+            "amount_usdc": round(int(attempt["amount_units"]) / 1e6, 6),
+            "pusd_after_usdc": attempt["pusd_after_usdc"],
+            "usdce_after_usdc": attempt["usdce_after_usdc"],
+            "idempotent": idempotent,
+        }
 
 
 class ExternalRedemptionService:
@@ -606,9 +853,11 @@ class ExternalRedemptionService:
         if any(units > 0 for units in remaining.values()):
             raise RedemptionPending(f"confirmed redemption still has token balances: {remaining}")
         after_pusd, after_usdce = self.gateway.collateral_balances()
-        actual = max(0.0, after_pusd - float(attempt["pusd_before_usdc"])) + max(
-            0.0, after_usdce - float(attempt["usdce_before_usdc"])
+        actual = (after_pusd + after_usdce) - (
+            float(attempt["pusd_before_usdc"]) + float(attempt["usdce_before_usdc"])
         )
+        if -0.000001 < actual < 0:
+            actual = 0.0
         expected = float(attempt["expected_proceeds_usdc"])
         if abs(actual - expected) > 0.02:
             raise RedemptionError(

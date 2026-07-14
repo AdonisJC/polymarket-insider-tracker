@@ -41,6 +41,7 @@ case "${MODE}" in
   maintain-core) exec "${PYTHON}" scripts/trading_core.py maintain-core ;;
   backup-core) shift; exec "${PYTHON}" scripts/trading_core.py backup-core "$@" ;;
   redeem-account-positions) shift; exec "${PYTHON}" scripts/trading_core.py redeem-account-positions "$@" ;;
+  normalize-account-collateral) shift; exec "${PYTHON}" scripts/trading_core.py normalize-account-collateral "$@" ;;
   arm-live) shift; exec "${PYTHON}" scripts/trading_core.py arm-live "$@" ;;
   revoke-live) shift; exec "${PYTHON}" scripts/trading_core.py revoke-live "$@" ;;
   dashboard) exec "${PYTHON}" -m trading_core.dashboard_api ;;

@@ -687,6 +687,62 @@ MIGRATIONS: tuple[str, ...] = (
     BEFORE DELETE ON external_redemption_event
     BEGIN SELECT RAISE(ABORT, 'redemption events are immutable'); END;
     """,
+    """
+    CREATE TABLE IF NOT EXISTS account_maintenance_attempt (
+        attempt_id TEXT PRIMARY KEY,
+        operation TEXT NOT NULL UNIQUE,
+        owner_address TEXT NOT NULL,
+        wallet_address TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN (
+            'PREPARED','SUBMITTING','SUBMISSION_UNKNOWN','SUBMITTED',
+            'CONFIRMED','RECONCILED','FAILED'
+        )),
+        request_json TEXT NOT NULL,
+        relayer_transaction_id TEXT NOT NULL DEFAULT '',
+        transaction_hash TEXT NOT NULL DEFAULT '',
+        amount_units INTEGER NOT NULL CHECK(amount_units > 0),
+        pusd_before_usdc REAL NOT NULL CHECK(pusd_before_usdc >= 0),
+        usdce_before_usdc REAL NOT NULL CHECK(usdce_before_usdc >= 0),
+        pusd_after_usdc REAL,
+        usdce_after_usdc REAL,
+        created_at TEXT NOT NULL,
+        submitted_at TEXT,
+        confirmed_at TEXT,
+        reconciled_at TEXT,
+        updated_at TEXT NOT NULL,
+        error TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS account_maintenance_event (
+        event_id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL REFERENCES account_maintenance_attempt(attempt_id),
+        from_status TEXT NOT NULL,
+        to_status TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_account_maintenance_event_attempt
+        ON account_maintenance_event(attempt_id,occurred_at,event_id);
+    CREATE TRIGGER IF NOT EXISTS trg_account_maintenance_attempt_no_delete
+    BEFORE DELETE ON account_maintenance_attempt
+    BEGIN SELECT RAISE(ABORT, 'account maintenance attempts cannot be deleted'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_account_maintenance_attempt_status
+    BEFORE UPDATE OF status ON account_maintenance_attempt
+    WHEN NOT (
+        NEW.status = OLD.status
+        OR (OLD.status='PREPARED' AND NEW.status='SUBMITTING')
+        OR (OLD.status='SUBMITTING' AND NEW.status IN ('SUBMISSION_UNKNOWN','SUBMITTED'))
+        OR (OLD.status='SUBMISSION_UNKNOWN' AND NEW.status IN ('SUBMITTED','FAILED'))
+        OR (OLD.status='SUBMITTED' AND NEW.status IN ('CONFIRMED','FAILED'))
+        OR (OLD.status='CONFIRMED' AND NEW.status='RECONCILED')
+    )
+    BEGIN SELECT RAISE(ABORT, 'invalid account maintenance transition'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_account_maintenance_event_no_update
+    BEFORE UPDATE ON account_maintenance_event
+    BEGIN SELECT RAISE(ABORT, 'account maintenance events are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_account_maintenance_event_no_delete
+    BEFORE DELETE ON account_maintenance_event
+    BEGIN SELECT RAISE(ABORT, 'account maintenance events are immutable'); END;
+    """,
 )
 
 
