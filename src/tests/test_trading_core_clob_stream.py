@@ -123,7 +123,35 @@ class TradingCoreCLOBStreamTests(unittest.TestCase):
             ):
                 stream = CLOBMarketStream(store, microbatch_interval_seconds=10)
                 task = asyncio.create_task(stream.run(["token"]))
-                await asyncio.sleep(0.3)
+                # Wait for the persisted disconnect barrier rather than a
+                # fixed wall-clock delay.  A busy host can legitimately take
+                # more than 300 ms to schedule the SQLite writer thread; the
+                # invariant under test is that the book state and incomplete
+                # watermark become visible atomically before reconnect.
+                deadline = time.monotonic() + 10.0
+                while True:
+                    conn = db.connect()
+                    try:
+                        book_ready = conn.execute(
+                            "SELECT COUNT(*) FROM clob_book_state",
+                        ).fetchone()[0] == 1
+                        disconnected = conn.execute(
+                            "SELECT COUNT(*) FROM source_watermark "
+                            "WHERE source='clob_market_ws' "
+                            "AND stream LIKE 'market:%:0' "
+                            "AND complete=0 "
+                            "AND details_json LIKE '%test disconnect%'",
+                        ).fetchone()[0] == 1
+                    finally:
+                        conn.close()
+                    if book_ready and disconnected:
+                        break
+                    if task.done():
+                        await task
+                        self.fail("CLOB stream stopped before persisting disconnect barrier")
+                    if time.monotonic() >= deadline:
+                        self.fail("timed out waiting for persisted disconnect barrier")
+                    await asyncio.sleep(0.02)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             conn = db.connect()
