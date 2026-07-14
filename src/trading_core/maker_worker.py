@@ -612,21 +612,17 @@ class MarketMakerWorker:
             if not compatible:
                 continue
             trade_size = float(event.shares)
-            queue = float(order["queue_ahead"])
             strictly_through = (side == "BUY" and event.price < price) or (side == "SELL" and event.price > price)
-            if not strictly_through and queue > 0:
-                consumed = min(queue, trade_size)
-                queue -= consumed
-                trade_size -= consumed
-                with self.db.transaction() as conn:
-                    conn.execute("UPDATE maker_order SET queue_ahead=? WHERE order_id=?", (queue, order["order_id"]))
-            if strictly_through:
-                trade_size = max(trade_size, float(order["size"]) - float(order["filled_size"]))
-            fill_id = self.store.record_fill(
-                str(order["order_id"]), fill_size=trade_size, fill_price=price,
-                occurred_at=event.available_at, source_event_id=event.event_id,
+            fill_id = self.store.apply_shadow_trade(
+                str(order["order_id"]),
+                source_event_id=event.event_id,
+                event_price=float(event.price),
+                event_size=trade_size,
+                fill_price=price,
+                strictly_through=strictly_through,
+                occurred_at=event.available_at,
                 metadata={
-                    "model": "trade-through-queue-v1",
+                    "model": "trade-through-queue-v2-atomic",
                     "market_trade_price": event.price,
                     "evidence_version": self.config.maker_evidence_version,
                 },

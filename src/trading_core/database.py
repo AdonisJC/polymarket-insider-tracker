@@ -583,6 +583,32 @@ MIGRATIONS: tuple[str, ...] = (
     CREATE TRIGGER IF NOT EXISTS trg_maker_settlement_no_delete
     BEFORE DELETE ON maker_settlement BEGIN SELECT RAISE(ABORT, 'maker settlements are immutable'); END;
     """,
+    """
+    CREATE TABLE IF NOT EXISTS maker_shadow_trade_application (
+        application_id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL REFERENCES maker_order(order_id),
+        source_event_id TEXT NOT NULL,
+        event_price REAL NOT NULL CHECK(event_price >= 0 AND event_price <= 1),
+        event_size REAL NOT NULL CHECK(event_size > 0),
+        quote_price REAL NOT NULL CHECK(quote_price > 0 AND quote_price < 1),
+        strictly_through INTEGER NOT NULL CHECK(strictly_through IN (0,1)),
+        queue_before REAL NOT NULL CHECK(queue_before >= 0),
+        queue_after REAL NOT NULL CHECK(queue_after >= 0),
+        fill_size REAL NOT NULL CHECK(fill_size >= 0),
+        fill_id TEXT NOT NULL DEFAULT '',
+        applied_at TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        UNIQUE(order_id,source_event_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_shadow_trade_application_event
+        ON maker_shadow_trade_application(source_event_id,order_id);
+    CREATE TRIGGER IF NOT EXISTS trg_shadow_trade_application_no_update
+    BEFORE UPDATE ON maker_shadow_trade_application
+    BEGIN SELECT RAISE(ABORT, 'shadow trade applications are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_shadow_trade_application_no_delete
+    BEFORE DELETE ON maker_shadow_trade_application
+    BEGIN SELECT RAISE(ABORT, 'shadow trade applications are immutable'); END;
+    """,
 )
 
 

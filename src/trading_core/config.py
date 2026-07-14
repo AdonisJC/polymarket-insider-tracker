@@ -99,11 +99,11 @@ class CoreConfig:
 
         selection = MarketSelectionPolicy()
         return {
-            "profile_schema": 6,
+            "profile_schema": 7,
             "strategy_version": self.maker_strategy_version,
             "data_quality_base": self.maker_data_quality_version,
             "require_ws": self.maker_require_ws,
-            "fill_model": "trade-through-queue-v1",
+            "fill_model": "trade-through-queue-v2-atomic-application",
             "clob_persistence": "canonical-economic-facts-plus-materialized-book-state-v1",
             "ws_book_state_levels": 50,
             "ws_mid_sample_period_seconds": 1,

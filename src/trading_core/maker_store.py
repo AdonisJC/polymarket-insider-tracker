@@ -142,52 +142,174 @@ class MakerStore:
         rebate_usdc: float = 0.0,
         metadata: Mapping[str, Any] | None = None,
     ) -> str | None:
-        if fill_size <= 0 or not 0 <= fill_price <= 1:
+        if (
+            not math.isfinite(fill_size)
+            or fill_size <= 0
+            or not math.isfinite(fill_price)
+            or not 0 <= fill_price <= 1
+        ):
             raise ValueError("invalid maker fill")
         with self.db.transaction() as conn:
             order = conn.execute("SELECT * FROM maker_order WHERE order_id=?", (order_id,)).fetchone()
             if order is None:
                 raise KeyError(order_id)
-            dedupe = source_event_id or exchange_trade_id or stable_id(
-                "maker_fill_source", {"order": order_id, "time": iso_utc(occurred_at), "size": fill_size}
+            return self._record_fill_in_transaction(
+                conn,
+                order,
+                fill_size=fill_size,
+                fill_price=fill_price,
+                occurred_at=occurred_at,
+                source_event_id=source_event_id,
+                exchange_trade_id=exchange_trade_id,
+                fee_usdc=fee_usdc,
+                rebate_usdc=rebate_usdc,
+                metadata=metadata,
             )
-            fill_id = stable_id("maker_fill", {"order": order_id, "source": dedupe})
-            if conn.execute("SELECT 1 FROM maker_fill WHERE fill_id=?", (fill_id,)).fetchone():
+
+    def apply_shadow_trade(
+        self,
+        order_id: str,
+        *,
+        source_event_id: str,
+        event_price: float,
+        event_size: float,
+        fill_price: float,
+        strictly_through: bool,
+        occurred_at: datetime,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Apply one public trade to one Shadow order exactly once.
+
+        Queue depletion, a possible zero-fill observation, the fill, and the
+        inventory projection share one transaction.  Replaying a source event
+        therefore cannot consume queue twice or manufacture a fill.
+        """
+
+        if (
+            not source_event_id
+            or not math.isfinite(event_price)
+            or not 0 <= event_price <= 1
+            or not math.isfinite(event_size)
+            or event_size <= 0
+            or not math.isfinite(fill_price)
+            or not 0 < fill_price < 1
+        ):
+            raise ValueError("invalid shadow trade application")
+        application_id = stable_id(
+            "maker_shadow_trade_application",
+            {"order_id": order_id, "source_event_id": source_event_id},
+        )
+        with self.db.transaction() as conn:
+            if conn.execute(
+                "SELECT 1 FROM maker_shadow_trade_application WHERE application_id=?",
+                (application_id,),
+            ).fetchone() is not None:
                 return None
+            order = conn.execute(
+                "SELECT * FROM maker_order WHERE order_id=?",
+                (order_id,),
+            ).fetchone()
+            if order is None:
+                raise KeyError(order_id)
+            if str(order["mode"]) != ExecutionMode.SHADOW.value:
+                raise ValueError("shadow trade application requires a Shadow order")
+            queue_before = max(0.0, float(order["queue_ahead"]))
             remaining = max(0.0, float(order["size"]) - float(order["filled_size"]))
-            actual = min(float(fill_size), remaining)
-            if actual <= 1e-12:
-                return None
+            if strictly_through:
+                queue_after = queue_before
+                requested_fill = remaining
+            else:
+                consumed = min(queue_before, event_size)
+                queue_after = max(0.0, queue_before - consumed)
+                requested_fill = max(0.0, event_size - consumed)
+            actual_fill = min(requested_fill, remaining)
+            if not math.isclose(queue_before, queue_after, abs_tol=1e-12):
+                conn.execute(
+                    "UPDATE maker_order SET queue_ahead=?,updated_at=? WHERE order_id=?",
+                    (queue_after, iso_utc(occurred_at), order_id),
+                )
+            fill_id = None
+            if actual_fill > 1e-12:
+                fill_id = self._record_fill_in_transaction(
+                    conn,
+                    order,
+                    fill_size=actual_fill,
+                    fill_price=fill_price,
+                    occurred_at=occurred_at,
+                    source_event_id=source_event_id,
+                    metadata=metadata,
+                )
             conn.execute(
-                """INSERT INTO maker_fill(
-                       fill_id,order_id,exchange_trade_id,source_event_id,mode,market_id,
-                       token_id,side,price,size,fee_usdc,rebate_usdc,occurred_at,metadata_json,
-                       strategy_version,data_quality_version
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO maker_shadow_trade_application(
+                       application_id,order_id,source_event_id,event_price,event_size,
+                       quote_price,strictly_through,queue_before,queue_after,fill_size,
+                       fill_id,applied_at,metadata_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    fill_id, order_id, exchange_trade_id, dedupe, order["mode"],
-                    order["market_id"], order["token_id"], order["side"], fill_price,
-                    actual, max(0.0, fee_usdc), max(0.0, rebate_usdc),
-                    iso_utc(occurred_at), stable_json(dict(metadata or {})),
-                    order["strategy_version"], order["data_quality_version"],
+                    application_id, order_id, source_event_id, event_price, event_size,
+                    fill_price, int(strictly_through), queue_before, queue_after,
+                    actual_fill, fill_id or "", iso_utc(occurred_at),
+                    stable_json(dict(metadata or {})),
                 ),
             )
-            total_filled = float(order["filled_size"]) + actual
-            target = "FILLED" if total_filled >= float(order["size"]) - 1e-9 else "PARTIAL"
-            conn.execute(
-                "UPDATE maker_order SET filled_size=?,status=?,updated_at=? WHERE order_id=?",
-                (total_filled, target, iso_utc(occurred_at), order_id),
-            )
-            self._event(
-                conn, order_id, str(order["status"]), target, occurred_at, "fill recorded",
-                {"fill_id": fill_id, "size": actual, "price": fill_price},
-            )
-            self._apply_inventory(
-                conn, str(order["mode"]), str(order["token_id"]), str(order["side"]),
-                actual, fill_price, fee_usdc, rebate_usdc, occurred_at,
-                str(order["strategy_version"]), str(order["data_quality_version"]),
-            )
             return fill_id
+
+    def _record_fill_in_transaction(
+        self,
+        conn,
+        order,
+        *,
+        fill_size: float,
+        fill_price: float,
+        occurred_at: datetime,
+        source_event_id: str = "",
+        exchange_trade_id: str = "",
+        fee_usdc: float = 0.0,
+        rebate_usdc: float = 0.0,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        order_id = str(order["order_id"])
+        dedupe = source_event_id or exchange_trade_id or stable_id(
+            "maker_fill_source",
+            {"order": order_id, "time": iso_utc(occurred_at), "size": fill_size},
+        )
+        fill_id = stable_id("maker_fill", {"order": order_id, "source": dedupe})
+        if conn.execute("SELECT 1 FROM maker_fill WHERE fill_id=?", (fill_id,)).fetchone():
+            return None
+        remaining = max(0.0, float(order["size"]) - float(order["filled_size"]))
+        actual = min(float(fill_size), remaining)
+        if actual <= 1e-12:
+            return None
+        conn.execute(
+            """INSERT INTO maker_fill(
+                   fill_id,order_id,exchange_trade_id,source_event_id,mode,market_id,
+                   token_id,side,price,size,fee_usdc,rebate_usdc,occurred_at,metadata_json,
+                   strategy_version,data_quality_version
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                fill_id, order_id, exchange_trade_id, dedupe, order["mode"],
+                order["market_id"], order["token_id"], order["side"], fill_price,
+                actual, max(0.0, fee_usdc), max(0.0, rebate_usdc),
+                iso_utc(occurred_at), stable_json(dict(metadata or {})),
+                order["strategy_version"], order["data_quality_version"],
+            ),
+        )
+        total_filled = float(order["filled_size"]) + actual
+        target = "FILLED" if total_filled >= float(order["size"]) - 1e-9 else "PARTIAL"
+        conn.execute(
+            "UPDATE maker_order SET filled_size=?,status=?,updated_at=? WHERE order_id=?",
+            (total_filled, target, iso_utc(occurred_at), order_id),
+        )
+        self._event(
+            conn, order_id, str(order["status"]), target, occurred_at, "fill recorded",
+            {"fill_id": fill_id, "size": actual, "price": fill_price},
+        )
+        self._apply_inventory(
+            conn, str(order["mode"]), str(order["token_id"]), str(order["side"]),
+            actual, fill_price, fee_usdc, rebate_usdc, occurred_at,
+            str(order["strategy_version"]), str(order["data_quality_version"]),
+        )
+        return fill_id
 
     def inventory(
         self,
@@ -549,15 +671,30 @@ class MakerStore:
                 "SELECT COUNT(*) FROM maker_fill WHERE mode=?",
                 (mode.value,),
             ).fetchone()[0]
+            untrusted_fill_count = conn.execute(
+                """SELECT COUNT(*) FROM maker_fill
+                    WHERE mode=? AND metadata_json LIKE
+                    '%\"model\":\"trade-through-queue-v1\"%'""",
+                (mode.value,),
+            ).fetchone()[0]
         finally:
             conn.close()
-        return self._calculate_metrics(
+        metrics = self._calculate_metrics(
             inventories,
             active=float(active or 0),
             fill_count=int(fill_count),
             mid_prices=mid_prices,
             terminal_prices=terminal_prices,
         )
+        metrics.update({
+            "trusted_for_admission": int(untrusted_fill_count) == 0,
+            "untrusted_fill_count": int(untrusted_fill_count),
+            "quality_note": (
+                "contains invalidated trade-through-queue-v1 Shadow evidence"
+                if untrusted_fill_count else ""
+            ),
+        })
+        return metrics
 
     @staticmethod
     def _calculate_metrics(

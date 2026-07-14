@@ -906,13 +906,19 @@ class TestMakerDurability(unittest.TestCase):
             )
             store.transition(order, "RESTING", "accepted", exchange_order_id="e1")
             now = utc_now()
-            first = store.record_fill(order, fill_size=5, fill_price=0.4, occurred_at=now, source_event_id="trade-1")
+            first = store.record_fill(
+                order, fill_size=5, fill_price=0.4, occurred_at=now,
+                source_event_id="trade-1", metadata={"model": "trade-through-queue-v1"},
+            )
             duplicate = store.record_fill(order, fill_size=5, fill_price=0.4, occurred_at=now, source_event_id="trade-1")
             self.assertIsNotNone(first)
             self.assertIsNone(duplicate)
             inventory = store.inventory(ExecutionMode.SHADOW, "yes")
             self.assertEqual(inventory.shares, 5)
             self.assertAlmostEqual(inventory.cost_basis_usdc, 2.0)
+            lifetime = store.lifetime_metrics(ExecutionMode.SHADOW, {"yes": 0.4})
+            self.assertFalse(lifetime["trusted_for_admission"])
+            self.assertEqual(lifetime["untrusted_fill_count"], 1)
 
     def test_round_trip_realizes_spread(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1016,6 +1022,63 @@ class TestMakerDurability(unittest.TestCase):
                 0,
             )
             self.assertEqual(MakerStore(db).active_orders("yes")[0]["status"], "RESTING")
+
+    def test_touch_trade_queue_depletion_is_atomic_idempotent_and_zero_fill_safe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "maker.sqlite3")
+            db.migrate()
+            store = MakerStore(db)
+            created = utc_now()
+            order = store.create_order(
+                client_order_id="queued-order", mode=ExecutionMode.SHADOW,
+                strategy_version="maker-as-v3", data_quality_version="evidence-v2",
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.45, size=10, queue_ahead=5, now=created,
+            )
+            store.transition(order, "RESTING", "accepted", exchange_order_id="shadow", now=created)
+            config = replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False)
+            worker = MarketMakerWorker(config, ShadowVenue(), db=db)
+            try:
+                first_at = created + timedelta(seconds=1)
+                queue_only_trade = CanonicalEvent(
+                    event_id="queue-only-trade", source="clob_market_ws",
+                    source_id="queue-only-source", event_time=first_at,
+                    available_at=first_at, ingested_at=first_at,
+                    event_type="CLOB_TRADE", market_id="m1", token_id="yes",
+                    economic_side="SELL", shares=5, notional_usdc=2.25, price=.45,
+                    normalizer_version="test", quality="complete", payload={},
+                )
+                self.assertEqual(worker._apply_shadow_trade(queue_only_trade), 0)
+                self.assertEqual(worker._apply_shadow_trade(queue_only_trade), 0)
+                active = store.active_orders("yes")[0]
+                self.assertEqual(float(active["queue_ahead"]), 0.0)
+                second_at = created + timedelta(seconds=2)
+                fill_trade = CanonicalEvent(
+                    event_id="new-fill-trade", source="clob_market_ws",
+                    source_id="new-fill-source", event_time=second_at,
+                    available_at=second_at, ingested_at=second_at,
+                    event_type="CLOB_TRADE", market_id="m1", token_id="yes",
+                    economic_side="SELL", shares=2, notional_usdc=.9, price=.45,
+                    normalizer_version="test", quality="complete", payload={},
+                )
+                self.assertEqual(worker._apply_shadow_trade(fill_trade), 1)
+                self.assertEqual(worker._apply_shadow_trade(fill_trade), 0)
+            finally:
+                worker._rest_executor.shutdown(wait=False, cancel_futures=True)
+            conn = db.connect_read_only()
+            try:
+                applications = conn.execute(
+                    "SELECT source_event_id,fill_size FROM maker_shadow_trade_application "
+                    "ORDER BY applied_at"
+                ).fetchall()
+                fills = conn.execute("SELECT COUNT(*) FROM maker_fill").fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(
+                [(row["source_event_id"], row["fill_size"]) for row in applications],
+                [("queue-only-trade", 0.0), ("new-fill-trade", 2.0)],
+            )
+            self.assertEqual(fills, 1)
 
     def test_admission_does_not_mix_legacy_strategy_metrics(self):
         with tempfile.TemporaryDirectory() as directory:
