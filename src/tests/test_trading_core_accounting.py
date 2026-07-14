@@ -1,5 +1,6 @@
 """Contract tests for immutable double-entry accounting."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
 import os
@@ -38,6 +39,26 @@ class TestAccountingLedger(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_guard_installation_is_safe_across_concurrent_service_startup(self):
+        def initialize(_index):
+            AccountingLedger(self.db, migrate=False)
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            list(executor.map(initialize, range(32)))
+
+        conn = self.db.connect_read_only()
+        try:
+            names = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'ledger_%'"
+                )
+            }
+        finally:
+            conn.close()
+        self.assertIn("ledger_batch_no_delete", names)
+        self.assertIn("ledger_seal_validate", names)
 
     def test_unbalanced_batch_is_rejected_without_partial_rows(self):
         with self.assertRaises(UnbalancedBatchError):

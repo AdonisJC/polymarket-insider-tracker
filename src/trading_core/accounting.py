@@ -149,8 +149,7 @@ class AccountingLedger:
                     sealed_at TEXT NOT NULL,
                     CHECK(abs(debit_usdc-credit_usdc) <= 0.000001)
                 );
-                DROP TRIGGER IF EXISTS ledger_seal_validate;
-                CREATE TRIGGER ledger_seal_validate
+                CREATE TRIGGER IF NOT EXISTS ledger_seal_validate
                 BEFORE INSERT ON ledger_batch_seal BEGIN
                     SELECT CASE WHEN
                         (SELECT COUNT(*) FROM ledger_line WHERE batch_id=NEW.batch_id)
@@ -183,41 +182,29 @@ class AccountingLedger:
                     content_hash TEXT NOT NULL UNIQUE
                 );
 
-                DROP TRIGGER IF EXISTS ledger_batch_no_update;
-                CREATE TRIGGER ledger_batch_no_update
+                CREATE TRIGGER IF NOT EXISTS ledger_batch_no_update
                 BEFORE UPDATE ON ledger_batch BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
-                DROP TRIGGER IF EXISTS ledger_batch_no_delete;
-                CREATE TRIGGER ledger_batch_no_delete
+                CREATE TRIGGER IF NOT EXISTS ledger_batch_no_delete
                 BEFORE DELETE ON ledger_batch BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
-                DROP TRIGGER IF EXISTS ledger_line_no_update;
-                CREATE TRIGGER ledger_line_no_update
+                CREATE TRIGGER IF NOT EXISTS ledger_line_no_update
                 BEFORE UPDATE ON ledger_line BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
-                DROP TRIGGER IF EXISTS ledger_line_no_delete;
-                CREATE TRIGGER ledger_line_no_delete
+                CREATE TRIGGER IF NOT EXISTS ledger_line_no_delete
                 BEFORE DELETE ON ledger_line BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
-                DROP TRIGGER IF EXISTS ledger_seal_no_update;
-                CREATE TRIGGER ledger_seal_no_update
+                CREATE TRIGGER IF NOT EXISTS ledger_seal_no_update
                 BEFORE UPDATE ON ledger_batch_seal BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
-                DROP TRIGGER IF EXISTS ledger_seal_no_delete;
-                CREATE TRIGGER ledger_seal_no_delete
+                CREATE TRIGGER IF NOT EXISTS ledger_seal_no_delete
                 BEFORE DELETE ON ledger_batch_seal BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
-                DROP TRIGGER IF EXISTS account_snapshot_no_update;
-                CREATE TRIGGER account_snapshot_no_update
+                CREATE TRIGGER IF NOT EXISTS account_snapshot_no_update
                 BEFORE UPDATE ON account_snapshot BEGIN SELECT RAISE(ABORT, 'snapshot is append-only'); END;
-                DROP TRIGGER IF EXISTS account_snapshot_no_delete;
-                CREATE TRIGGER account_snapshot_no_delete
+                CREATE TRIGGER IF NOT EXISTS account_snapshot_no_delete
                 BEFORE DELETE ON account_snapshot BEGIN SELECT RAISE(ABORT, 'snapshot is append-only'); END;
-                DROP TRIGGER IF EXISTS reconciliation_break_no_update;
-                CREATE TRIGGER reconciliation_break_no_update
+                CREATE TRIGGER IF NOT EXISTS reconciliation_break_no_update
                 BEFORE UPDATE ON reconciliation_break BEGIN SELECT RAISE(ABORT, 'breaks use new evidence, not mutation'); END;
-                DROP TRIGGER IF EXISTS reconciliation_break_no_delete;
-                CREATE TRIGGER reconciliation_break_no_delete
+                CREATE TRIGGER IF NOT EXISTS reconciliation_break_no_delete
                 BEFORE DELETE ON reconciliation_break BEGIN SELECT RAISE(ABORT, 'reconciliation is append-only'); END;
-                DROP TRIGGER IF EXISTS reconciliation_observation_no_update;
-                CREATE TRIGGER reconciliation_observation_no_update
+                CREATE TRIGGER IF NOT EXISTS reconciliation_observation_no_update
                 BEFORE UPDATE ON account_reconciliation_observation BEGIN SELECT RAISE(ABORT, 'reconciliation is append-only'); END;
-                DROP TRIGGER IF EXISTS reconciliation_observation_no_delete;
-                CREATE TRIGGER reconciliation_observation_no_delete
+                CREATE TRIGGER IF NOT EXISTS reconciliation_observation_no_delete
                 BEFORE DELETE ON account_reconciliation_observation BEGIN SELECT RAISE(ABORT, 'reconciliation is append-only'); END;
                 """
             )
