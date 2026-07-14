@@ -923,6 +923,10 @@ class TestMakerDurability(unittest.TestCase):
             self.assertEqual(store.invalidate_legacy_shadow_fill_evidence(now=now), 1)
             self.assertEqual(store.invalidate_legacy_shadow_fill_evidence(now=now), 0)
             self.assertEqual(store.open_inventory_tokens(ExecutionMode.SHADOW), [])
+            quarantined = store.lifetime_metrics(ExecutionMode.SHADOW, {})
+            self.assertEqual(quarantined["fill_count"], 0)
+            self.assertEqual(quarantined["inventory_value_usdc"], 0.0)
+            self.assertEqual(quarantined["untrusted_fill_count"], 1)
 
     def test_round_trip_realizes_spread(self):
         with tempfile.TemporaryDirectory() as directory:

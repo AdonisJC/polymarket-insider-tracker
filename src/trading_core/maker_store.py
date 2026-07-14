@@ -711,19 +711,48 @@ class MakerStore:
         conn = self.db.connect_read_only()
         try:
             inventories = conn.execute(
-                "SELECT * FROM maker_inventory WHERE mode=?",
-                (mode.value,),
+                """SELECT legacy.token_id,legacy.shares,legacy.cost_basis_usdc,
+                          legacy.realized_pnl_usdc,legacy.fee_usdc,legacy.rebate_usdc
+                     FROM maker_inventory legacy
+                    WHERE legacy.mode=? AND NOT EXISTS (
+                        SELECT 1 FROM maker_inventory_versioned versioned
+                         WHERE versioned.mode=legacy.mode
+                           AND versioned.token_id=legacy.token_id
+                    )
+                    UNION ALL
+                   SELECT versioned.token_id,versioned.shares,versioned.cost_basis_usdc,
+                          versioned.realized_pnl_usdc,versioned.fee_usdc,versioned.rebate_usdc
+                     FROM maker_inventory_versioned versioned
+                    WHERE versioned.mode=? AND NOT EXISTS (
+                        SELECT 1 FROM maker_evidence_invalidation invalidation
+                         WHERE invalidation.mode=versioned.mode
+                           AND invalidation.strategy_version=versioned.strategy_version
+                           AND invalidation.data_quality_version=versioned.data_quality_version
+                    )""",
+                (mode.value, mode.value),
             ).fetchall()
             active = conn.execute(
                 """SELECT COALESCE(SUM(
                        CASE WHEN side='BUY' THEN price*(size-filled_size) ELSE 0 END
                    ),0) FROM maker_order
                      WHERE mode=? AND status IN
-                     ('PENDING','RESTING','PARTIAL','CANCEL_PENDING','ACK_UNKNOWN')""",
+                     ('PENDING','RESTING','PARTIAL','CANCEL_PENDING','ACK_UNKNOWN')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM maker_evidence_invalidation invalidation
+                            WHERE invalidation.mode=maker_order.mode
+                              AND invalidation.strategy_version=maker_order.strategy_version
+                              AND invalidation.data_quality_version=maker_order.data_quality_version
+                       )""",
                 (mode.value,),
             ).fetchone()[0]
             fill_count = conn.execute(
-                "SELECT COUNT(*) FROM maker_fill WHERE mode=?",
+                """SELECT COUNT(*) FROM maker_fill
+                    WHERE mode=? AND NOT EXISTS (
+                        SELECT 1 FROM maker_evidence_invalidation invalidation
+                         WHERE invalidation.mode=maker_fill.mode
+                           AND invalidation.strategy_version=maker_fill.strategy_version
+                           AND invalidation.data_quality_version=maker_fill.data_quality_version
+                    )""",
                 (mode.value,),
             ).fetchone()[0]
             untrusted_fill_count = conn.execute(
@@ -745,7 +774,7 @@ class MakerStore:
             "trusted_for_admission": int(untrusted_fill_count) == 0,
             "untrusted_fill_count": int(untrusted_fill_count),
             "quality_note": (
-                "contains invalidated trade-through-queue-v1 Shadow evidence"
+                "invalidated trade-through-queue-v1 Shadow evidence excluded from metrics"
                 if untrusted_fill_count else ""
             ),
         })
