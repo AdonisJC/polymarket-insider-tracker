@@ -436,11 +436,14 @@ class AccountingLedger:
         occurred_at: datetime,
         mode: ExecutionMode | str,
         root_position_id: str | None = None,
+        position_cost_asset: str = "USDC",
         metadata: Mapping[str, Any] | None = None,
     ) -> PostedBatch:
         """Derive settlement entries without treating terminal unknown as zero."""
         if not token_id:
             raise ContractError("token_id is required")
+        if not position_cost_asset:
+            raise ContractError("position_cost_asset is required")
         proceeds = _money(proceeds_usdc, "proceeds_usdc")
         cost = _money(
             cost_basis_released_usdc, "cost_basis_released_usdc", allow_zero=False
@@ -457,7 +460,7 @@ class AccountingLedger:
         if proceeds >= cost:
             lines.append(
                 LedgerLine(
-                    position_account, "USDC", credit=float(cost),
+                    position_account, position_cost_asset, credit=float(cost),
                     valuation_usdc=float(cost), memo="settled cost basis",
                 )
             )
@@ -477,14 +480,18 @@ class AccountingLedger:
                     valuation_usdc=float(loss), memo="settlement loss",
                 ),
                 LedgerLine(
-                    position_account, "USDC", credit=float(cost),
+                    position_account, position_cost_asset, credit=float(cost),
                     valuation_usdc=float(cost), memo="settled cost basis",
                 ),
             ))
         return self.post_batch(
             external_ref=external_ref, event_type="REDEEM", occurred_at=occurred_at,
             mode=mode, lines=lines, root_position_id=root_position_id,
-            metadata={**dict(metadata or {}), "token_id": token_id},
+            metadata={
+                **dict(metadata or {}),
+                "token_id": token_id,
+                "position_cost_asset": position_cost_asset,
+            },
         )
 
     def balance(self, account: str, *, asset: str = "USDC") -> Decimal:

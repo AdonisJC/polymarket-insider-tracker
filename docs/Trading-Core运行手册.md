@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
-> 最后更新：2026-07-12
-> 当前版本：maker-fill-atomic-r25（原子队列/Fill 应用、终态 payout、净 EV 下界与有界候选探索）
+> 最后更新：2026-07-14
+> 当前版本：account-redemption-r26（r25 做市证据合同 + deposit-wallet 历史仓位赎回闭环）
 
 ## 安全默认值
 
@@ -34,6 +34,35 @@ python scripts/trading_core.py import-external-positions
 ```
 
 这会为每个 external_unlinked 持仓和现金余额创建对应的 ledger batch（借记 POSITION_COST / CASH，贷记 EXTERNAL_CAPITAL）。
+
+### 历史可赎回仓位
+
+先生成只读计划；该命令会完整分页官方 positions、核对本地隔离仓位、读取 deposit wallet 的精确链上 Token 余额，并对每个 condition 做 `eth_call` 预检：
+
+```bash
+scripts/run_trading_core.sh redeem-account-positions
+```
+
+真实赎回不是 Maker Live，也不会打开 Live arm。执行时必须保持 Maker 为 Shadow、先做在线数据库备份，并一次只处理有限 condition：
+
+```bash
+POLYMARKET_REDEMPTION_ENABLED=1 \
+scripts/run_trading_core.sh redeem-account-positions \
+  --execute \
+  --max-conditions 1 \
+  --confirm 'REDEEM RESOLVED POSITIONS'
+```
+
+执行使用 Polymarket signature type 3 deposit wallet 的官方 relayer batch。状态与规则如下：
+
+- `PREPARED`：签名请求和提交前余额已落库；过期但尚未提交的请求可安全重签。
+- `SUBMITTING` / `SUBMISSION_UNKNOWN`：是否已被外部 relayer 接受无法证明，系统禁止自动重试，避免双提交。
+- `SUBMITTED`：已有 relayer transaction ID；网络超时只继续轮询，不重新提交。
+- `CONFIRMED`：链上 receipt 成功；随后核对条件 Token 已归零及 pUSD/USDC.e 实际增量。
+- `RECONCILED`：不可变赎回账本、仓位 `SETTLED`、链上现金和账户事实全部闭环。
+- `FAILED`：relayer 明确返回失败；必须人工复核，不能静默生成新请求。
+
+正价值仓位应先单独执行并重新同步账户事实；确认现金增量、账本和官方 positions 一致后，才能继续零价值残仓。环境门仅用于当次命令，不应写入持久环境文件。
 
 ## 抵押品资金流
 

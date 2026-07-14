@@ -97,6 +97,13 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - The r22 canary held the same 2 POST_ONLY Shadow BUY orders through six consecutive 5-second samples with zero cancels, zero worker errors, cursor lag between 358 and 1,000 high-rate WS rows, and no Maker/CLOB lock, traceback, backpressure, or reconnect anomaly.
 - The quiet-book correction reduced false feed blocks from 20 markets to one market genuinely missing its current-epoch token snapshot. Nineteen rejected markets now expose their economics score, component scores, missing fields, and reasons instead of being mislabeled as stale feed.
 - Final audit passed SQLite, ledger sealing, reconciliation, ACK_UNKNOWN, duplicate facts, all six watermarks, freshness, facts, and account-truth checks. Live remains fail-closed only on 33 historical imported `unlinked_positions` plus the independent Maker Admission sample requirements.
+
+## r26 account-redemption closure
+
+- The 33 historical blockers are resolved-position inventory held by the signature-type-3 deposit wallet contract, not by the signer EOA. Direct EOA CTF redemption is therefore not a valid execution path.
+- r26 adds a dry-run-first official-relayer deposit-wallet redemption command, one durable attempt per condition, append-only transitions, exact on-chain token balances, preflight simulation, receipt verification, collateral-delta reconciliation, lifecycle settlement and immutable double-entry postings.
+- External submission ambiguity is a first-class fail-closed state. A timeout between submit and acknowledgement is never treated as a safe retry.
+- Redemption is an isolated account-maintenance operation. It does not arm Maker Live, change the r25 strategy/evidence fingerprint, or relax Maker Admission.
 - Dashboard listens only on `100.76.34.30:8787`; Mihomo mixed-port listens only on `127.0.0.1:7890` with `allow-lan: false`. Critical service security exposure improved from 9.0 UNSAFE to 3.8 OK.
 - Release commit `8c2a1b6` is built from Git-tracked files, verified by `SHA256SUMS`, and remains free of `.git`, private/backup trees, pytest caches, and bytecode. `PYTHONDONTWRITEBYTECODE=1` is enforced for the shared runtime.
 - Mihomo fallback selected Hanoi: 3/3 checks succeeded at 535–578 ms; Japan succeeded 1/3 and remains backup only. The official geoblock endpoint reported the Hanoi/VN egress unblocked during deployment.

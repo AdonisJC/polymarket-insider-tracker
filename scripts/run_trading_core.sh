@@ -40,6 +40,7 @@ case "${MODE}" in
   maker-user-stream) exec "${PYTHON}" scripts/trading_core.py maker-user-stream ;;
   maintain-core) exec "${PYTHON}" scripts/trading_core.py maintain-core ;;
   backup-core) shift; exec "${PYTHON}" scripts/trading_core.py backup-core "$@" ;;
+  redeem-account-positions) shift; exec "${PYTHON}" scripts/trading_core.py redeem-account-positions "$@" ;;
   arm-live) shift; exec "${PYTHON}" scripts/trading_core.py arm-live "$@" ;;
   revoke-live) shift; exec "${PYTHON}" scripts/trading_core.py revoke-live "$@" ;;
   dashboard) exec "${PYTHON}" -m trading_core.dashboard_api ;;

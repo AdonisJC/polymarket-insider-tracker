@@ -122,6 +122,8 @@ python -m trading_core.dashboard_api
 
 `maker-fill-atomic-r25` 将每个公开成交对每张 Shadow 订单的队列扣减、零 Fill 观察、真实 Fill 和库存投影合并为一个按 `(order_id, source_event_id)` 去重的 SQLite 事务。进程或周期重放不能再次扣队列，也不能把“刚好吃完 queue_ahead”的成交伪造成 Fill。旧 `trade-through-queue-v1` 证据统一写入不可变 `maker_evidence_invalidation`，保留原始行但不进入新指纹准入、库存保护或终局结算；新证据从 `trade-through-queue-v2-atomic-application` 重新积累。
 
+`account-redemption-r26` 增加真实账户历史仓位的独立赎回状态机。signature type 3 账户的条件 Token 实际位于 deposit wallet 合约，因此赎回通过官方 relayer 的 EIP-712 deposit-wallet batch 提交，而不是让 signer EOA 直接调用 CTF。命令默认只生成计划；真实提交同时要求临时环境门、精确确认短语和单次最大 condition 数。每个 condition 均持久化 PREPARED → SUBMITTING → SUBMITTED → CONFIRMED → RECONCILED 事件；pending 可恢复，提交结果不确定时禁止自动重试，链上 Token 归零、抵押品增量、仓位生命周期和双重账本必须全部一致才算闭环。
+
 Live arm 只是一把短时操作钥匙，不会绕过准入门。首次 Live 之前还必须启动 `maker-user-stream`，并显式设置 `POLYMARKET_CORE_MAKER_LIVE_READY=1`：
 
 ```bash
@@ -144,7 +146,7 @@ python scripts/trading_core.py revoke-live
 
 ```text
 src/trading_core/   做市交易内核（策略、账本、执行、审计、API）
-src/tests/          测试套件（175 tests）
+src/tests/          测试套件（179 tests）
 dashboard/          前端静态资源（index.html / app.js / style.css）
 scripts/            运维入口（run_trading_core.sh / trading_core.py）
 ops/systemd/        systemd 服务模板

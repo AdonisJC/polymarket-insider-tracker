@@ -627,6 +627,66 @@ MIGRATIONS: tuple[str, ...] = (
     BEFORE DELETE ON maker_evidence_invalidation
     BEGIN SELECT RAISE(ABORT, 'maker evidence invalidations are immutable'); END;
     """,
+    """
+    CREATE TABLE IF NOT EXISTS external_redemption_attempt (
+        attempt_id TEXT PRIMARY KEY,
+        condition_id TEXT NOT NULL UNIQUE,
+        owner_address TEXT NOT NULL,
+        wallet_address TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN (
+            'PREPARED','SUBMITTING','SUBMISSION_UNKNOWN','SUBMITTED',
+            'CONFIRMED','RECONCILED','FAILED'
+        )),
+        root_position_ids_json TEXT NOT NULL,
+        items_json TEXT NOT NULL,
+        plan_json TEXT NOT NULL,
+        request_json TEXT NOT NULL,
+        relayer_transaction_id TEXT NOT NULL DEFAULT '',
+        transaction_hash TEXT NOT NULL DEFAULT '',
+        expected_proceeds_usdc REAL NOT NULL CHECK(expected_proceeds_usdc >= 0),
+        pusd_before_usdc REAL NOT NULL CHECK(pusd_before_usdc >= 0),
+        usdce_before_usdc REAL NOT NULL CHECK(usdce_before_usdc >= 0),
+        actual_proceeds_usdc REAL,
+        created_at TEXT NOT NULL,
+        submitted_at TEXT,
+        confirmed_at TEXT,
+        reconciled_at TEXT,
+        updated_at TEXT NOT NULL,
+        error TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_external_redemption_status
+        ON external_redemption_attempt(status,updated_at);
+    CREATE TABLE IF NOT EXISTS external_redemption_event (
+        event_id TEXT PRIMARY KEY,
+        attempt_id TEXT NOT NULL REFERENCES external_redemption_attempt(attempt_id),
+        from_status TEXT NOT NULL,
+        to_status TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_external_redemption_event_attempt
+        ON external_redemption_event(attempt_id,occurred_at,event_id);
+    CREATE TRIGGER IF NOT EXISTS trg_external_redemption_attempt_no_delete
+    BEFORE DELETE ON external_redemption_attempt
+    BEGIN SELECT RAISE(ABORT, 'redemption attempts cannot be deleted'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_external_redemption_attempt_status
+    BEFORE UPDATE OF status ON external_redemption_attempt
+    WHEN NOT (
+        NEW.status = OLD.status
+        OR (OLD.status='PREPARED' AND NEW.status='SUBMITTING')
+        OR (OLD.status='SUBMITTING' AND NEW.status IN ('SUBMISSION_UNKNOWN','SUBMITTED'))
+        OR (OLD.status='SUBMISSION_UNKNOWN' AND NEW.status IN ('SUBMITTED','FAILED'))
+        OR (OLD.status='SUBMITTED' AND NEW.status IN ('CONFIRMED','FAILED'))
+        OR (OLD.status='CONFIRMED' AND NEW.status='RECONCILED')
+    )
+    BEGIN SELECT RAISE(ABORT, 'invalid redemption attempt transition'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_external_redemption_event_no_update
+    BEFORE UPDATE ON external_redemption_event
+    BEGIN SELECT RAISE(ABORT, 'redemption events are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_external_redemption_event_no_delete
+    BEFORE DELETE ON external_redemption_event
+    BEGIN SELECT RAISE(ABORT, 'redemption events are immutable'); END;
+    """,
 )
 
 
