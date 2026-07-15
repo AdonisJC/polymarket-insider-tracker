@@ -5,6 +5,12 @@ MODE="${1:-audit}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 SQLITE_RUNTIME="${POLYMARKET_SQLITE_RUNTIME:-/srv/polymarket-insider-tracker/shared/sqlite/current}"
+if [[ -z "${POLYMARKET_CORE_DB:-}" && -f "${PROJECT_ROOT}/data/trading-core/trading-core-v2.sqlite3" ]]; then
+  # Production releases use a shared data symlink.  Keep ad-hoc operator CLI
+  # invocations on the same canonical database as systemd even when its
+  # EnvironmentFile was not imported into the interactive shell.
+  export POLYMARKET_CORE_DB="${PROJECT_ROOT}/data/trading-core/trading-core-v2.sqlite3"
+fi
 if [[ -f "${SQLITE_RUNTIME}/lib/libsqlite3.so.0" ]]; then
   export LD_LIBRARY_PATH="${SQLITE_RUNTIME}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi

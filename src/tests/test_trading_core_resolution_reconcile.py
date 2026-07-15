@@ -221,6 +221,7 @@ class ClosedMarketResolutionReconcilerTests(unittest.TestCase):
         self.assertIn("reconcile-market-resolutions", service)
         self.assertIn("OnUnitActiveSec=2min", timer)
         self.assertIn("reconcile-market-resolutions)", launcher)
+        self.assertIn("data/trading-core/trading-core-v2.sqlite3", launcher)
 
 
 if __name__ == "__main__":

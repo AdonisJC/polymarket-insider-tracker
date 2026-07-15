@@ -124,6 +124,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - The service appends `MARKET_RESOLVED` only for a closed, non-accepting, order-book-disabled market whose two-token payout is exactly binary or an explicitly confirmed 50/50 split. Ambiguous, partial, conflicting, or unreachable states remain fail-closed.
 - The two-minute timer has its own bounded retry policy and single-instance lock. Repeated runs do not duplicate canonical events, payout projections, or Shadow settlement.
 - Live behavior, quote economics, risk budgets, evidence fingerprint, and Maker Admission are unchanged. Live terminal inventory is valued but never synthetically redeemed by this service.
+- r27a makes interactive `run_trading_core.sh` calls auto-discover the canonical shared v2 database when `POLYMARKET_CORE_DB` is absent. This closes a tooling-only path split without changing systemd behavior or trading state.
 
 ## CLI commands
 

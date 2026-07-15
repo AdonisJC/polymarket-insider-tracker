@@ -179,6 +179,8 @@ scripts/run_trading_core.sh reconcile-market-resolutions
 
 这是 WS 终局消息的独立补偿层。命令只扫描尚无 terminal payout 的非零 Maker 库存；优先使用持久 `market_registry_token`，身份缺失时通过官方 `markets-by-token` 恢复 condition，再用官方 `GET /markets/{condition_id}` 核实终态。未闭市属于正常 pending；网络失败、字段畸形、token 集合冲突、非终态价格或 winner/payout 不一致均退出码 `2` 且不落账。`polymarket-trading-core-resolution-reconcile.timer` 每两分钟运行，追加事实、投影 payout 并幂等结算 Shadow。Live 库存绝不由该任务自动赎回。
 
+生产 release 的 `run_trading_core.sh` 会在交互 shell 未加载 systemd EnvironmentFile 时自动发现共享的 `data/trading-core/trading-core-v2.sqlite3`，避免人工维护命令误建旁路数据库；显式设置 `POLYMARKET_CORE_DB` 时仍以显式值为准。
+
 ```bash
 python scripts/trading_core.py arm-live \
   --operator NAME \
