@@ -37,6 +37,7 @@ case "${MODE}" in
   market-make) exec "${PYTHON}" scripts/trading_core.py market-make ;;
   maker-admission) exec "${PYTHON}" scripts/trading_core.py maker-admission ;;
   maker-reconcile-lifecycle) exec "${PYTHON}" scripts/trading_core.py maker-reconcile-lifecycle ;;
+  reconcile-market-resolutions) shift; exec "${PYTHON}" scripts/trading_core.py reconcile-market-resolutions "$@" ;;
   maker-user-stream) exec "${PYTHON}" scripts/trading_core.py maker-user-stream ;;
   maintain-core) exec "${PYTHON}" scripts/trading_core.py maintain-core ;;
   backup-core) shift; exec "${PYTHON}" scripts/trading_core.py backup-core "$@" ;;

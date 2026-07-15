@@ -23,6 +23,7 @@ Shadow Fill 采用 `trade-through-queue-v1`：同价成交先消耗下单时看�
 9. `maker_settlement` 是不可更新、不可删除的终态经济事实。Shadow 在结算确认后幂等落账；Live 只做终态估值，必须等待赎回/账户真值确认后才增加可用现金。
 10. 终局解析同时接受显式 payout vector、winner token 和 Polymarket 的等额文本格式（如 `Yes: 0.5, No: 0.5`）。解析器升级不得改写历史投影；旧 REJECTED 保留，版本化修正以新的不可变记录追加，已有 terminal payout 后不再被旧拒绝阻断。
 11. Shadow 成交应用必须按 `(order_id, source_event_id)` 幂等；队列扣减、零 Fill 应用、Fill 和库存更新必须处于同一事务。任何 `trade-through-queue-v1` 历史 Fill 都属于失效证据，不得满足 Admission。
+12. 终局事实不得只依赖一次性 WS 消息。非零 Maker 库存缺少 payout 时，独立 REST 补偿只接受官方闭市、停止接单、关闭 order book 且 payout/winner 完全一致的终态；模糊状态禁止猜测，Live 禁止自动赎回。
 
 ## 报价盈利门
 

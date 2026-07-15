@@ -146,6 +146,30 @@ class PolymarketCLOBAPI:
             raise SourceCoverageError("CLOB book is missing executable two-sided depth")
         return {"token_id": token_id, "bids": bids, "asks": asks, "raw": dict(payload)}
 
+    def market(self, condition_id: str) -> dict[str, Any]:
+        """Return one official CLOB market record by condition ID."""
+
+        if not condition_id:
+            raise ValueError("condition_id is required")
+        return self._market_payload(f"/markets/{condition_id}")
+
+    def market_by_token(self, token_id: str) -> dict[str, Any]:
+        """Return the official CLOB market record containing ``token_id``."""
+
+        if not token_id:
+            raise ValueError("token_id is required")
+        return self._market_payload(f"/markets-by-token/{token_id}")
+
+    def _market_payload(self, path: str) -> dict[str, Any]:
+        response = self.session.get(f"{CLOB_API}{path}", timeout=self.timeout)
+        if getattr(response, "status_code", None) == 404:
+            raise SourceCoverageError("CLOB market is unavailable")
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, Mapping):
+            raise SourceCoverageError("CLOB market returned a malformed payload")
+        return dict(payload)
+
     @staticmethod
     def _levels(value: Any) -> tuple[dict[str, float], ...]:
         if not isinstance(value, list):

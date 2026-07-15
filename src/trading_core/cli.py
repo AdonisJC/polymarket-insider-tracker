@@ -436,6 +436,56 @@ def command_maker_admission(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 2
 
 
+def command_reconcile_market_resolutions(args: argparse.Namespace) -> int:
+    """Backfill missed terminal facts, project them, and settle Shadow inventory."""
+
+    from .event_store import EventStore
+    from .maker_store import MakerStore
+    from .market_lifecycle import MarketLifecycleStore
+    from .resolution_reconcile import ClosedMarketResolutionReconciler
+
+    config = CoreConfig.from_env()
+    db = _database(args.db)
+    source_report = ClosedMarketResolutionReconciler(
+        db,
+        EventStore(db, migrate=False),
+    ).run(max_markets=args.max_markets)
+    lifecycle = MarketLifecycleStore(db)
+    projection = {"scanned": 0, "applied": 0, "duplicate": 0, "conflict": 0, "rejected": 0}
+    while True:
+        batch = lifecycle.project_resolutions(limit=args.batch_size)
+        for key in projection:
+            projection[key] += int(getattr(batch, key))
+        if batch.scanned < args.batch_size:
+            break
+
+    store = MakerStore(db)
+    inventory_tokens = store.open_inventory_tokens(config.mode)
+    payouts = lifecycle.terminal_payouts(inventory_tokens)
+    settlements = (
+        store.settle_shadow_inventory(payouts)
+        if config.mode is ExecutionMode.SHADOW else []
+    )
+    remaining_tokens = store.open_inventory_tokens(config.mode)
+    blocking_issues = lifecycle.blocking_issue_count(remaining_tokens)
+    result = {
+        "mode": config.mode.value,
+        "source_reconciliation": source_report.as_dict(),
+        "resolution_projection": projection,
+        "settlements": settlements,
+        "remaining_inventory_tokens": remaining_tokens,
+        "blocking_resolution_issues": blocking_issues,
+    }
+    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+    healthy = (
+        source_report.healthy
+        and projection["conflict"] == 0
+        and projection["rejected"] == 0
+        and blocking_issues == 0
+    )
+    return 0 if healthy else 2
+
+
 def command_maker_reconcile_lifecycle(args: argparse.Namespace) -> int:
     from .maker_store import IncompleteMakerValuationError, MakerStore
     from .market_lifecycle import MarketLifecycleStore
@@ -676,6 +726,13 @@ def parser() -> argparse.ArgumentParser:
     )
     maker_lifecycle.add_argument("--batch-size", type=int, default=1000)
     maker_lifecycle.set_defaults(func=command_maker_reconcile_lifecycle)
+    resolution_reconcile = subcommands.add_parser(
+        "reconcile-market-resolutions",
+        help="recover missed official CLOB terminal facts and settle Shadow inventory",
+    )
+    resolution_reconcile.add_argument("--max-markets", type=int, default=100)
+    resolution_reconcile.add_argument("--batch-size", type=int, default=1000)
+    resolution_reconcile.set_defaults(func=command_reconcile_market_resolutions)
     maker_user = subcommands.add_parser(
         "maker-user-stream", help="ingest authenticated confirmed maker fills"
     )

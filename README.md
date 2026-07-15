@@ -40,6 +40,7 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 | `maker_worker.py` | 做市 worker（报价 → 挂单 → 撤单 → 重新报价循环） |
 | `maker_store.py` | 可审计订单状态、不可变 Fill、库存成本和 PnL 投影 |
 | `market_lifecycle.py` | 持久 market/token 身份、结算 payout、冲突隔离和确定性重放 |
+| `resolution_reconcile.py` | 对非零 Maker 库存查询官方闭市状态，补偿错过的 WS 终局事件 |
 | `maker_user_stream.py` | 认证用户频道，只接纳 CONFIRMED 实盘成交 |
 | `maker_gate.py` | Maker 专用 fail-closed 实盘闸门与资金预算 |
 | `maker_admission.py` | Shadow 前向收益、置信下界与回撤准入 |
@@ -57,6 +58,7 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 - `shadow / live` 永久隔离，不允许样本不足时跨模式回退。
 - PnL 只能由 Fill、费用、返利和实时库存估值派生；Shadow Fill 明确标记其队列模型版本。
 - 活跃库存按健康双边盘口估值；已确认结算库存按 payout vector 估值并通过不可变 `maker_settlement` 落账，绝不把缺失盘口猜成零。
+- 闭市结果不依赖一次性 WS 消息：库存驱动的 REST 补偿只接受官方、完整、无歧义的终局向量；超时、半终态或冲突结果继续 fail-closed。
 - Live 必须同时满足：`mode=live`、全局开关、Maker 专用开关、有效 Maker Admission、完整新鲜数据水位、认证用户频道、最新账户真值、无未解释差异、短时数据库 arm。
 - POST_ONLY 确保做市单不会意外吃单——会穿越对手最优价时订单被拒绝而非变成 taker 单。
 - POST_ONLY 只保证订单身份，不保证成交、价差收入或盈利；库存重估、逆向选择、费用和排队失败仍可能令净 PnL 为负。
@@ -99,6 +101,7 @@ python scripts/trading_core.py stream-clob --token-file data/runtime/active-toke
 python scripts/trading_core.py market-make-once    # 单次报价
 python scripts/trading_core.py market-make           # 持续循环
 python scripts/trading_core.py maker-admission       # 发布统计准入结果
+python scripts/trading_core.py reconcile-market-resolutions  # 补偿错过的闭市终局
 ```
 
 导入外部持仓到账本：
@@ -124,6 +127,8 @@ python -m trading_core.dashboard_api
 
 `account-redemption-r26` 增加真实账户历史仓位的独立赎回状态机。signature type 3 账户的条件 Token 实际位于 deposit wallet 合约，因此赎回通过官方 relayer 的 EIP-712 deposit-wallet batch 提交，而不是让 signer EOA 直接调用 CTF。V2 下标准与 NegRisk 仓位都必须经过官方 collateral adapter：adapter 销毁旧 CTF Token、领取 USDC.e 并在同一交易中包装成 pUSD；直接调用旧 CTF 只会留下不被 CLOB V2 计入 cash 的 USDC.e。命令默认只生成计划；真实提交同时要求临时环境门、精确确认短语和单次最大 condition 数。每个 condition 均持久化 PREPARED → SUBMITTING → SUBMITTED → CONFIRMED → RECONCILED 事件；pending 可恢复，提交结果不确定时禁止自动重试，链上 Token 归零、抵押品净增量、仓位生命周期和双重账本必须全部一致才算闭环。
 
+`resolution-reconcile-r27` 消除终局生命周期的单点依赖：每两分钟从 Shadow/Live 的非零 Maker 库存反查持久 market/token 身份，再查询官方 CLOB market 状态。只有 `closed=true`、停止接单、关闭 order book，且两个 Token 的 payout 严格为 `0/1` 或官方确认的 `0.5/0.5` 时，才追加一个幂等 `MARKET_RESOLVED` 事实。随后复用既有投影和 Shadow 结算；Live 仍只取得终态估值，不自动伪造赎回现金。该版本不放宽经济性门、不改变报价参数，也不重置 Admission 证据。
+
 Live arm 只是一把短时操作钥匙，不会绕过准入门。首次 Live 之前还必须启动 `maker-user-stream`，并显式设置 `POLYMARKET_CORE_MAKER_LIVE_READY=1`：
 
 ```bash
@@ -146,7 +151,7 @@ python scripts/trading_core.py revoke-live
 
 ```text
 src/trading_core/   做市交易内核（策略、账本、执行、审计、API）
-src/tests/          测试套件（188 tests）
+src/tests/          测试套件（196 tests）
 dashboard/          前端静态资源（index.html / app.js / style.css）
 scripts/            运维入口（run_trading_core.sh / trading_core.py）
 ops/systemd/        systemd 服务模板

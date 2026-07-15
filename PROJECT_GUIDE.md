@@ -1,8 +1,8 @@
 # Polymarket 做市系统项目指南
 
-> 最后更新：2026-07-11
+> 最后更新：2026-07-15
 > 适用部署：神舟主机 `/srv/polymarket-insider-tracker`
-> 当前版本：maker-bootstrap-r22（WS 冷启动、静态盘口新鲜度与前向证据修复）
+> 当前版本：resolution-reconcile-r27（官方闭市结果补偿与库存终局闭环）
 
 ---
 
@@ -113,7 +113,7 @@ ask_price = reservation_price + half_spread
 
 | 模式 | 说明 | Venue |
 |---|---|---|
-| shadow | 真实行情、保守队列成交模型，不提交真实订单 | trade-through-queue-v1 |
+| shadow | 真实行情、保守队列成交模型，不提交真实订单 | trade-through-queue-v2-atomic-application |
 | live | 真实做市，提交 GTC POST_ONLY 限价单 | PyClobVenue（py-clob-client） |
 
 ### 5.2 意图状态机
@@ -182,6 +182,7 @@ PROPOSED → RISK_RESERVED → PREFLIGHT_OK → SUBMITTING
 | polymarket-trading-core-audit | 每 5 分钟 | 系统审计 |
 | polymarket-trading-core-universe | 每 15 分钟 | 市场宇宙刷新 |
 | polymarket-trading-core-maker-admission | 每天 | 发布 Maker 前向统计准入 |
+| polymarket-trading-core-resolution-reconcile | 每 2 分钟 | 补偿错过的官方闭市结果并幂等结算 Shadow 库存 |
 | polymarket-smart-money-onchain-indexer | 每 3 分钟 | Polygon OrderFilled 索引 |
 | polymarket-smart-money-account-truth | 每 5 分钟 | 账户真值发布 |
 | polymarket-smart-money-log-cleanup | 每天 | 日志清理 |
@@ -241,7 +242,7 @@ curl http://localhost:8787/api/overview
 ## 10. r22 当前结论
 
 - 生产运行：CLOB、Dashboard、Maker Shadow 正常常驻，Maker Admission 定时器已启用；认证 Maker User Stream 在 Shadow 阶段按设计停用。
-- Shadow 行为：使用真实公开成交、下单时队列前置量和严格价格穿透规则生成 `trade-through-queue-v1` Fill；禁止无库存裸 SELL，跨数据缺口订单不得补记 Fill。
+- Shadow 行为：使用真实公开成交、下单时队列前置量和严格价格穿透规则，通过 `trade-through-queue-v2-atomic-application` 原子生成 Fill；禁止无库存裸 SELL，跨数据缺口订单不得补记 Fill。
 - 行情架构：广域目录与热执行宇宙分离；最多 40 个候选市场进入完整 CLOB 订阅，Maker 再按成交到达率、队列、深度、markout、奖励约束和到期风险选择最多 20 个市场。
 - 故障边界：当前连接 epoch 的 Token 快照、真实盘口新鲜度和双边深度同时通过才可报价；单市场异常只撤对应 YES/NO，账户/用户流/未知订单才触发全局 kill switch。
 - 性能与稳定性：WebSocket 事件使用 `0.5s / 1000 events / 500 frames` 有界微批并与 shard 水位单事务落库；REST 每分钟最多渐进补偿 6 个 Token、单请求 3 秒，不能拖住健康市场。稳定报价保留队列位置，默认每 `5s` 发起下一次检查。

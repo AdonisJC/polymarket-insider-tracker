@@ -1,0 +1,12 @@
+[Unit]
+Description=Polymarket trading-core terminal market resolution reconciliation timer
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Persistent=true
+RandomizedDelaySec=15s
+
+[Install]
+WantedBy=timers.target

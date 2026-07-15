@@ -61,7 +61,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
-6. `python -m unittest discover -s src/tests` passes (188 tests)
+6. `python -m unittest discover -s src/tests` passes (196 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
 ## r23 promotion contract
@@ -116,6 +116,14 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 - Release commit `8c2a1b6` is built from Git-tracked files, verified by `SHA256SUMS`, and remains free of `.git`, private/backup trees, pytest caches, and bytecode. `PYTHONDONTWRITEBYTECODE=1` is enforced for the shared runtime.
 - Mihomo fallback selected Hanoi: 3/3 checks succeeded at 535–578 ms; Japan succeeded 1/3 and remains backup only. The official geoblock endpoint reported the Hanoi/VN egress unblocked during deployment.
 - Consistent pre-r20 backup (WAL checkpoint clean, SHA-256 verified): `/srv/polymarket-insider-tracker/shared/backups/r20-pre-consistent-20260712T044628Z`.
+
+## r27 terminal-resolution reconciliation
+
+- Non-zero Maker inventory without a durable terminal payout is now the source of truth for reconciliation scope; the active Gamma universe is intentionally not used because closed markets disappear from that view.
+- Durable `market_registry_token` identity is preferred. Missing identity is recovered only through official CLOB `markets-by-token`, then the condition is verified through official `GET /markets/{condition_id}`.
+- The service appends `MARKET_RESOLVED` only for a closed, non-accepting, order-book-disabled market whose two-token payout is exactly binary or an explicitly confirmed 50/50 split. Ambiguous, partial, conflicting, or unreachable states remain fail-closed.
+- The two-minute timer has its own bounded retry policy and single-instance lock. Repeated runs do not duplicate canonical events, payout projections, or Shadow settlement.
+- Live behavior, quote economics, risk budgets, evidence fingerprint, and Maker Admission are unchanged. Live terminal inventory is valued but never synthetically redeemed by this service.
 
 ## CLI commands
 

@@ -4,7 +4,7 @@ from io import BytesIO
 import unittest
 from zipfile import ZipFile
 
-from trading_core.polymarket_api import PolymarketDataAPI, SourceCoverageError
+from trading_core.polymarket_api import PolymarketCLOBAPI, PolymarketDataAPI, SourceCoverageError
 
 
 ADDRESS = "0x" + "a" * 40
@@ -34,6 +34,17 @@ class FakeSession:
 
 
 class TradingCoreAPITests(unittest.TestCase):
+    def test_clob_market_endpoints_are_public_and_identity_scoped(self):
+        session = FakeSession([
+            FakeResponse({"condition_id": "condition-1", "tokens": []}),
+            FakeResponse({"condition_id": "condition-1", "tokens": []}),
+        ])
+        api = PolymarketCLOBAPI(session=session)
+        self.assertEqual(api.market("condition-1")["condition_id"], "condition-1")
+        self.assertEqual(api.market_by_token("token-1")["condition_id"], "condition-1")
+        self.assertTrue(session.calls[0][0].endswith("/markets/condition-1"))
+        self.assertTrue(session.calls[1][0].endswith("/markets-by-token/token-1"))
+
     def test_short_page_does_not_terminate_pagination(self):
         session = FakeSession([FakeResponse([{"id": 1}]), FakeResponse([{"id": 2}]), FakeResponse([])])
         result = PolymarketDataAPI(session=session).positions(ADDRESS)

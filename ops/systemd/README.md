@@ -20,6 +20,7 @@
   -> polymarket-trading-core-maker-admission.timer    每天：Maker 统计准入
   -> polymarket-trading-core-geoblock.timer          每 5 分钟：交易出口地域资格
   -> polymarket-trading-core-maintenance.timer       每 15 分钟：有界盘口投影维护
+  -> polymarket-trading-core-resolution-reconcile.timer 每 2 分钟：官方闭市结果补偿与 Shadow 库存结算
   -> polymarket-trading-core-backup.timer            每天：一致性在线备份
 
 基础设施定时器（保留）：
@@ -63,6 +64,7 @@ sudo systemctl enable --now \
   polymarket-trading-core-geoblock.timer \
   polymarket-trading-core-maker.service \
   polymarket-trading-core-maker-admission.timer \
+  polymarket-trading-core-resolution-reconcile.timer \
   polymarket-trading-core-maintenance.timer \
   polymarket-trading-core-backup.timer
 ```
@@ -75,7 +77,7 @@ sudo systemctl enable --now \
 scripts/run_trading_core.sh <mode>
 ```
 
-可用模式：`init` / `audit` / `account-sync` / `onchain-cache-sync` / `collateral-sync` / `rebuild-history` / `clob-stream` / `shadow-once` / `refresh-universe` / `geoblock-check` / `import-external-positions` / `market-make-once` / `market-make` / `maker-admission` / `maker-user-stream` / `maintain-core` / `backup-core` / `arm-live` / `revoke-live` / `dashboard`
+可用模式：`init` / `audit` / `account-sync` / `onchain-cache-sync` / `collateral-sync` / `rebuild-history` / `clob-stream` / `shadow-once` / `refresh-universe` / `geoblock-check` / `import-external-positions` / `market-make-once` / `market-make` / `maker-admission` / `maker-reconcile-lifecycle` / `reconcile-market-resolutions` / `maker-user-stream` / `maintain-core` / `backup-core` / `arm-live` / `revoke-live` / `dashboard`
 
 生产 Dashboard 必须通过 `POLYMARKET_DASHBOARD_HOST` 绑定主机的 Tailscale IPv4；默认 localhost，禁止 `0.0.0.0`。服务单元设置 `PYTHONDONTWRITEBYTECODE=1`，release 目录不得生成运行时 bytecode。
 

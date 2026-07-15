@@ -1,0 +1,17 @@
+[Unit]
+Description=Polymarket trading-core terminal market resolution reconciliation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/srv/polymarket-insider-tracker/current
+EnvironmentFile=/srv/polymarket-insider-tracker/shared/polymarket-smart-money.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/flock --exclusive --wait 50 /run/polymarket-trading-core-resolution-reconcile.lock /srv/polymarket-insider-tracker/current/scripts/run_trading_core.sh reconcile-market-resolutions --max-markets 100
+TimeoutStartSec=90
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

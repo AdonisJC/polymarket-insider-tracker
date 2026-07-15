@@ -98,10 +98,14 @@ def _source_fact_content(event: CanonicalEvent) -> dict[str, Any]:
     keeps the original conservative availability/ingestion timestamps.
     """
     content = _event_content(event)
-    if event.event_type in {"MARKET_METADATA_SNAPSHOT", "ACCOUNT_POSITION"}:
+    if event.event_type in {"MARKET_METADATA_SNAPSHOT", "ACCOUNT_POSITION"} or (
+        event.source == "clob_market_rest" and event.event_type == "MARKET_RESOLVED"
+    ):
         # For content-addressed snapshots, event_time is the poll time.  The
         # watermark proves later re-observation; identical content must not
-        # create another fact or conflict with the first observation.
+        # create another fact or conflict with the first observation.  The
+        # REST resolution is likewise terminal state observed by polling; its
+        # first availability remains stored even if two operators race.
         content.pop("event_time")
     content.pop("available_at")
     content.pop("ingested_at")

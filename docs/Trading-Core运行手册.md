@@ -1,7 +1,7 @@
 # Trading Core 运行手册
 
-> 最后更新：2026-07-14
-> 当前版本：account-redemption-r26k（r25 做市证据合同 + deposit-wallet 历史仓位赎回闭环 + 热库备份修复）
+> 最后更新：2026-07-15
+> 当前版本：resolution-reconcile-r27（r26 账户闭环 + 官方闭市结果补偿）
 
 ## 安全默认值
 
@@ -171,6 +171,14 @@ scripts/run_trading_core.sh maker-reconcile-lifecycle
 
 只消费已经进入 `canonical_event` 的结算事实，不访问交易接口。命令会重放 `MARKET_RESOLVED`、生成逐 token payout、幂等结算 Shadow Maker 库存并输出 lifetime metrics。重复执行不会重复确认收益。Live 模式只投影终态估值，不会伪造赎回或提前增加自由现金。若同一市场出现冲突 payout，相关库存保持隔离且退出码为 `2`。
 
+### `reconcile-market-resolutions`
+
+```bash
+scripts/run_trading_core.sh reconcile-market-resolutions
+```
+
+这是 WS 终局消息的独立补偿层。命令只扫描尚无 terminal payout 的非零 Maker 库存；优先使用持久 `market_registry_token`，身份缺失时通过官方 `markets-by-token` 恢复 condition，再用官方 `GET /markets/{condition_id}` 核实终态。未闭市属于正常 pending；网络失败、字段畸形、token 集合冲突、非终态价格或 winner/payout 不一致均退出码 `2` 且不落账。`polymarket-trading-core-resolution-reconcile.timer` 每两分钟运行，追加事实、投影 payout 并幂等结算 Shadow。Live 库存绝不由该任务自动赎回。
+
 ```bash
 python scripts/trading_core.py arm-live \
   --operator NAME \
@@ -209,14 +217,14 @@ scripts/run_trading_core.sh backup-core \
 
 - `maintain-core` 每 15 分钟删除超过 120 分钟的 mid 样本和超过 24 小时的非活跃盘口状态，只处理可重建投影，不删除 `canonical_event`、订单、Fill、账本或指标。
 - `backup-core` 使用 SQLite `VACUUM INTO` 在线生成压缩的一致性快照，并在原子发布前执行 `quick_check`。持续写入会让增量 Backup API 反复重启，因此禁止恢复旧实现，也禁止用裸 `cp`、`immutable=1` 或 `nolock` 复制/检查活跃 WAL 数据库。
-- `polymarket-trading-core-maintenance.timer` 与 `polymarket-trading-core-backup.timer` 各自使用独立的单实例 `flock`；备份不会再长期占用维护锁。异常退出留下的受控 partial 会在下次备份开始前清理。
+- `polymarket-trading-core-maintenance.timer`、`polymarket-trading-core-resolution-reconcile.timer` 与 `polymarket-trading-core-backup.timer` 各自使用独立的单实例 `flock`；备份不会再长期占用维护锁。异常退出留下的受控 partial 会在下次备份开始前清理。
 
 ## 验证
 
 ```bash
-python -m unittest discover -s src/tests -v   # 175 tests
+python -m unittest discover -s src/tests -v   # 196 tests
 python -m compileall -q src scripts/trading_core.py
 git diff --check
 ```
 
-当前 r26k 生产合同：CLOB、Dashboard、Maker Shadow 应正常；盘口状态必须来自当前 epoch 的真实 WS 快照及后续增量，mid/成交历史必须覆盖 markout 时间窗口。REST 只允许作为不阻塞、不覆盖更新 WS 盘口且对硬覆盖缺失带退避的后台修复。Shadow 公开成交必须通过按 `(order_id, source_event_id)` 去重的原子应用更新队列、Fill 和库存；已失效的 v1 证据不得进入可信统计或准入。SQLite 必须通过运行时版本门和 `quick_check`。33 个历史持仓已经完成赎回、账本结算与官方账户对账，`unlinked_positions=0`。账户全量分页水位的覆盖终点是本次抓取的 `observed_at`，不是某条历史仓位的 `endDate`。Live 开关仍保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`；新 evidence profile 必须从零满足 Maker Admission，技术审计通过不能解释为盈利能力已经成立。
+当前 r27 生产合同：CLOB、Dashboard、Maker Shadow 应正常；盘口状态必须来自当前 epoch 的真实 WS 快照及后续增量，mid/成交历史必须覆盖 markout 时间窗口。盘口 REST 只允许作为不阻塞、不覆盖更新 WS 的后台修复；闭市 REST 是独立的库存驱动终局补偿，只能追加经严格校验的官方 payout。Shadow 公开成交必须通过按 `(order_id, source_event_id)` 去重的原子应用更新队列、Fill 和库存；已失效的 v1 证据不得进入可信统计或准入。SQLite 必须通过运行时版本门和 `quick_check`。33 个历史持仓已经完成赎回、账本结算与官方账户对账，`unlinked_positions=0`。账户全量分页水位的覆盖终点是本次抓取的 `observed_at`，不是某条历史仓位的 `endDate`。Live 开关仍保持关闭且不得存在真实 Maker 单、arm 或 `ACK_UNKNOWN`；新 evidence profile 必须从零满足 Maker Admission，技术审计通过不能解释为盈利能力已经成立。
