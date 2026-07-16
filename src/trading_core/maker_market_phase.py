@@ -149,6 +149,11 @@ class MarketPhasePolicy:
         raw = str(value or "").strip()
         if not raw:
             return None
+        # Gamma sometimes emits an ISO-8601 offset as ``+00`` rather than
+        # ``+00:00``.  Python 3.10 rejects that valid short-offset form, which
+        # must never turn a known scheduled start into a missing cutoff.
+        if len(raw) >= 3 and raw[-3] in {"+", "-"} and raw[-2:].isdigit():
+            raw = f"{raw}:00"
         try:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:

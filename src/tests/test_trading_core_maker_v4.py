@@ -71,6 +71,18 @@ class TestMarketPhasePolicy(unittest.TestCase):
         self.assertEqual(decision.phase, MarketPhase.EXIT_ONLY)
         self.assertEqual(decision.cutoff_source, "game_start_time")
 
+    def test_gamma_short_utc_offset_cannot_bypass_in_play_gate(self):
+        decision = MarketPhasePolicy().evaluate(
+            MarketContext(
+                "market", "event", ("yes", "no"),
+                end_date="2026-07-23T00:00:00Z",
+                game_start_time="2026-07-16 01:30:00+00",
+            ),
+            observed_at=NOW + timedelta(hours=2),
+        )
+        self.assertEqual(decision.phase, MarketPhase.EXIT_ONLY)
+        self.assertEqual(decision.cutoff_source, "game_start_time")
+
     def test_missing_structured_cutoff_fails_closed(self):
         decision = MarketPhasePolicy().evaluate(
             MarketContext("market", "event", ("yes", "no")), observed_at=NOW,
