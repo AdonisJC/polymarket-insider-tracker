@@ -2,7 +2,7 @@
 
 ## 2026-07-16 maker-condition-v4 rollout
 
-- Production label: `20260716-maker-condition-v4b` (the immutable release directory also carries the Git short SHA).
+- Production release: `20260716-maker-condition-v4c-final`.
 - Runtime remains `shadow`; `POLYMARKET_CORE_LIVE_ENABLED=0`, there are no active Live orders and no active Live arm.
 - Strategy/evidence identities are `maker-condition-v4` and `maker-feed-v4:<critical-config fingerprint>`. Older v3 fills, PnL and inventory remain auditable, but cannot satisfy or contaminate v4 Admission.
 - The quote planner now operates at binary-condition level: it evaluates every pending BUY-fill subset, recognizes only complete equal-share YES/NO sets as bounded terminal value, and enforces condition and portfolio worst-case-loss limits before orders are reserved.
@@ -10,6 +10,7 @@
 - Admission uses actual fill markouts, fixed independent resolved-event samples and event-block bootstrap confidence bounds. It requires at least 28 days, 500 fills, 50 closed independent events, positive conservative evidence and complete-enough markout coverage.
 - Missing or one-sided data is quarantined per market/condition. It does not trigger a portfolio-wide kill switch unless a genuinely global invariant fails.
 - Historical lifetime valuation is intentionally isolated from current v4 exact metrics. An unvalued legacy position is reported as `historical_lifetime_valuation_incomplete` and cannot erase current v4 risk or PnL evidence.
+- Gamma short UTC offsets such as `+00` are normalized at the market-phase boundary, so an already-started scheduled event cannot be mistaken for a normal pre-event market on Python 3.10.
 - Database schema is version 11 and includes immutable `maker_fill_markout` and `maker_reward_receipt` evidence tables.
 - Pre-migration recovery point: `/srv/polymarket-insider-tracker/shared/backups/v4-pre-maintenance-20260716T023043Z`; its copied database passed `quick_check` and its recorded SHA-256 was verified.
 - Verification at rollout: 207 local tests passed; database `quick_check` passed; reconciliation had no open breaks; unlinked positions, unknown orders, Live orders and Live arms were all zero.
