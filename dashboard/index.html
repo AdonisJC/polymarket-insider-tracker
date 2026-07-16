@@ -3,399 +3,192 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Polymarket Market Maker</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <meta name="color-scheme" content="dark" />
+  <title>Polymarket · Maker v4 控制台</title>
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
-  <aside class="sidebar" id="sidebar">
-    <div class="sidebar-brand">
-      <span class="sidebar-logo">◆</span>
-      <span class="sidebar-title">Polymarket</span>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">P</div>
+      <div>
+        <strong>Polymarket</strong>
+        <span>Maker v4 控制台</span>
+      </div>
     </div>
-    <div class="sidebar-subtitle">Market Maker Dashboard</div>
 
-    <nav class="sidebar-nav">
-      <a href="#overview" class="nav-item active" data-page="overview">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="7" height="9"/><rect x="14" y="3" width="7" height="5"/><rect x="14" y="12" width="7" height="9"/><rect x="3" y="16" width="7" height="5"/></svg>
-        系统概览
-      </a>
-      <a href="#maker" class="nav-item" data-page="maker">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>
-        做市状态
-      </a>
-      <a href="#account" class="nav-item" data-page="account">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-        账户与对账
-      </a>
-      <a href="#positions" class="nav-item" data-page="positions">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M20 12V8H6a2 2 0 0 1-2-2 2 2 0 0 1 2-2h12v4"/><path d="M4 6v12a2 2 0 0 0 2 2h14v-4"/><path d="M18 12a2 2 0 0 0 0 4h4v-4h-4z"/></svg>
-        持仓管理
-      </a>
-      <a href="#ledger" class="nav-item" data-page="ledger">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2v20h16V2z"/><path d="M8 6h8M8 10h8M8 14h6"/></svg>
-        账本流水
-      </a>
-      <a href="#signals" class="nav-item" data-page="signals">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
-        信号决策
-      </a>
-      <a href="#services" class="nav-item" data-page="services">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 2l2 7h7l-5.5 4 2 7L12 16l-5.5 4 2-7L3 9h7z"/></svg>
-        服务状态
-      </a>
+    <nav class="nav" aria-label="主导航">
+      <button class="nav-item active" data-page="cockpit" type="button">
+        <svg viewBox="0 0 24 24"><path d="M4 13h6V4H4v9Zm0 7h6v-4H4v4Zm10 0h6v-9h-6v9Zm0-16v4h6V4h-6Z"/></svg>
+        前向准入
+      </button>
+      <button class="nav-item" data-page="evidence" type="button">
+        <svg viewBox="0 0 24 24"><path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 12 3-3 2 2 5-6 2 2v7H7v-2Z"/></svg>
+        成交证据
+      </button>
+      <button class="nav-item" data-page="risk" type="button">
+        <svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5.1 3.4 9.7 8 11 4.6-1.3 8-5.9 8-11V5l-8-3Zm0 5 4 2v3c0 2.6-1.6 5.2-4 6.4C9.6 17.2 8 14.6 8 12V9l4-2Z"/></svg>
+        风险与订单
+      </button>
+      <button class="nav-item" data-page="system" type="button">
+        <svg viewBox="0 0 24 24"><path d="M4 5h16v4H4V5Zm0 6h16v8H4v-8Zm3 2v2h2v-2H7Zm4 0v2h6v-2h-6Z"/></svg>
+        系统健康
+      </button>
     </nav>
 
+    <div class="sidebar-status">
+      <div class="identity-line"><span>模式</span><strong id="side-mode">—</strong></div>
+      <div class="identity-line"><span>策略</span><strong id="side-strategy">—</strong></div>
+      <div class="identity-line"><span>证据</span><strong id="side-evidence">—</strong></div>
+    </div>
+
     <div class="sidebar-footer">
-      <button id="refresh-btn" class="sidebar-btn" type="button">
-        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-        手动刷新
+      <button id="refresh-btn" class="refresh-button" type="button">
+        <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7L20 19v-6h-6l2.3 2.3A6 6 0 1 1 18 11h2Z"/></svg>
+        立即刷新
       </button>
-      <div id="last-updated" class="last-updated">--</div>
-      <div id="mode-badge" class="mode-badge">--</div>
+      <span id="last-updated">等待数据</span>
     </div>
   </aside>
 
-  <main class="main-content" id="main-content">
-
-    <!-- Page: Overview -->
-    <div class="page" id="page-overview">
-      <div class="page-header">
-        <h2>系统概览</h2>
-        <p>Avellaneda-Stoikov 做市系统全局状态</p>
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">FORWARD EVIDENCE · SHADOW ONLY</div>
+        <h1 id="page-title">前向准入控制台</h1>
       </div>
-      <div class="metric-row" id="overview-metrics">
-        <div class="metric-card">
-          <div class="metric-label">运行模式</div>
-          <div class="metric-value" id="ov-mode">--</div>
+      <div class="topbar-status">
+        <span id="worker-dot" class="status-dot"></span>
+        <div><strong id="worker-status">读取中</strong><small id="worker-cycle">—</small></div>
+        <span id="gate-badge" class="badge neutral">UNKNOWN</span>
+      </div>
+    </header>
+
+    <div id="error-banner" class="alert danger hidden" role="alert"></div>
+
+    <section id="page-cockpit" class="page">
+      <div class="hero-panel">
+        <div class="hero-copy">
+          <span class="hero-kicker">Maker Admission v4</span>
+          <h2 id="admission-headline">正在读取正式准入状态</h2>
+          <p id="admission-subtitle">旧 v3 证据不会计入本页。所有数值均绑定当前 strategy/evidence identity。</p>
+          <div class="hero-meta">
+            <span>正式快照 <strong id="admission-time">—</strong></span>
+            <span>查询耗时 <strong id="query-ms">—</strong></span>
+          </div>
         </div>
-        <div class="metric-card">
-          <div class="metric-label">总权益 (USDC)</div>
-          <div class="metric-value" id="ov-equity">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">现金 (USDC)</div>
-          <div class="metric-value" id="ov-cash">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">持仓市值 (USDC)</div>
-          <div class="metric-value" id="ov-positions-value">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">活跃 Token</div>
-          <div class="metric-value" id="ov-active-tokens">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">做市挂单</div>
-          <div class="metric-value" id="ov-resting-orders">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">持仓数</div>
-          <div class="metric-value" id="ov-position-count">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">对账断裂</div>
-          <div class="metric-value" id="ov-open-breaks">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">账本批次</div>
-          <div class="metric-value" id="ov-ledger-batches">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">信号总数</div>
-          <div class="metric-value" id="ov-signal-total">--</div>
+        <div id="admission-ring" class="progress-ring" style="--progress:0">
+          <div><strong id="admission-core-progress">0%</strong><span>核心里程碑</span></div>
         </div>
       </div>
 
-      <div class="status-grid">
-        <div class="status-card">
-          <h3>审计结果</h3>
-          <div id="ov-audit" class="status-list"></div>
-        </div>
-        <div class="status-card">
-          <h3>数据新鲜度</h3>
-          <div id="ov-watermarks" class="status-list"></div>
-        </div>
-      </div>
-    </div>
+      <div id="core-progress-grid" class="progress-grid"></div>
 
-    <!-- Page: Maker -->
-    <div class="page hidden" id="page-maker">
-      <div class="page-header">
-        <h2>做市状态</h2>
-        <p>Avellaneda-Stoikov 报价引擎运行状态</p>
-      </div>
-      <div class="metric-row" id="maker-metrics">
-        <div class="metric-card">
-          <div class="metric-label">运行状态</div>
-          <div class="metric-value" id="mk-running">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">最近报价时间</div>
-          <div class="metric-value" id="mk-last-cycle">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">评估 Token 数</div>
-          <div class="metric-value" id="mk-evaluated">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">挂单数</div>
-          <div class="metric-value" id="mk-resting">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">库存总额 (USDC)</div>
-          <div class="metric-value" id="mk-inventory">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">提交订单</div>
-          <div class="metric-value" id="mk-submitted">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">撤销订单</div>
-          <div class="metric-value" id="mk-canceled">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">错误数</div>
-          <div class="metric-value" id="mk-errors">--</div>
-        </div>
+      <div class="metric-grid six">
+        <article class="metric-card"><span>总 MTM PnL</span><strong id="metric-total-pnl">—</strong><small>v4 当前证据</small></article>
+        <article class="metric-card"><span>已实现 PnL</span><strong id="metric-realized">—</strong><small>不含旧版本</small></article>
+        <article class="metric-card"><span>未实现 PnL</span><strong id="metric-unrealized">—</strong><small>按可执行估值</small></article>
+        <article class="metric-card"><span>现金占用</span><strong id="metric-reserved">—</strong><small>RESTING BUY 预留</small></article>
+        <article class="metric-card"><span>活跃订单</span><strong id="metric-orders">—</strong><small id="metric-order-sides">—</small></article>
+        <article class="metric-card"><span>当前库存</span><strong id="metric-inventory">—</strong><small>v4 精确库存</small></article>
       </div>
 
-      <div class="table-panel">
-        <div class="table-toolbar">
-          <h3 class="table-title">最近报价详情</h3>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table" id="mk-details-table">
-            <thead>
-              <tr>
-                <th>Token</th>
-                <th>Bid</th>
-                <th>Ask</th>
-                <th>Bid Size</th>
-                <th>Ask Size</th>
-                <th>Spread</th>
-                <th>库存</th>
-                <th>Sigma</th>
-                <th>策略</th>
-              </tr>
-            </thead>
-            <tbody id="mk-details-tbody"></tbody>
-          </table>
-        </div>
-        <div id="mk-details-empty" class="empty-state">做市 worker 未运行或无报价数据</div>
-      </div>
-    </div>
-
-    <!-- Page: Account & Reconciliation -->
-    <div class="page hidden" id="page-account">
-      <div class="page-header">
-        <h2>账户与对账</h2>
-        <p>实盘账户权益、对账状态、断裂记录</p>
-      </div>
-      <div class="metric-row">
-        <div class="metric-card">
-          <div class="metric-label">外部权益</div>
-          <div class="metric-value" id="ac-external-equity">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">内部权益</div>
-          <div class="metric-value" id="ac-internal-equity">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">差异</div>
-          <div class="metric-value" id="ac-difference">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">对账状态</div>
-          <div class="metric-value" id="ac-status">--</div>
-        </div>
+      <div class="two-column wide-left">
+        <article class="panel">
+          <div class="panel-heading"><div><span class="panel-kicker">PIPELINE</span><h3>报价与证据漏斗</h3></div><span class="panel-note">不是转化率承诺</span></div>
+          <div id="funnel" class="funnel"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><div><span class="panel-kicker">OFFICIAL GATE</span><h3>当前阻断原因</h3></div></div>
+          <ul id="admission-reasons" class="reason-list"></ul>
+        </article>
       </div>
 
-      <div class="table-panel">
-        <div class="table-toolbar">
-          <h3 class="table-title">权益快照历史</h3>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table" id="ac-snapshots-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>现金 (USDC)</th>
-                <th>持仓市值 (USDC)</th>
-                <th>总权益 (USDC)</th>
-              </tr>
-            </thead>
-            <tbody id="ac-snapshots-tbody"></tbody>
-          </table>
-        </div>
-      </div>
+      <article class="panel">
+        <div class="panel-heading"><div><span class="panel-kicker">ALL CONDITIONS</span><h3>正式准入条件</h3></div><span id="gate-summary" class="panel-note">—</span></div>
+        <div id="gate-grid" class="gate-grid"></div>
+      </article>
+    </section>
 
-      <div class="table-panel">
-        <div class="table-toolbar">
-          <h3 class="table-title">对账断裂记录</h3>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table" id="ac-breaks-table">
-            <thead>
-              <tr>
-                <th>断裂 ID</th>
-                <th>严重程度</th>
-                <th>差异 (USDC)</th>
-                <th>状态</th>
-                <th>检测时间</th>
-              </tr>
-            </thead>
-            <tbody id="ac-breaks-tbody"></tbody>
-          </table>
-        </div>
-        <div id="ac-breaks-empty" class="empty-state">无对账断裂记录</div>
+    <section id="page-evidence" class="page hidden">
+      <div class="section-intro"><div><span class="eyebrow">EXECUTION QUALITY</span><h2>Fill、Markout 与 Episode</h2></div><p>Markout 来自实际模拟成交，不使用“可能成交”的报价替代。</p></div>
+      <div class="metric-grid four">
+        <article class="metric-card"><span>v4 Fill</span><strong id="ev-fill-count">—</strong><small id="ev-fill-sides">—</small></article>
+        <article class="metric-card"><span>60秒覆盖率</span><strong id="ev-coverage">—</strong><small>目标 ≥ 99%</small></article>
+        <article class="metric-card"><span>60秒健康率</span><strong id="ev-complete">—</strong><small>目标 ≥ 90%</small></article>
+        <article class="metric-card"><span>60秒删失率</span><strong id="ev-censored">—</strong><small>目标 ≤ 1%</small></article>
       </div>
-    </div>
+      <div class="two-column">
+        <article class="panel">
+          <div class="panel-heading"><div><span class="panel-kicker">MARKOUT MATRIX</span><h3>成交后价格质量</h3></div></div>
+          <div class="table-wrap"><table><thead><tr><th>窗口</th><th>投影</th><th>健康</th><th>删失</th><th>完整率</th><th>平均方向收益</th></tr></thead><tbody id="markout-body"></tbody></table></div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><div><span class="panel-kicker">EVENT EPISODES</span><h3>独立事件统计</h3></div></div>
+          <div class="episode-summary"><div><strong id="episode-total">—</strong><span>全部事件</span></div><div><strong id="episode-closed">—</strong><span>已关闭</span></div><div><strong id="episode-pnl">—</strong><span>关闭事件 PnL</span></div></div>
+          <p class="callout">正式统计冻结最早50个关闭事件；失败后不会靠后续赢家反复重试。</p>
+        </article>
+      </div>
+      <article class="panel">
+        <div class="panel-heading"><div><span class="panel-kicker">RECENT FILLS</span><h3>最近成交</h3></div></div>
+        <div class="table-wrap"><table><thead><tr><th>时间</th><th>市场</th><th>结果</th><th>方向</th><th>价格</th><th>份额</th><th>费用</th></tr></thead><tbody id="fill-body"></tbody></table></div>
+      </article>
+      <article class="panel">
+        <div class="panel-heading"><div><span class="panel-kicker">EPISODE LEDGER</span><h3>事件样本明细</h3></div></div>
+        <div class="table-wrap"><table><thead><tr><th>首次成交</th><th>事件</th><th>Fill</th><th>市场数</th><th>开放份额</th><th>已实现 PnL</th><th>状态</th></tr></thead><tbody id="episode-body"></tbody></table></div>
+      </article>
+    </section>
 
-    <!-- Page: Positions -->
-    <div class="page hidden" id="page-positions">
-      <div class="page-header">
-        <h2>持仓管理</h2>
-        <p>所有 root_position 持仓（包含做市库存和外部导入仓位）</p>
+    <section id="page-risk" class="page hidden">
+      <div class="section-intro"><div><span class="eyebrow">TERMINAL SCENARIO RISK</span><h2>终局情景风险</h2></div><p>风险按二元条件的所有潜在 BUY 成交子集计算，而不是简单相加名义仓位。</p></div>
+      <div class="risk-overview">
+        <article class="gauge-card"><div id="portfolio-gauge" class="mini-gauge" style="--value:0"><div><strong id="risk-portfolio">—</strong><span>组合最坏损失</span></div></div><small id="risk-portfolio-limit">—</small></article>
+        <article class="gauge-card"><div id="gross-gauge" class="mini-gauge" style="--value:0"><div><strong id="risk-gross">—</strong><span>总资本占用</span></div></div><small id="risk-gross-limit">—</small></article>
+        <article class="metric-card accent"><span>库存价值</span><strong id="risk-inventory">—</strong><small>成交后真实持仓</small></article>
+        <article class="metric-card accent"><span>预留现金</span><strong id="risk-reserved">—</strong><small>未成交 BUY 风险</small></article>
       </div>
-      <div class="table-panel">
-        <div class="table-toolbar">
-          <h3 class="table-title">持仓列表</h3>
-          <span id="pos-count" class="toolbar-count"></span>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table" id="pos-table">
-            <thead>
-              <tr>
-                <th>状态</th>
-                <th>策略版本</th>
-                <th>模式</th>
-                <th>Token</th>
-                <th>开仓时间</th>
-                <th>平仓时间</th>
-                <th>份额</th>
-                <th>成本 (USDC)</th>
-                <th>已实现 PnL</th>
-              </tr>
-            </thead>
-            <tbody id="pos-tbody"></tbody>
-          </table>
-        </div>
-        <div id="pos-empty" class="empty-state">无持仓记录</div>
-      </div>
-    </div>
+      <article class="panel">
+        <div class="panel-heading"><div><span class="panel-kicker">CONDITION PLANS</span><h3>条件级最坏情形</h3></div></div>
+        <div class="table-wrap"><table><thead><tr><th>Condition</th><th>阶段</th><th>风险前</th><th>风险后</th><th>上限</th><th>完整组合 Edge</th><th>用途</th><th>安全截止</th></tr></thead><tbody id="condition-body"></tbody></table></div>
+      </article>
+      <article class="panel">
+        <div class="panel-heading"><div><span class="panel-kicker">ACTIVE ORDERS</span><h3>当前活跃订单</h3></div><span id="active-order-count" class="panel-note">—</span></div>
+        <div class="table-wrap"><table><thead><tr><th>更新时间</th><th>市场</th><th>结果</th><th>方向</th><th>价格</th><th>剩余份额</th><th>队列前方</th><th>阶段</th><th>状态</th></tr></thead><tbody id="order-body"></tbody></table></div>
+      </article>
+    </section>
 
-    <!-- Page: Ledger -->
-    <div class="page hidden" id="page-ledger">
-      <div class="page-header">
-        <h2>账本流水</h2>
-        <p>不可变双重记账批次与分录</p>
+    <section id="page-system" class="page hidden">
+      <div class="section-intro"><div><span class="eyebrow">OPERATIONS</span><h2>数据源、服务与账户真值</h2></div><p>Dashboard 只读。任何页面错误都不会触发订单、撤单或账本写入。</p></div>
+      <div class="two-column">
+        <article class="panel">
+          <div class="panel-heading"><div><span class="panel-kicker">LOCAL QUARANTINE</span><h3>市场筛选与降级原因</h3></div></div>
+          <div id="health-reasons" class="health-list"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><div><span class="panel-kicker">MARKET PHASE</span><h3>市场阶段分布</h3></div></div>
+          <div id="phase-list" class="phase-list"></div>
+        </article>
       </div>
-      <div class="metric-row">
-        <div class="metric-card">
-          <div class="metric-label">已封存批次</div>
-          <div class="metric-value" id="ld-sealed">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">最近批次时间</div>
-          <div class="metric-value" id="ld-latest">--</div>
-        </div>
+      <div class="two-column">
+        <article class="panel">
+          <div class="panel-heading"><div><span class="panel-kicker">SERVICES</span><h3>核心服务</h3></div></div>
+          <div id="service-list" class="status-list"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-heading"><div><span class="panel-kicker">DATA SOURCES</span><h3>聚合水位</h3></div></div>
+          <div id="watermark-list" class="status-list"></div>
+        </article>
       </div>
-
-      <div class="table-panel">
-        <div class="table-toolbar">
-          <h3 class="table-title">最近账本分录</h3>
+      <article class="panel">
+        <div class="panel-heading"><div><span class="panel-kicker">ACCOUNT TRUTH</span><h3>账户与对账</h3></div></div>
+        <div class="metric-grid four embedded">
+          <div class="metric-card"><span>外部权益</span><strong id="account-external">—</strong><small>最新正式观测</small></div>
+          <div class="metric-card"><span>内部权益</span><strong id="account-internal">—</strong><small>交易核心账本</small></div>
+          <div class="metric-card"><span>权益差异</span><strong id="account-diff">—</strong><small>应接近 $0</small></div>
+          <div class="metric-card"><span>对账状态</span><strong id="account-status">—</strong><small id="account-time">—</small></div>
         </div>
-        <div class="table-wrap">
-          <table class="data-table" id="ld-lines-table">
-            <thead>
-              <tr>
-                <th>批次 ID</th>
-                <th>账户</th>
-                <th>资产</th>
-                <th>借方</th>
-                <th>贷方</th>
-                <th>估值 (USDC)</th>
-                <th>备注</th>
-              </tr>
-            </thead>
-            <tbody id="ld-lines-tbody"></tbody>
-          </table>
-        </div>
-        <div id="ld-lines-empty" class="empty-state">无账本分录</div>
-      </div>
-    </div>
-
-    <!-- Page: Signals -->
-    <div class="page hidden" id="page-signals">
-      <div class="page-header">
-        <h2>信号决策</h2>
-        <p>Shadow worker 产生的信号决策记录</p>
-      </div>
-      <div class="metric-row" id="signal-metrics">
-        <div class="metric-card">
-          <div class="metric-label">总信号数</div>
-          <div class="metric-value" id="sg-total">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">ABSTAIN</div>
-          <div class="metric-value" id="sg-abstain">--</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">TRADE</div>
-          <div class="metric-value" id="sg-trade">--</div>
-        </div>
-      </div>
-
-      <div class="table-panel">
-        <div class="table-toolbar">
-          <h3 class="table-title">最近决策</h3>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table" id="sg-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>决策</th>
-                <th>Edge</th>
-                <th>Edge LCB</th>
-                <th>概率</th>
-                <th>执行价</th>
-                <th>原因</th>
-              </tr>
-            </thead>
-            <tbody id="sg-tbody"></tbody>
-          </table>
-        </div>
-        <div id="sg-empty" class="empty-state">无信号决策记录</div>
-      </div>
-    </div>
-
-    <!-- Page: Services -->
-    <div class="page hidden" id="page-services">
-      <div class="page-header">
-        <h2>服务状态</h2>
-        <p>所有 polymarket-trading-core systemd 服务</p>
-      </div>
-      <div class="table-panel">
-        <div class="table-wrap">
-          <table class="data-table" id="sv-table">
-            <thead>
-              <tr>
-                <th>服务名称</th>
-                <th>加载状态</th>
-                <th>活跃状态</th>
-                <th>子状态</th>
-              </tr>
-            </thead>
-            <tbody id="sv-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-
+      </article>
+    </section>
   </main>
 
   <script src="/assets/app.js"></script>

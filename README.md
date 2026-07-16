@@ -52,7 +52,8 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 | `venues.py` | Shadow 下单适配 / PyClobVenue（实盘 GTC POST_ONLY） |
 | `client_builder.py` | py-clob-client 认证客户端构建 |
 | `accounting.py` | 不可变双重记账（hash 链 + 密封触发器） |
-| `dashboard_api.py` | Dashboard API server（读取 trading-core-v2 SQLite） |
+| `dashboard_api.py` | Dashboard API server（只读暴露受限端点） |
+| `maker_dashboard.py` | maker-condition-v4 精确证据分区、准入、风险与订单观测投影 |
 | `config.py` | 全系统配置（做市参数 + 风控参数） |
 
 ## 核心安全边界
@@ -121,6 +122,11 @@ python -m trading_core.dashboard_api
 # 默认仅监听 127.0.0.1:8787；生产主机通过 POLYMARKET_DASHBOARD_HOST 绑定 Tailscale IPv4
 ```
 
+v4 控制台每 10 秒并行读取 `/api/maker-v4`、`/api/services`、`/api/watermarks` 和
+`/api/account`，展示前向准入、Fill markout、独立 event episode、终局风险、活跃订单和
+系统健康。后端以 SQLite URI `mode=ro` 和 `PRAGMA query_only=ON` 打开数据库，并使用 5 秒
+只读缓存；它不会运行 Admission、写入证据、触发报价或改变交易状态。
+
 ## 实盘边界
 
 系统无法保证盈利，也不会声称任何 shadow 结果证明未来收益。做市策略的 edge 来自提供流动性获得的价格补偿，但库存风险可能导致净 PnL 为负。
@@ -157,7 +163,7 @@ python scripts/trading_core.py revoke-live
 
 ```text
 src/trading_core/   做市交易内核（策略、账本、执行、审计、API）
-src/tests/          测试套件（196 tests）
+src/tests/          测试套件（213 tests）
 dashboard/          前端静态资源（index.html / app.js / style.css）
 scripts/            运维入口（run_trading_core.sh / trading_core.py）
 ops/systemd/        systemd 服务模板

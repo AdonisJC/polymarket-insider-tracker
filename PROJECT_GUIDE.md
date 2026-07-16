@@ -153,12 +153,18 @@ PROPOSED → RISK_RESERVED → PREFLIGHT_OK → SUBMITTING
 | /api/audit | audit-state.json | 审计结果 |
 | /api/services | systemctl | 服务状态 |
 | /api/maker | maker-state.json | 做市状态 |
+| /api/maker-v4 | maker 状态 + v4 精确分区 SQLite 投影 | 前向准入、markout、event episode、风险、订单和局部隔离原因 |
 
 ### 6.2 前端
 
-- `dashboard/index.html` — 7 个页面：概览、做市、账户与对账、持仓、账本、信号、服务
-- `dashboard/assets/app.js` — 前端逻辑（10s 自动刷新，消费 /api/all）
-- `dashboard/assets/style.css` — 深色主题设计系统
+- `dashboard/index.html` — 4 个 v4 观测面：前向准入、成交证据、风险与订单、系统健康
+- `dashboard/assets/app.js` — 每 10 秒并行消费 4 个有界端点，不再拉取 `/api/all` 全量聚合
+- `dashboard/assets/style.css` — 桌面与移动端自适应的深色控制台设计系统
+
+`maker_dashboard.py` 只接受当前 `(mode, strategy_version, evidence_profile)` 的精确证据分区，
+旧版本只保留审计，不混入 v4 计数或 PnL。数据库连接强制 `mode=ro`、
+`PRAGMA query_only=ON`；5 秒缓存仅减轻大库读取压力，不运行 Admission、不写 metric、
+不发单。Dashboard 的 gate 视图是最近一次正式 Admission 加当前只读进度，不是新的准入裁决。
 
 ---
 
@@ -244,6 +250,7 @@ python scripts/trading_core.py market-make-once
 
 # Dashboard API 测试
 curl http://localhost:8787/api/overview
+curl http://localhost:8787/api/maker-v4
 ```
 
 ## 10. maker-condition-v4 当前结论

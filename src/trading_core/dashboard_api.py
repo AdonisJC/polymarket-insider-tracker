@@ -12,6 +12,7 @@ Endpoints:
   GET /api/positions       → root positions (open + redeemable)
   GET /api/ledger          → recent ledger batches + lines
   GET /api/maker           → maker worker status (from JSON state file)
+  GET /api/maker-v4        → read-only v4 evidence, risk and admission projection
   GET /api/audit           → latest audit results (from JSON state file)
   GET /api/services        → systemd service status (polymarket-trading-core-*)
   GET /api/signals         → signal_decision summary
@@ -30,6 +31,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
+from .maker_dashboard import MakerV4DashboardService, connect_read_only
+
 DASHBOARD_DIR = Path(__file__).resolve().parent.parent.parent / "dashboard"
 DEFAULT_DB = os.getenv("POLYMARKET_CORE_DB", "data/trading-core/trading-core-v2.sqlite3")
 DEFAULT_MAKER_STATE = os.getenv("POLYMARKET_CORE_MAKER_STATE", "data/runtime/maker-state.json")
@@ -38,9 +41,7 @@ ACCOUNT_TRUTH_PATH = os.getenv("POLYMARKET_CORE_ACCOUNT_TRUTH", "data/account-tr
 
 
 def _connect_ro(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_read_only(db_path)
 
 
 def _safe_float(v, default=0.0):
@@ -70,6 +71,7 @@ class TradingCoreAPI:
         self.maker_state = maker_state
         self.audit_state = audit_state
         self.account_truth = account_truth
+        self.maker_v4_service = MakerV4DashboardService(db_path, maker_state)
 
     def overview(self) -> dict:
         conn = _connect_ro(self.db_path)
@@ -345,6 +347,9 @@ class TradingCoreAPI:
             }
         return state
 
+    def maker_v4(self) -> dict:
+        return self.maker_v4_service.snapshot()
+
     def all(self) -> dict:
         return {
             "overview": self.overview(),
@@ -356,6 +361,7 @@ class TradingCoreAPI:
             "audit": self.audit(),
             "services": self.services(),
             "maker": self.maker(),
+            "maker_v4": self.maker_v4(),
         }
 
 
@@ -399,6 +405,7 @@ def make_handler(api: TradingCoreAPI) -> type[BaseHTTPRequestHandler]:
                 "/api/audit": lambda: api.audit(),
                 "/api/services": lambda: api.services(),
                 "/api/maker": lambda: api.maker(),
+                "/api/maker-v4": lambda: api.maker_v4(),
                 "/api/all": lambda: api.all(),
                 "/healthz": lambda: {"status": "ok", "time": time.time()},
             }

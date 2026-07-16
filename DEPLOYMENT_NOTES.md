@@ -1,5 +1,15 @@
 # Polymarket Market Maker Deployment Notes
 
+## 2026-07-16 maker-condition-v4 observability dashboard
+
+- Production release: `20260716-maker-v4-dashboard-final`.
+- The Dashboard is an observability-only release: maker strategy, risk parameters, Admission rules, database schema and Live gates are unchanged.
+- `/api/maker-v4` reads the exact current `(mode, strategy_version, evidence_profile)` partition and returns worker identity, funnel, local quarantine reasons, actual fill markouts, independent event episodes, condition/portfolio risk, active orders and the latest formal Admission result.
+- SQLite is opened with URI `mode=ro` and `PRAGMA query_only=ON`; the service has no write or trading path. A five-second backend cache and ten-second four-endpoint frontend poll keep the multi-gigabyte production database load bounded.
+- The UI has four responsive views: Forward Admission, Fill Evidence, Risk & Orders, and System Health. Legacy `/api/all` remains compatible for old clients but the v4 UI does not poll it.
+- Pre-deployment verification: 213 tests passed; JavaScript syntax, Python compilation and Git whitespace checks passed; desktop and 390 px mobile browser QA had no overflow or console errors.
+- A green Dashboard is operational visibility, not profitability proof. Live stays disabled until the independent v4 Admission contract and a separately authorized tiny-live canary pass.
+
 ## 2026-07-16 maker-condition-v4 rollout
 
 - Production release: `20260716-maker-condition-v4c-final`.
@@ -79,7 +89,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
-6. `python -m unittest discover -s src/tests` passes (196 tests)
+6. `python -m unittest discover -s src/tests` passes (213 tests)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
 ## r23 promotion contract

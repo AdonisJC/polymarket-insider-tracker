@@ -1,392 +1,397 @@
 "use strict";
 
-/* ──────────────────────────────────────────────
-   Polymarket Market Maker Dashboard
-   Front-end logic — consumes /api/* from dashboard_api.py
-   ────────────────────────────────────────────── */
-
-const REFRESH_INTERVAL = 10000; // 10s auto-refresh
-let currentPage = "overview";
+const REFRESH_MS = 10_000;
+const PAGE_TITLES = {
+  cockpit: "前向准入控制台",
+  evidence: "成交证据与事件样本",
+  risk: "条件风险与活跃订单",
+  system: "系统健康与正式账户",
+};
+let currentPage = "cockpit";
 let refreshTimer = null;
 
-/* ── Helpers ──────────────────────────────── */
+const $ = id => document.getElementById(id);
+const finite = value => Number.isFinite(Number(value));
+const number = (value, digits = 0) => finite(value)
+  ? Number(value).toLocaleString("zh-CN", {minimumFractionDigits: digits, maximumFractionDigits: digits})
+  : "—";
+const usd = value => finite(value) ? `${Number(value) >= 0 ? "" : "−"}$${Math.abs(Number(value)).toFixed(2)}` : "—";
+const pct = value => finite(value) ? `${(Number(value) * 100).toFixed(1)}%` : "—";
+const short = (value, left = 7, right = 5) => {
+  const text = String(value || "");
+  return text.length > left + right + 2 ? `${text.slice(0, left)}…${text.slice(-right)}` : text || "—";
+};
+const timeText = value => {
+  if (!value) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", {hour12: false});
+};
+const remainingSize = row => Math.max(0, Number(row.size || 0) - Number(row.filled_size || 0));
 
-function $(id) { return document.getElementById(id); }
-function fmt(v, dp) {
-  if (v === null || v === undefined || v === "--") return "--";
-  const n = Number(v);
-  if (isNaN(n)) return String(v);
-  return dp !== undefined ? n.toFixed(dp) : n.toLocaleString();
-}
-function fmtUSD(v) {
-  if (v === null || v === undefined) return "--";
-  const n = Number(v);
-  if (isNaN(n)) return "--";
-  return "$" + n.toFixed(2);
-}
-function fmtTime(s) {
-  if (!s) return "--";
-  return s.replace("T", " ").replace(/\.\d+Z$/, "Z").replace(/\+00:00$/, " UTC");
-}
-function showPage(name) {
-  document.querySelectorAll(".page").forEach(p => p.classList.add("hidden"));
-  const target = $("page-" + name);
-  if (target) target.classList.remove("hidden");
-  document.querySelectorAll(".nav-item").forEach(a => a.classList.remove("active"));
-  const nav = document.querySelector(`.nav-item[data-page="${name}"]`);
-  if (nav) nav.classList.add("active");
-  currentPage = name;
-}
-function setRow(tbody, cells) {
-  const tr = document.createElement("tr");
-  cells.forEach(c => {
-    const td = document.createElement("td");
-    td.textContent = c === null || c === undefined ? "--" : String(c);
-    tr.appendChild(td);
-  });
-  tbody.appendChild(tr);
-}
-function clearTable(tbody, emptyEl) {
-  tbody.innerHTML = "";
-  if (emptyEl) emptyEl.style.display = "none";
-}
-function statusColor(status) {
-  if (status === "OK" || status === "active" || status === "running") return "var(--success)";
-  if (status === "BREAK" || status === "failed" || status === "CRITICAL") return "var(--danger)";
-  if (status === "inactive" || status === "dead" || status === "OPEN") return "var(--warning)";
-  return "var(--text-secondary)";
+function setText(id, value) {
+  const node = $(id);
+  if (node) node.textContent = value === null || value === undefined ? "—" : String(value);
 }
 
-/* ── Navigation ───────────────────────────── */
+function setTone(id, value, {warningAtZero = false} = {}) {
+  const node = $(id);
+  if (!node) return;
+  node.classList.remove("positive", "negative", "warning");
+  if (!finite(value)) return;
+  const numeric = Number(value);
+  if (numeric > 0) node.classList.add("positive");
+  else if (numeric < 0) node.classList.add("negative");
+  else if (warningAtZero) node.classList.add("warning");
+}
 
-document.querySelectorAll(".nav-item").forEach(a => {
-  a.addEventListener("click", e => {
-    e.preventDefault();
-    showPage(a.dataset.page);
-  });
+function statusBadge(node, value) {
+  const text = String(value || "unknown");
+  node.textContent = text.toUpperCase();
+  node.className = "badge " + (
+    text === "shadow" || text === "passed" ? "good" :
+    text.startsWith("degraded") || text === "economic_abstain" ? "warn" :
+    text === "blocked" || text.includes("fail") ? "bad" : "neutral"
+  );
+}
+
+function showPage(page) {
+  if (!PAGE_TITLES[page]) page = "cockpit";
+  currentPage = page;
+  document.querySelectorAll(".page").forEach(node => node.classList.toggle("hidden", node.id !== `page-${page}`));
+  document.querySelectorAll(".nav-item").forEach(node => node.classList.toggle("active", node.dataset.page === page));
+  setText("page-title", PAGE_TITLES[page]);
+  history.replaceState(null, "", `#${page}`);
+}
+
+document.querySelectorAll(".nav-item").forEach(node => {
+  node.addEventListener("click", () => showPage(node.dataset.page));
 });
+$("refresh-btn").addEventListener("click", () => refresh(true));
 
-$("refresh-btn").addEventListener("click", () => fetchAll());
-
-/* ── Data Fetch ───────────────────────────── */
-
-async function fetchJSON(url) {
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`${url}: ${resp.status}`);
-  return resp.json();
+async function fetchJSON(path) {
+  const response = await fetch(path, {cache: "no-store"});
+  if (!response.ok) throw new Error(`${path} 返回 ${response.status}`);
+  return response.json();
 }
 
-async function fetchAll() {
+async function refresh(manual = false) {
+  const button = $("refresh-btn");
+  button.classList.add("loading");
   try {
-    const data = await fetchJSON("/api/all");
-    renderOverview(data.overview, data.audit, data.watermarks);
-    renderMaker(data.maker);
-    renderAccount(data.account);
-    renderPositions(data.positions);
-    renderLedger(data.ledger);
-    renderSignals(data.signals);
-    renderServices(data.services);
-    $("last-updated").textContent = "更新于 " + new Date().toLocaleTimeString();
-    $("mode-badge").textContent = (data.overview?.mode || "?").toUpperCase();
-    $("mode-badge").style.color = data.overview?.mode === "live" ? "var(--danger)" : "var(--success)";
-  } catch (err) {
-    console.error("fetch error:", err);
-    $("last-updated").textContent = "刷新失败: " + err.message;
-  }
-}
-
-/* ── Render: Overview ─────────────────────── */
-
-function renderOverview(ov, audit, watermarks) {
-  if (!ov) return;
-  $("ov-mode").textContent = (ov.mode || "?").toUpperCase();
-  $("ov-mode").style.color = ov.mode === "live" ? "var(--danger)" : "var(--success)";
-  $("ov-equity").textContent = fmtUSD(ov.equity);
-  $("ov-cash").textContent = fmtUSD(ov.cash);
-  $("ov-positions-value").textContent = fmtUSD(ov.positions_value);
-  $("ov-active-tokens").textContent = fmt(ov.active_tokens);
-  $("ov-resting-orders").textContent = ov.maker_state?.resting_count ?? "--";
-  $("ov-position-count").textContent = fmt(ov.total_positions);
-  $("ov-open-breaks").textContent = fmt(ov.open_breaks);
-  $("ov-open-breaks").style.color = ov.open_breaks > 0 ? "var(--danger)" : "var(--success)";
-  $("ov-ledger-batches").textContent = fmt(ov.ledger_batches);
-  $("ov-signal-total").textContent = fmt(ov.signal_total);
-
-  // Audit
-  const auditEl = $("ov-audit");
-  auditEl.innerHTML = "";
-  if (audit && audit.checks) {
-    audit.checks.forEach(c => {
-      const item = document.createElement("div");
-      item.className = "status-item";
-      item.innerHTML = `<span class="status-dot" style="background:${c.passed ? "var(--success)" : "var(--danger)"}"></span>
-        <span>${c.name}: ${c.value ?? "?"} / ${c.requirement ?? "?"}</span>`;
-      auditEl.appendChild(item);
-    });
-    const passItem = document.createElement("div");
-    passItem.className = "status-item";
-    passItem.innerHTML = `<span class="status-dot" style="background:${audit.passed ? "var(--success)" : "var(--danger)"}"></span>
-      <span>总体审计: ${audit.passed ? "通过" : "未通过"}</span>`;
-    auditEl.appendChild(passItem);
-  } else {
-    auditEl.innerHTML = '<div class="status-item"><span class="status-dot" style="background:var(--text-muted)"></span><span>无审计数据</span></div>';
-  }
-
-  // Watermarks
-  const wmEl = $("ov-watermarks");
-  wmEl.innerHTML = "";
-  if (watermarks && watermarks.watermarks) {
-    watermarks.watermarks.forEach(w => {
-      if (!w.stream || w.stream.includes(":")) return; // skip shard-level
-      const item = document.createElement("div");
-      item.className = "status-item";
-      const fresh = w.complete ? "var(--success)" : "var(--warning)";
-      item.innerHTML = `<span class="status-dot" style="background:${fresh}"></span>
-        <span>${w.source}/${w.stream}: ${w.observed_count ?? 0} 条, ${w.complete ? "完整" : "不完整"}</span>`;
-      wmEl.appendChild(item);
-    });
-    if (wmEl.children.length === 0) {
-      wmEl.innerHTML = '<div class="status-item"><span class="status-dot" style="background:var(--text-muted)"></span><span>无水位数据</span></div>';
-    }
-  } else {
-    wmEl.innerHTML = '<div class="status-item"><span class="status-dot" style="background:var(--text-muted)"></span><span>无水位数据</span></div>';
-  }
-}
-
-/* ── Render: Maker ────────────────────────── */
-
-function renderMaker(mk) {
-  if (!mk) return;
-  const running = mk.running ?? false;
-  $("mk-running").textContent = running ? "运行中" : "未运行";
-  $("mk-running").style.color = running ? "var(--success)" : "var(--text-muted)";
-  $("mk-last-cycle").textContent = fmtTime(mk.last_cycle || mk.timestamp);
-  $("mk-evaluated").textContent = fmt(mk.tokens_evaluated);
-  $("mk-resting").textContent = fmt(mk.resting_count);
-  $("mk-inventory").textContent = fmtUSD(mk.inventory_total_usdc);
-  $("mk-submitted").textContent = fmt(mk.orders_submitted);
-  $("mk-canceled").textContent = fmt(mk.orders_canceled);
-  $("mk-errors").textContent = fmt(mk.errors);
-
-  const tbody = $("mk-details-tbody");
-  const empty = $("mk-details-empty");
-  clearTable(tbody, empty);
-  if (mk.details && mk.details.length > 0) {
-    mk.details.forEach(d => {
-      setRow(tbody, [
-        d.token_id || "--",
-        d.bid_price?.toFixed(3) || "--",
-        d.ask_price?.toFixed(3) || "--",
-        d.bid_size?.toFixed(2) || "--",
-        d.ask_size?.toFixed(2) || "--",
-        d.spread?.toFixed(3) || "--",
-        d.inventory_shares?.toFixed(2) || "0",
-        d.sigma?.toFixed(4) || "--",
-        d.reason || "--",
-      ]);
-    });
-  } else {
-    empty.style.display = "block";
-  }
-}
-
-/* ── Render: Account ──────────────────────── */
-
-function renderAccount(ac) {
-  if (!ac) return;
-  const snaps = ac.snapshots || [];
-  const breaks = ac.breaks || [];
-  const obs = ac.observations || [];
-  const truth = ac.account_truth;
-
-  // Latest observation
-  const latest = obs.length > 0 ? obs[0] : null;
-  if (latest) {
-    $("ac-external-equity").textContent = fmtUSD(latest.external_equity_usdc);
-    $("ac-internal-equity").textContent = fmtUSD(latest.internal_equity_usdc);
-    $("ac-difference").textContent = fmtUSD(latest.equity_difference_usdc);
-    $("ac-status").textContent = latest.status || "--";
-    $("ac-status").style.color = statusColor(latest.status);
-  } else if (truth) {
-    $("ac-external-equity").textContent = fmtUSD(truth.equity);
-    $("ac-status").textContent = "从 account-truth";
-  } else {
-    $("ac-external-equity").textContent = "--";
-    $("ac-internal-equity").textContent = "--";
-    $("ac-difference").textContent = "--";
-    $("ac-status").textContent = "无数据";
-  }
-
-  // Snapshots
-  const snapBody = $("ac-snapshots-tbody");
-  clearTable(snapBody);
-  snaps.forEach(s => {
-    setRow(snapBody, [
-      fmtTime(s.observed_at),
-      fmtUSD(s.cash_usdc),
-      fmtUSD(s.positions_value_usdc),
-      fmtUSD(s.equity_usdc),
+    const [maker, services, watermarks, account] = await Promise.all([
+      fetchJSON("/api/maker-v4"),
+      fetchJSON("/api/services"),
+      fetchJSON("/api/watermarks"),
+      fetchJSON("/api/account"),
     ]);
+    if (!maker.available) throw new Error(maker.reason || "Maker v4 数据暂不可用");
+    $("error-banner").classList.add("hidden");
+    renderMaker(maker);
+    renderSystem(maker, services, watermarks, account);
+    setText("last-updated", `${manual ? "手动" : "自动"}更新 ${new Date().toLocaleTimeString("zh-CN", {hour12: false})}`);
+  } catch (error) {
+    const banner = $("error-banner");
+    banner.textContent = `只读监控获取失败：${error.message}`;
+    banner.classList.remove("hidden");
+    setText("last-updated", "更新失败");
+  } finally {
+    button.classList.remove("loading");
+  }
+}
+
+function renderMaker(data) {
+  const identity = data.identity || {};
+  const worker = data.worker || {};
+  const metrics = data.metrics || {};
+  const admission = data.admission || {};
+  const orders = data.orders || {};
+  const fills = data.fills || {};
+  const risk = data.risk || {};
+  const markouts = data.markouts || {};
+  const episodes = data.episodes || {};
+  const health = data.health || {};
+
+  setText("side-mode", String(identity.mode || "—").toUpperCase());
+  setText("side-strategy", identity.strategy_version || "—");
+  setText("side-evidence", identity.evidence_version || "—");
+  setText("worker-status", worker.running ? "Maker 正常运行" : "Maker 未运行");
+  setText("worker-cycle", `周期 ${timeText(worker.last_cycle)}`);
+  $("worker-dot").className = `status-dot ${worker.running && worker.errors === 0 ? (String(worker.gate_status).startsWith("degraded") ? "warn" : "ok") : "bad"}`;
+  statusBadge($("gate-badge"), worker.gate_status);
+  setText("query-ms", `${number(data.query_ms, 1)} ms`);
+
+  const passed = Boolean(admission.passed);
+  setText("admission-headline", passed ? "正式准入已通过，等待人工 tiny-live 审批" : "证据积累中，Live 继续保持封闭");
+  setText("admission-time", timeText(admission.official_created_at));
+  const coreGates = (admission.gates || []).filter(gate => ["evidence_days", "fills", "closed_events"].includes(gate.key));
+  const coreProgress = coreGates.length ? coreGates.reduce((sum, gate) => sum + Number(gate.progress || 0), 0) / coreGates.length : 0;
+  $("admission-ring").style.setProperty("--progress", Math.round(coreProgress * 100));
+  setText("admission-core-progress", `${Math.round(coreProgress * 100)}%`);
+  renderCoreProgress(coreGates);
+
+  setText("metric-total-pnl", usd(metrics.total_pnl_usdc));
+  setTone("metric-total-pnl", metrics.total_pnl_usdc, {warningAtZero: true});
+  setText("metric-realized", usd(metrics.realized_pnl_usdc));
+  setTone("metric-realized", metrics.realized_pnl_usdc);
+  setText("metric-unrealized", usd(metrics.unrealized_pnl_usdc));
+  setTone("metric-unrealized", metrics.unrealized_pnl_usdc);
+  setText("metric-reserved", usd(metrics.cash_reserved_usdc));
+  setText("metric-orders", number(orders.active_count));
+  setText("metric-order-sides", `BUY ${number(orders.side_counts?.BUY || 0)} · SELL ${number(orders.side_counts?.SELL || 0)}`);
+  setText("metric-inventory", usd(metrics.inventory_value_usdc));
+
+  renderFunnel(data.funnel || {});
+  renderReasons(admission.reasons || []);
+  renderGates(admission.gates || []);
+
+  setText("ev-fill-count", number(fills.fill_count));
+  setText("ev-fill-sides", `BUY ${number(fills.buy_count)} · SELL ${number(fills.sell_count)}`);
+  setText("ev-coverage", pct(markouts.coverage_60s));
+  setText("ev-complete", pct(markouts.complete_60s));
+  setText("ev-censored", pct(markouts.censored_60s));
+  setTone("ev-censored", Number(markouts.censored_60s) > .01 ? -1 : 1);
+  renderMarkouts(markouts.horizons || []);
+  setText("episode-total", number(episodes.total_count));
+  setText("episode-closed", number(episodes.closed_count));
+  setText("episode-pnl", usd(episodes.closed_realized_pnl_usdc));
+  setTone("episode-pnl", episodes.closed_realized_pnl_usdc);
+  renderFills(fills.recent || []);
+  renderEpisodes(episodes.recent || []);
+
+  renderRisk(risk);
+  renderConditions(risk.conditions || []);
+  renderOrders(orders.active || []);
+  renderHealth(health);
+}
+
+function renderCoreProgress(gates) {
+  const grid = $("core-progress-grid");
+  grid.replaceChildren();
+  gates.forEach(gate => {
+    const card = document.createElement("article");
+    card.className = "progress-card";
+    const top = document.createElement("div"); top.className = "progress-card-top";
+    const label = document.createElement("span"); label.textContent = gate.label;
+    const value = document.createElement("strong"); value.textContent = `${formatGateValue(gate)} / ${formatTarget(gate)}`;
+    top.append(label, value);
+    const track = document.createElement("div"); track.className = "progress-track";
+    const bar = document.createElement("i"); bar.style.width = `${Math.round(Number(gate.progress || 0) * 100)}%`; track.append(bar);
+    const note = document.createElement("small"); note.textContent = gate.passed ? "已达到门槛" : `完成 ${Math.round(Number(gate.progress || 0) * 100)}%`;
+    card.append(top, track, note); grid.append(card);
   });
-
-  // Breaks
-  const breakBody = $("ac-breaks-tbody");
-  const breakEmpty = $("ac-breaks-empty");
-  clearTable(breakBody, breakEmpty);
-  if (breaks.length > 0) {
-    breaks.forEach(b => {
-      const tr = document.createElement("tr");
-      const cells = [
-        b.break_id?.substring(0, 30) + "..." || "--",
-        b.severity || "--",
-        fmtUSD(b.difference_usdc),
-        b.status || "--",
-        fmtTime(b.detected_at),
-      ];
-      cells.forEach(c => {
-        const td = document.createElement("td");
-        td.textContent = c;
-        if (c === b.status) td.style.color = statusColor(b.status);
-        tr.appendChild(td);
-      });
-      breakBody.appendChild(tr);
-    });
-  } else {
-    breakEmpty.style.display = "block";
-  }
 }
 
-/* ── Render: Positions ────────────────────── */
-
-function renderPositions(pos) {
-  if (!pos) return;
-  const positions = pos.positions || [];
-  $("pos-count").textContent = `共 ${positions.length} 条`;
-  const tbody = $("pos-tbody");
-  const empty = $("pos-empty");
-  clearTable(tbody, empty);
-  if (positions.length > 0) {
-    positions.forEach(p => {
-      const tr = document.createElement("tr");
-      const cells = [
-        p.status || "--",
-        p.strategy_version || "--",
-        p.mode || "--",
-        p.token_id?.substring(0, 16) + "..." || "--",
-        fmtTime(p.opened_at),
-        fmtTime(p.closed_at),
-        fmt(p.shares),
-        fmtUSD(p.cost_basis_usdc),
-        fmtUSD(p.realized_pnl_usdc),
-      ];
-      cells.forEach(c => {
-        const td = document.createElement("td");
-        td.textContent = c;
-        if (c === p.status) td.style.color = statusColor(p.status);
-        tr.appendChild(td);
-      });
-      tbody.appendChild(tr);
-    });
-  } else {
-    empty.style.display = "block";
-  }
+function renderFunnel(funnel) {
+  const stages = [
+    ["评估 Token", funnel.evaluated_tokens],
+    ["计划 Token", funnel.planned_tokens],
+    ["活跃 Token", funnel.active_tokens],
+    ["有效 Fill", funnel.fills],
+    ["关闭 Event", funnel.closed_events],
+  ];
+  const root = $("funnel"); root.replaceChildren();
+  stages.forEach(([label, value]) => {
+    const node = document.createElement("div"); node.className = "funnel-step";
+    const strong = document.createElement("strong"); strong.textContent = number(value);
+    const span = document.createElement("span"); span.textContent = label;
+    node.append(strong, span); root.append(node);
+  });
 }
 
-/* ── Render: Ledger ───────────────────────── */
-
-function renderLedger(ld) {
-  if (!ld) return;
-  $("ld-sealed").textContent = fmt(ld.sealed_batches);
-  const lines = ld.lines || [];
-  const tbody = $("ld-lines-tbody");
-  const empty = $("ld-lines-empty");
-  clearTable(tbody, empty);
-  if (lines.length > 0) {
-    $("ld-latest").textContent = fmtTime(lines[0] ? ld.batches?.find(b => b.batch_id === lines[0].batch_id)?.created_at : "--");
-    lines.forEach(l => {
-      setRow(tbody, [
-        l.batch_id?.substring(0, 20) + "..." || "--",
-        l.account || "--",
-        l.asset?.substring(0, 16) || "--",
-        l.debit ? "$" + Number(l.debit).toFixed(2) : "",
-        l.credit ? "$" + Number(l.credit).toFixed(2) : "",
-        fmtUSD(l.valuation_usdc),
-        l.memo || "--",
-      ]);
-    });
-  } else {
-    empty.style.display = "block";
-  }
+function translateReason(reason) {
+  const text = String(reason || "");
+  const rules = [
+    [/shadow days/i, "影子证据运行时间不足"],
+    [/fills .* </i, "有效成交数量不足"],
+    [/healthy actual-fill 60s markout/i, "60秒健康 Markout 比例不足"],
+    [/actual-fill 60s censored/i, "60秒 Markout 删失率超限"],
+    [/closed independent events/i, "独立关闭事件数量不足"],
+    [/event-level block-bootstrap/i, "事件级收益置信下界尚未为正"],
+    [/removing the largest winner/i, "删除最大赢家后收益尚未为正"],
+    [/complete evidence exposure days/i, "完整证据暴露时间不足"],
+    [/net mark-to-market PnL/i, "净 MTM PnL 尚未为正"],
+    [/daily PnL/i, "日收益单边95%下界尚未为正"],
+  ];
+  const matched = rules.find(([pattern]) => pattern.test(text));
+  return matched ? `${matched[1]} · ${text}` : text;
 }
 
-/* ── Render: Signals ──────────────────────── */
-
-function renderSignals(sg) {
-  if (!sg) return;
-  const summary = sg.summary || {};
-  const decisions = sg.decisions || [];
-  $("sg-total").textContent = fmt(sg.summary ? Object.values(summary).reduce((a, b) => a + b, 0) : 0);
-  $("sg-abstain").textContent = fmt(summary.ABSTAIN || 0);
-  $("sg-trade").textContent = fmt(summary.TRADE || 0);
-
-  const tbody = $("sg-tbody");
-  const empty = $("sg-empty");
-  clearTable(tbody, empty);
-  if (decisions.length > 0) {
-    decisions.forEach(d => {
-      const tr = document.createElement("tr");
-      const cells = [
-        fmtTime(d.as_of),
-        d.decision || "--",
-        d.edge !== undefined ? Number(d.edge).toFixed(4) : "--",
-        d.edge_lcb !== undefined ? Number(d.edge_lcb).toFixed(4) : "--",
-        d.probability !== undefined ? Number(d.probability).toFixed(3) : "--",
-        d.executable_price !== undefined ? Number(d.executable_price).toFixed(3) : "--",
-        d.reason || "--",
-      ];
-      cells.forEach(c => {
-        const td = document.createElement("td");
-        td.textContent = c;
-        if (c === d.decision) td.style.color = d.decision === "TRADE" ? "var(--success)" : "var(--text-secondary)";
-        tr.appendChild(td);
-      });
-      tbody.appendChild(tr);
-    });
-  } else {
-    empty.style.display = "block";
+function renderReasons(reasons) {
+  const list = $("admission-reasons"); list.replaceChildren();
+  if (!reasons.length) {
+    const item = document.createElement("li"); item.textContent = "当前正式快照没有阻断原因"; list.append(item); return;
   }
+  reasons.forEach(reason => { const item = document.createElement("li"); item.textContent = translateReason(reason); list.append(item); });
 }
 
-/* ── Render: Services ─────────────────────── */
+function formatGateValue(gate) {
+  if (gate.value === null || gate.value === undefined) return "无样本";
+  if (["markout_coverage", "markout_complete", "markout_censored", "gap_censored"].includes(gate.key)) return pct(gate.value);
+  if (["evidence_days"].includes(gate.key)) return number(gate.value, 2);
+  if (["pnl", "daily_lcb", "event_lcb", "leave_best_out", "drawdown"].includes(gate.key)) return usd(gate.value);
+  return number(gate.value);
+}
 
-function renderServices(sv) {
-  if (!sv) return;
-  const services = sv.services || {};
-  const tbody = $("sv-tbody");
-  clearTable(tbody);
-  const sorted = Object.entries(services).sort((a, b) => a[0].localeCompare(b[0]));
-  sorted.forEach(([name, info]) => {
+function formatTarget(gate) {
+  if (["markout_coverage", "markout_complete", "markout_censored", "gap_censored"].includes(gate.key)) return `${gate.operator} ${pct(gate.target)}`;
+  if (["pnl", "daily_lcb", "event_lcb", "leave_best_out", "drawdown"].includes(gate.key)) return `${gate.operator} ${usd(gate.target)}`;
+  return `${gate.operator} ${number(gate.target)}`;
+}
+
+function renderGates(gates) {
+  const grid = $("gate-grid"); grid.replaceChildren();
+  const passed = gates.filter(gate => gate.passed).length;
+  setText("gate-summary", `${passed} / ${gates.length} 已通过`);
+  gates.forEach(gate => {
+    const item = document.createElement("div"); item.className = `gate-item ${gate.passed ? "pass" : "fail"}`;
+    const icon = document.createElement("span"); icon.className = "gate-icon"; icon.textContent = gate.passed ? "✓" : "!";
+    const copy = document.createElement("div"); copy.className = "gate-copy";
+    const title = document.createElement("strong"); title.textContent = gate.label;
+    const value = document.createElement("span"); value.textContent = `${formatGateValue(gate)} · 目标 ${formatTarget(gate)}`;
+    copy.append(title, value); item.append(icon, copy); grid.append(item);
+  });
+}
+
+function renderRows(bodyId, rows, mapper, emptyText = "暂无数据") {
+  const body = $(bodyId); body.replaceChildren();
+  if (!rows.length) {
+    const tr = document.createElement("tr"); const td = document.createElement("td");
+    td.className = "empty-cell"; td.colSpan = 12; td.textContent = emptyText; tr.append(td); body.append(tr); return;
+  }
+  rows.forEach(row => {
     const tr = document.createElement("tr");
-    const cells = [name, info.load, info.active, info.sub];
-    cells.forEach(c => {
+    mapper(row).forEach(value => {
       const td = document.createElement("td");
-      td.textContent = c;
-      if (c === info.active) td.style.color = statusColor(info.active);
-      tr.appendChild(td);
+      if (value && typeof value === "object" && "text" in value) {
+        td.textContent = value.text; if (value.className) td.className = value.className; if (value.title) td.title = value.title;
+      } else td.textContent = value === null || value === undefined ? "—" : String(value);
+      tr.append(td);
     });
-    tbody.appendChild(tr);
+    body.append(tr);
   });
 }
 
-/* ── Auto-refresh ─────────────────────────── */
-
-function startRefresh() {
-  if (refreshTimer) clearInterval(refreshTimer);
-  refreshTimer = setInterval(fetchAll, REFRESH_INTERVAL);
+function renderMarkouts(rows) {
+  renderRows("markout-body", rows, row => [
+    `${number(row.horizon_seconds)}s`, number(row.projected_count), number(row.complete_count), number(row.censored_count),
+    pct(row.complete_ratio), finite(row.mean_signed_markout) ? `${(Number(row.mean_signed_markout) * 100).toFixed(3)}¢` : "—",
+  ]);
 }
 
-/* ── Init ─────────────────────────────────── */
+function renderFills(rows) {
+  renderRows("fill-body", rows, row => [
+    timeText(row.occurred_at),
+    {text: row.question || short(row.market_id), title: row.question || row.market_id},
+    row.outcome_label || short(row.token_id),
+    {text: row.side, className: row.side === "BUY" ? "side-buy" : "side-sell"},
+    number(row.price, 3), number(row.size, 2), usd(row.fee_usdc),
+  ]);
+}
 
-showPage("overview");
-fetchAll();
-startRefresh();
+function renderEpisodes(rows) {
+  renderRows("episode-body", rows, row => [
+    timeText(row.first_at),
+    {text: row.question || short(row.event_id), title: row.question || row.event_id},
+    number(row.fill_count), number(row.market_count), number(row.open_shares, 2),
+    {text: usd(row.realized_pnl_usdc), className: Number(row.realized_pnl_usdc) >= 0 ? "positive" : "negative"},
+    {text: row.closed ? "CLOSED" : "OPEN", className: row.closed ? "positive" : "warning"},
+  ]);
+}
+
+function renderRisk(risk) {
+  const portfolio = Number(risk.portfolio_worst_case_loss_usdc || 0);
+  const portfolioLimit = Number(risk.portfolio_limit_usdc || 0);
+  const gross = Number(risk.cash_reserved_usdc || 0) + Number(risk.inventory_value_usdc || 0);
+  const grossLimit = Number(risk.gross_limit_usdc || 0);
+  setText("risk-portfolio", usd(portfolio));
+  setText("risk-portfolio-limit", `上限 ${usd(portfolioLimit)} · 使用 ${pct(risk.portfolio_utilization)}`);
+  $("portfolio-gauge").style.setProperty("--value", Math.min(100, Math.round(Number(risk.portfolio_utilization || 0) * 100)));
+  setText("risk-gross", usd(gross));
+  setText("risk-gross-limit", `上限 ${usd(grossLimit)} · 使用 ${pct(risk.gross_utilization)}`);
+  $("gross-gauge").style.setProperty("--value", Math.min(100, Math.round(Number(risk.gross_utilization || 0) * 100)));
+  setText("risk-inventory", usd(risk.inventory_value_usdc));
+  setText("risk-reserved", usd(risk.cash_reserved_usdc));
+}
+
+function renderConditions(rows) {
+  renderRows("condition-body", rows, row => [
+    short(row.market_id), String(row.phase || "unknown").toUpperCase(), usd(row.risk_before_usdc), usd(row.risk_after_usdc),
+    usd(row.limit_usdc), finite(row.complete_set_edge) ? number(row.complete_set_edge, 4) : "—",
+    (row.purposes || []).join(", ") || "—", timeText(row.safe_cutoff),
+  ]);
+}
+
+function renderOrders(rows) {
+  setText("active-order-count", `${rows.length} 个订单`);
+  renderRows("order-body", rows, row => [
+    timeText(row.updated_at),
+    {text: row.question || short(row.market_id), title: row.question || row.market_id},
+    row.outcome_label || short(row.token_id),
+    {text: row.side, className: row.side === "BUY" ? "side-buy" : "side-sell"},
+    number(row.price, 3), number(remainingSize(row), 2), number(row.queue_ahead, 2),
+    String(row.market_phase || "—").toUpperCase(), row.status,
+  ]);
+}
+
+function renderHealth(health) {
+  const reasons = Object.entries(health.reason_counts || {});
+  const root = $("health-reasons"); root.replaceChildren();
+  if (!reasons.length) root.textContent = "暂无降级原因";
+  reasons.forEach(([reason, count]) => {
+    const row = document.createElement("div"); row.className = "health-row";
+    const label = document.createElement("span"); label.textContent = reason === "quote_ready" ? "报价计划已生成" : reason;
+    const value = document.createElement("strong"); value.textContent = number(count);
+    row.append(label, value); root.append(row);
+  });
+  const phaseRoot = $("phase-list"); phaseRoot.replaceChildren();
+  Object.entries(health.phase_counts || {}).forEach(([phase, count]) => {
+    const item = document.createElement("div"); item.className = "phase-item";
+    const strong = document.createElement("strong"); strong.textContent = number(count);
+    const span = document.createElement("span"); span.textContent = phase;
+    item.append(strong, span); phaseRoot.append(item);
+  });
+  if (!phaseRoot.children.length) phaseRoot.textContent = "暂无阶段数据";
+}
+
+function renderSystem(maker, services, watermarks, account) {
+  const serviceRows = Object.entries(services.services || {}).filter(([name]) => [
+    "polymarket-trading-core-maker.service",
+    "polymarket-trading-core-clob.service",
+    "polymarket-smart-money-dashboard.service",
+    "polymarket-trading-core-account.service",
+  ].includes(name));
+  renderStatusList("service-list", serviceRows.map(([name, state]) => ({
+    label: name.replace("polymarket-", ""), value: `${state.active}/${state.sub}`,
+    ok: state.active === "active",
+  })));
+  const watermarkRows = (watermarks.watermarks || []).filter(row => row.stream && !String(row.stream).includes(":"));
+  renderStatusList("watermark-list", watermarkRows.map(row => ({
+    label: `${row.source}/${row.stream}`,
+    value: `${number(row.observed_count)} · ${timeText(row.checked_at)}`,
+    ok: Boolean(row.complete),
+  })));
+  const latest = (account.observations || [])[0];
+  setText("account-external", latest ? usd(latest.external_equity_usdc) : "—");
+  setText("account-internal", latest ? usd(latest.internal_equity_usdc) : "—");
+  setText("account-diff", latest ? usd(latest.equity_difference_usdc) : "—");
+  if (latest) setTone("account-diff", Math.abs(Number(latest.equity_difference_usdc || 0)) < .01 ? 1 : -1);
+  setText("account-status", latest?.status || "—");
+  setText("account-time", timeText(latest?.observed_at));
+  if (latest) setTone("account-status", latest.status === "OK" ? 1 : -1);
+}
+
+function renderStatusList(id, rows) {
+  const root = $(id); root.replaceChildren();
+  if (!rows.length) { root.textContent = "暂无数据"; return; }
+  rows.forEach(row => {
+    const node = document.createElement("div"); node.className = "status-row";
+    const dot = document.createElement("i"); dot.className = `status-dot ${row.ok ? "ok" : "bad"}`;
+    const label = document.createElement("span"); label.textContent = row.label;
+    const value = document.createElement("strong"); value.textContent = row.value;
+    node.append(dot, label, value); root.append(node);
+  });
+}
+
+showPage(location.hash.slice(1) || "cockpit");
+refresh();
+refreshTimer = window.setInterval(() => refresh(), REFRESH_MS);
