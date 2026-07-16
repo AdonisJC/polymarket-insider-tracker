@@ -1174,6 +1174,29 @@ class MarketMakerWorker:
             now=now,
         )
 
+    def _safe_lifetime_metrics(
+        self,
+        valuation_prices: Mapping[str, float],
+        *,
+        terminal_prices: Mapping[str, float],
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Keep historical display gaps outside the current evidence gate."""
+        try:
+            return self.store.lifetime_metrics(
+                self.config.mode,
+                valuation_prices,
+                terminal_prices=terminal_prices,
+            )
+        except IncompleteMakerValuationError as exc:
+            self._record_evidence_state(
+                "historical_lifetime_valuation_incomplete",
+                complete=False,
+                details={"missing_tokens": list(exc.token_ids)},
+                now=now,
+            )
+            return {}
+
     def run_once(self) -> MakerCycleResult:
         now = utc_now()
         lifecycle_details, lifecycle_blocked = self._project_market_lifecycle(now)
@@ -1389,18 +1412,15 @@ class MarketMakerWorker:
                     strategy_version=self.config.maker_strategy_version,
                     data_quality_version=self.config.maker_evidence_version,
                 )
-                lifetime_metrics = self.store.lifetime_metrics(
-                    self.config.mode,
-                    valuation_bids,
-                    terminal_prices=terminal_prices,
-                )
             except IncompleteMakerValuationError as exc:
                 self._record_evidence_state(
                     "economic_abstain_valuation_incomplete", complete=False,
                     details={"missing_tokens": list(exc.token_ids)}, now=now,
                 )
                 metrics = {}
-                lifetime_metrics = {}
+            lifetime_metrics = self._safe_lifetime_metrics(
+                valuation_bids, terminal_prices=terminal_prices, now=now,
+            )
             return MakerCycleResult(
                 iso_utc(now), len(tokens), 0, canceled, len(self.store.active_orders()),
                 failed, 0.0,
@@ -1728,11 +1748,6 @@ class MarketMakerWorker:
                 strategy_version=self.config.maker_strategy_version,
                 data_quality_version=self.config.maker_evidence_version,
             )
-            lifetime_metrics = self.store.lifetime_metrics(
-                self.config.mode,
-                valuation_bids,
-                terminal_prices=terminal_prices,
-            )
         except IncompleteMakerValuationError as exc:
             self._record_evidence_state(
                 "metric_valuation_incomplete", complete=False,
@@ -1743,6 +1758,9 @@ class MarketMakerWorker:
                 len(self.store.active_orders()), errors, inventory_total,
                 details[:19] + [{"reason": str(exc)}], fills, "degraded", {},
             )
+        lifetime_metrics = self._safe_lifetime_metrics(
+            valuation_bids, terminal_prices=terminal_prices, now=now,
+        )
         return MakerCycleResult(
             iso_utc(now), len(tokens), submitted, canceled, resting, errors,
             inventory_total, details[:20], fills, gate_status, metrics, lifetime_metrics,

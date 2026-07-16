@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from trading_core.config import CoreConfig
@@ -21,6 +22,8 @@ from trading_core.maker_market_phase import (
     MarketPhasePolicy,
 )
 from trading_core.maker_store import MakerStore
+from trading_core.maker_store import IncompleteMakerValuationError
+from trading_core.maker_worker import MarketMakerWorker
 
 
 NOW = datetime(2026, 7, 16, tzinfo=timezone.utc)
@@ -183,6 +186,22 @@ class TestV4EvidenceStore(unittest.TestCase):
                         "UPDATE maker_fill_markout SET signed_markout=0 WHERE markout_id=?",
                         (markout_id,),
                     )
+
+    def test_historical_lifetime_gap_does_not_erase_current_metrics(self):
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = CoreConfig()
+        worker.store = SimpleNamespace(
+            lifetime_metrics=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                IncompleteMakerValuationError(["legacy-token"]),
+            ),
+        )
+        observations = []
+        worker._record_evidence_state = lambda state, **kwargs: observations.append(
+            (state, kwargs),
+        )
+        result = worker._safe_lifetime_metrics({}, terminal_prices={}, now=NOW)
+        self.assertEqual(result, {})
+        self.assertEqual(observations[0][0], "historical_lifetime_valuation_incomplete")
 
 
 class TestEventAdmissionStatistics(unittest.TestCase):
