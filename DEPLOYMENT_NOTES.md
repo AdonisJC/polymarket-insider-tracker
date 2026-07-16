@@ -1,5 +1,22 @@
 # Polymarket Market Maker Deployment Notes
 
+## 2026-07-16 maker-condition-v4 rollout
+
+- Production label: `20260716-maker-condition-v4b` (the immutable release directory also carries the Git short SHA).
+- Runtime remains `shadow`; `POLYMARKET_CORE_LIVE_ENABLED=0`, there are no active Live orders and no active Live arm.
+- Strategy/evidence identities are `maker-condition-v4` and `maker-feed-v4:<critical-config fingerprint>`. Older v3 fills, PnL and inventory remain auditable, but cannot satisfy or contaminate v4 Admission.
+- The quote planner now operates at binary-condition level: it evaluates every pending BUY-fill subset, recognizes only complete equal-share YES/NO sets as bounded terminal value, and enforces condition and portfolio worst-case-loss limits before orders are reserved.
+- Market phase is explicit (`NORMAL`, `REDUCE_ONLY`, `EXIT_ONLY`, `TERMINAL`). Scheduled in-play markets without a dedicated fair-value model cannot open inventory.
+- Admission uses actual fill markouts, fixed independent resolved-event samples and event-block bootstrap confidence bounds. It requires at least 28 days, 500 fills, 50 closed independent events, positive conservative evidence and complete-enough markout coverage.
+- Missing or one-sided data is quarantined per market/condition. It does not trigger a portfolio-wide kill switch unless a genuinely global invariant fails.
+- Historical lifetime valuation is intentionally isolated from current v4 exact metrics. An unvalued legacy position is reported as `historical_lifetime_valuation_incomplete` and cannot erase current v4 risk or PnL evidence.
+- Database schema is version 11 and includes immutable `maker_fill_markout` and `maker_reward_receipt` evidence tables.
+- Pre-migration recovery point: `/srv/polymarket-insider-tracker/shared/backups/v4-pre-maintenance-20260716T023043Z`; its copied database passed `quick_check` and its recorded SHA-256 was verified.
+- Verification at rollout: 207 local tests passed; database `quick_check` passed; reconciliation had no open breaks; unlinked positions, unknown orders, Live orders and Live arms were all zero.
+- Admission exit code `2` immediately after rollout is expected: v4 evidence starts from zero. This is a fail-closed research deployment, not proof of profitability and not authorization for Live capital.
+
+Maintenance note: for a multi-gigabyte WAL database, stop project writers, checkpoint WAL, run one source `quick_check`, copy the database, verify the copy with `quick_check` and SHA-256, then migrate. Repeated concurrent online backups and redundant full integrity scans only extend the maintenance window.
+
 Deployment date: `2026-07-12` (maker-state-plane-r23)
 Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 
