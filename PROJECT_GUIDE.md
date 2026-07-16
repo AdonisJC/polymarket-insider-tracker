@@ -1,8 +1,8 @@
 # Polymarket 做市系统项目指南
 
-> 最后更新：2026-07-15
+> 最后更新：2026-07-16
 > 适用部署：神舟主机 `/srv/polymarket-insider-tracker`
-> 当前版本：resolution-reconcile-r27（官方闭市结果补偿与库存终局闭环）
+> 当前版本：maker-condition-v4（condition 联合报价、结构化阶段和事件级盈利证据）
 
 ---
 
@@ -43,12 +43,13 @@ ask_price = reservation_price + half_spread
 文件：`src/trading_core/maker_worker.py`
 
 每个周期：
-1. 读取目标 token 列表（从 active-token-ids.txt）
-2. 从持久化的近期 WebSocket 事件恢复盘口；仅对缺失盘口使用 REST fallback
-3. 对每个 token，读取 LiveOrderBookManager 中的实时盘口并校验新鲜度
-4. 计算 Avellaneda-Stoikov 报价
-5. 报价不变时保留原单和队列位置；价格或风险改变时才撤旧并提交新 POST_ONLY 限价单
-6. 将状态写入 `data/runtime/maker-state.json`（供 Dashboard 读取）
+1. 读取 active market/token 事实与结构化 `gameStartTime/endDate`
+2. 计算 NORMAL / REDUCE_ONLY / EXIT_ONLY；无可靠截止时间或赛中无 fair value 时禁止加风险
+3. 从持久化 WebSocket 状态恢复盘口；REST 只作后台渐进补偿
+4. 计算每个 Token 的 Avellaneda-Stoikov 候选价与真实 Fill 经济性证据
+5. 在整个 YES/NO condition 上联合规划，枚举全部 BUY 部分成交子场景并执行单 condition/组合终局最坏损失门
+6. 报价不变时保留队列；只隔离异常 condition，不因局部缺价全局停机
+7. 将订单、Fill、真实 Fill markout、库存、终局结算与状态写入不可变账本和 `maker-state.json`
 
 ### 2.3 实时盘口维护
 
@@ -219,6 +220,12 @@ POLYMARKET_CORE_MAKER_MAX_INVENTORY_USDC=50.0  # 最大库存
 POLYMARKET_CORE_MAKER_REQUOTE_SECONDS=5   # 循环检查间隔；不变报价不会撤单
 POLYMARKET_CORE_MAKER_MIN_MARKETS=3  # 最少做市市场数
 POLYMARKET_CORE_MAKER_MAX_MARKETS=20 # 最多做市市场数
+POLYMARKET_CORE_MAKER_REDUCE_ONLY_SECONDS=86400 # 安全截止前仅减风险
+POLYMARKET_CORE_MAKER_EXIT_ONLY_SECONDS=3600    # 安全截止前仅退出
+POLYMARKET_CORE_MAKER_MAX_CONDITION_LOSS_USDC=10
+POLYMARKET_CORE_MAKER_SHADOW_BOOTSTRAP_CONDITION_LOSS_USDC=5
+POLYMARKET_CORE_MAKER_MAX_PORTFOLIO_WORST_LOSS_USDC=40
+POLYMARKET_CORE_MAKER_MIN_CLOSED_EVENTS=50
 ```
 
 ---
@@ -227,7 +234,7 @@ POLYMARKET_CORE_MAKER_MAX_MARKETS=20 # 最多做市市场数
 
 ```bash
 # 测试
-python -m unittest discover -s src/tests -v   # 155 tests
+python -m unittest discover -s src/tests -v
 
 # 审计
 python scripts/trading_core.py audit
@@ -239,13 +246,13 @@ python scripts/trading_core.py market-make-once
 curl http://localhost:8787/api/overview
 ```
 
-## 10. r22 当前结论
+## 10. maker-condition-v4 当前结论
 
 - 生产运行：CLOB、Dashboard、Maker Shadow 正常常驻，Maker Admission 定时器已启用；认证 Maker User Stream 在 Shadow 阶段按设计停用。
 - Shadow 行为：使用真实公开成交、下单时队列前置量和严格价格穿透规则，通过 `trade-through-queue-v2-atomic-application` 原子生成 Fill；禁止无库存裸 SELL，跨数据缺口订单不得补记 Fill。
-- 行情架构：广域目录与热执行宇宙分离；最多 40 个候选市场进入完整 CLOB 订阅，Maker 再按成交到达率、队列、深度、markout、奖励约束和到期风险选择最多 20 个市场。
+- 行情架构：广域目录与热执行宇宙分离；最多 40 个候选市场进入完整 CLOB 订阅。目录保留 event、`gameStartTime` 和官方接单状态；Maker 再按真实 Fill markout、成交到达率、队列、深度和到期阶段选择最多 20 个 condition。
 - 故障边界：当前连接 epoch 的 Token 快照、真实盘口新鲜度和双边深度同时通过才可报价；单市场异常只撤对应 YES/NO，账户/用户流/未知订单才触发全局 kill switch。
 - 性能与稳定性：WebSocket 事件使用 `0.5s / 1000 events / 500 frames` 有界微批并与 shard 水位单事务落库；REST 每分钟最多渐进补偿 6 个 Token、单请求 3 秒，不能拖住健康市场。稳定报价保留队列位置，默认每 `5s` 发起下一次检查。
-- 安全状态：Live 开关关闭，真实 Maker 订单、有效 arm、`ACK_UNKNOWN` 均为零；风险预算不超过 `100 USDC`。
-- 当前阻断：33 个历史外部持仓已全部赎回、结算并通过账户对账，`unlinked_positions=0`；Live 仍只因 Maker Admission 尚无足够的 28 天/500 Fill 前向样本、正净 PnL 与正的单侧 95% 日 PnL 置信下界而保持关闭。
-- 直接判断：r22 修复了 WS 冷启动、重启回放、静态盘口误判 stale、REST 关键路径和前向证据双重否决；是否真正赚钱仍只能由新 evidence profile 下至少 28 天/500 Fill 的前向证据和后续 tiny-live 证明。
+- 安全状态：Live 开关关闭；总资金占用仍有 `100 USDC` 硬上限，另有 `10 USDC/condition` 与 `40 USDC/portfolio` 的终局部分成交最坏损失上限。
+- 当前阻断：33 个历史外部持仓已经闭环且 `unlinked_positions=0`。v4 是新证据代际，必须从零满足 28 天、500 Fill、50 个已闭合独立 event、日级和事件级正下界及去最大赢家后仍盈利。
+- 直接判断：系统已经具备可投产运行 Shadow 的完整风险与证据闭环，但“真正赚钱”仍必须由新的 v4 前向样本和后续 tiny-live canary 证明，不能由测试通过或历史 v3 PnL 推断。

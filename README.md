@@ -4,7 +4,7 @@
 
 系统不依赖方向预测作为主要收益来源，而是通过在 Polymarket CLOB 上提供 POST_ONLY 流动性争取 spread、返利和流动性奖励。报价基于库存、波动率、成交到达强度和订单流毒性动态调整。
 
-> 当前生产模式是 `shadow`。Shadow 使用真实盘口和真实公开成交，按价格穿透与队列前置量生成保守模拟 Fill；只有样本期、成交数、净 PnL、日收益置信下界、回撤、账户真值、数据水位、用户成交频道和短时 arm 全部通过后，Live 才可能下单。
+> 当前生产模式是 `shadow`。Shadow 使用真实盘口和真实公开成交，按价格穿透与队列前置量生成保守模拟 Fill；只有样本期、成交数、已闭合独立 event、日级与事件级收益下界、去最大赢家稳健性、回撤、账户真值、数据水位、用户成交频道和短时 arm 全部通过后，Live 才可能下单。
 
 ## 系统架构
 
@@ -16,6 +16,8 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
                            MarketMakerStrategy（Avellaneda-Stoikov）
                              · reservation_price = mid - γ·inventory·σ²/2
                              · half_spread = γ·σ²/2 + (1/γ)·ln(1+γ/k)
+                                   ↓
+                 MarketPhasePolicy + ConditionPlanner（YES/NO 联合风险）
                                    ↓
                            POST_ONLY 限价单（bid + ask）
                                    ↓
@@ -37,13 +39,15 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 | `clob_stream.py` | CLOB WebSocket 盘口流（BOOK_SNAPSHOT / BOOK_DELTA / BEST_BID_ASK） |
 | `book_builder.py` | 实时盘口维护（内存中双边订单簿） |
 | `market_maker.py` | Avellaneda-Stoikov 报价策略 |
+| `maker_market_phase.py` | 基于结构化截止时间的 NORMAL / REDUCE_ONLY / EXIT_ONLY 状态机 |
+| `maker_condition_planner.py` | YES/NO 联合订单规划与全部部分成交子场景终局风险 |
 | `maker_worker.py` | 做市 worker（报价 → 挂单 → 撤单 → 重新报价循环） |
 | `maker_store.py` | 可审计订单状态、不可变 Fill、库存成本和 PnL 投影 |
 | `market_lifecycle.py` | 持久 market/token 身份、结算 payout、冲突隔离和确定性重放 |
 | `resolution_reconcile.py` | 对非零 Maker 库存查询官方闭市状态，补偿错过的 WS 终局事件 |
 | `maker_user_stream.py` | 认证用户频道，只接纳 CONFIRMED 实盘成交 |
 | `maker_gate.py` | Maker 专用 fail-closed 实盘闸门与资金预算 |
-| `maker_admission.py` | Shadow 前向收益、置信下界与回撤准入 |
+| `maker_admission.py` | Shadow 日级/独立事件级前向收益、置信下界、去最大赢家与回撤准入 |
 | `market_universe.py` | Gamma API 市场发现（带重试 + 超时保护） |
 | `venues.py` | Shadow 下单适配 / PyClobVenue（实盘 GTC POST_ONLY） |
 | `client_builder.py` | py-clob-client 认证客户端构建 |
@@ -57,7 +61,7 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 - `event_time / available_at / ingested_at / decision_at` 四个时间严格防止未来数据泄漏。
 - `shadow / live` 永久隔离，不允许样本不足时跨模式回退。
 - PnL 只能由 Fill、费用、返利和实时库存估值派生；Shadow Fill 明确标记其队列模型版本。
-- 活跃库存按健康双边盘口估值；已确认结算库存按 payout vector 估值并通过不可变 `maker_settlement` 落账，绝不把缺失盘口猜成零。
+- 活跃多头库存按可执行 bid 估值；已确认结算库存按 payout vector 估值并通过不可变 `maker_settlement` 落账。局部缺价只隔离相关 condition，绝不猜零或触发无关市场全局停机。
 - 闭市结果不依赖一次性 WS 消息：库存驱动的 REST 补偿只接受官方、完整、无歧义的终局向量；超时、半终态或冲突结果继续 fail-closed。
 - Live 必须同时满足：`mode=live`、全局开关、Maker 专用开关、有效 Maker Admission、完整新鲜数据水位、认证用户频道、最新账户真值、无未解释差异、短时数据库 arm。
 - POST_ONLY 确保做市单不会意外吃单——会穿越对手最优价时订单被拒绝而非变成 taker 单。
@@ -128,6 +132,8 @@ python -m trading_core.dashboard_api
 `account-redemption-r26` 增加真实账户历史仓位的独立赎回状态机。signature type 3 账户的条件 Token 实际位于 deposit wallet 合约，因此赎回通过官方 relayer 的 EIP-712 deposit-wallet batch 提交，而不是让 signer EOA 直接调用 CTF。V2 下标准与 NegRisk 仓位都必须经过官方 collateral adapter：adapter 销毁旧 CTF Token、领取 USDC.e 并在同一交易中包装成 pUSD；直接调用旧 CTF 只会留下不被 CLOB V2 计入 cash 的 USDC.e。命令默认只生成计划；真实提交同时要求临时环境门、精确确认短语和单次最大 condition 数。每个 condition 均持久化 PREPARED → SUBMITTING → SUBMITTED → CONFIRMED → RECONCILED 事件；pending 可恢复，提交结果不确定时禁止自动重试，链上 Token 归零、抵押品净增量、仓位生命周期和双重账本必须全部一致才算闭环。
 
 `resolution-reconcile-r27` 消除终局生命周期的单点依赖：每两分钟从 Shadow/Live 的非零 Maker 库存反查持久 market/token 身份，再查询官方 CLOB market 状态。只有 `closed=true`、停止接单、关闭 order book，且两个 Token 的 payout 严格为 `0/1` 或官方确认的 `0.5/0.5` 时，才追加一个幂等 `MARKET_RESOLVED` 事实。随后复用既有投影和 Shadow 结算；Live 仍只取得终态估值，不自动伪造赎回现金。该版本不放宽经济性门、不改变报价参数，也不重置 Admission 证据。
+
+`maker-condition-v4` 把盈利与风险判断提升到完整 condition/event：结构化 `gameStartTime` 优先于宽松的市场结束时间，赛前依次进入 reduce-only/exit-only；YES/NO 由同一个 planner 联合规划，并对所有 BUY 部分成交子集计算终局最坏损失。真实 Fill 的 1/10/60/300 秒 markout 单独落不可变账本，库存用可执行 bid 或确认 payout 估值，奖励只认真实到账。Admission 除 28 天/500 Fill 外，还要求至少 50 个已闭合独立 event、事件级 block-bootstrap 下界为正且去掉最大赢家后仍盈利。v4 使用全新 evidence profile，历史 v3 盈利不能继承。
 
 Live arm 只是一把短时操作钥匙，不会绕过准入门。首次 Live 之前还必须启动 `maker-user-stream`，并显式设置 `POLYMARKET_CORE_MAKER_LIVE_READY=1`：
 

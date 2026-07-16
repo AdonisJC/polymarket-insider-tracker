@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -22,11 +22,13 @@ from .database import TradingCoreDB
 from .event_store import _row_to_event
 from .feed_health import CLOBFeedHealth
 from .maker_gate import MakerLiveGate
+from .maker_condition_planner import ConditionPlanner, ConditionTokenState
 from .maker_executability import (
     MakerInventoryAvailability,
     ShadowLiveExecutabilityPolicy,
 )
 from .maker_market_selection import MakerMarketEconomicsSelector, MakerMarketStatistics
+from .maker_market_phase import MarketContext, MarketPhase, MarketPhaseDecision, MarketPhasePolicy
 from .maker_store import IncompleteMakerValuationError, MakerStore
 from .market_lifecycle import MarketLifecycleStore, TerminalPayout
 from .market_maker import MarketMakerStrategy, estimate_sigma
@@ -41,9 +43,14 @@ _REST_RECONCILE_TIMEOUT_SECONDS = 12.0
 _HYDRATE_EVENT_LIMIT = 200000
 _MIN_FORWARD_EVIDENCE_RATIO = 0.9
 _OPTIONAL_FORWARD_FIELDS = frozenset({"maker_markout_1s"})
-_MARKET_TRADE_WINDOW_SECONDS = 15 * 60
-_MARKET_HISTORY_MARGIN_SECONDS = 90
+_BOOTSTRAP_MISSING_FIELDS = frozenset({
+    "maker_markout_1s", "maker_markout_10s", "maker_markout_60s",
+})
+_MARKET_TRADE_WINDOW_SECONDS = 30 * 60
+_MARKET_HISTORY_MARGIN_SECONDS = 330
 _MAX_TOKEN_TRADE_HISTORY = 10_000
+_FILL_MARKOUT_HORIZONS = (1, 10, 60, 300)
+_FILL_MARKOUT_PROJECTOR = "actual-fill-markout-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +62,22 @@ class TargetMarket:
     reward_pool_usdc: float
     min_incentive_size: float
     max_incentive_spread: float
+    event_id: str = ""
+    question: str = ""
+    game_start_time: str = ""
+    category: str = ""
+    tags: tuple[str, ...] = ()
+    sports_market_type: str = ""
+    neg_risk: bool = False
+    accepting_orders: bool = True
+    closed: bool = False
+    enable_order_book: bool = True
+    phase_decision: MarketPhaseDecision | None = None
+
+    @property
+    def risk_cutoff(self) -> str:
+        decision = self.phase_decision
+        return iso_utc(decision.safe_cutoff) if decision and decision.safe_cutoff else ""
 
 
 @dataclass(slots=True)
@@ -117,6 +140,19 @@ class MarketMakerWorker:
             order_size_usdc=config.maker_order_size_usdc,
             max_inventory_usdc=config.maker_max_inventory_usdc,
         )
+        self.phase_policy = MarketPhasePolicy(
+            reduce_only_seconds=config.maker_phase_reduce_only_seconds,
+            exit_only_seconds=config.maker_phase_exit_only_seconds,
+        )
+        self.condition_planner = ConditionPlanner(
+            max_condition_loss_usdc=config.maker_max_condition_loss_usdc,
+            min_complete_set_edge=config.maker_min_complete_set_edge,
+        )
+        self.bootstrap_condition_planner = ConditionPlanner(
+            max_condition_loss_usdc=config.maker_shadow_bootstrap_condition_loss_usdc,
+            min_complete_set_edge=config.maker_min_complete_set_edge,
+        )
+        self._fill_markout_cache: dict[str, dict[int, list[float]]] = {}
         self.rest_reconcile_interval = max(5.0, rest_reconcile_interval)
         self.rest_reconcile_max_tokens = max(1, int(rest_reconcile_max_tokens))
         self.rest_reconcile_timeout = max(0.25, float(rest_reconcile_timeout))
@@ -204,7 +240,11 @@ class MarketMakerWorker:
             if not subscribed_tokens:
                 return []
         now = utc_now()
-        inventory_tokens = set(self.store.open_inventory_tokens(self.config.mode))
+        inventory_tokens = set(self.store.open_inventory_tokens(
+            self.config.mode,
+            strategy_version=self.config.maker_strategy_version,
+            data_quality_version=self.config.maker_evidence_version,
+        ))
         candidates: list[TargetMarket] = []
         for row in payload.get("markets", []):
             tokens = tuple(str(v) for v in row.get("token_ids", []) if v)
@@ -216,25 +256,43 @@ class MarketMakerWorker:
             if subscribed_tokens is not None and not set(tokens).issubset(subscribed_tokens):
                 continue
             liquidity = float(row.get("liquidity_usdc") or 0)
-            if liquidity < self.config.maker_min_market_liquidity_usdc:
+            has_inventory = bool(inventory_tokens.intersection(tokens))
+            if liquidity < self.config.maker_min_market_liquidity_usdc and not has_inventory:
                 continue
             end_date = str(row.get("end_date") or "")
-            try:
-                end = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
-                if end.tzinfo is None:
-                    end = end.replace(tzinfo=timezone.utc)
-                if (
-                    (end - now).total_seconds() < self.config.maker_min_time_to_resolution_seconds
-                    and not inventory_tokens.intersection(tokens)
-                ):
-                    continue
-            except ValueError:
+            context = MarketContext(
+                market_id=str(row.get("market_id") or ""),
+                event_id=str(row.get("event_id") or ""),
+                token_ids=(tokens[0], tokens[1]),
+                end_date=end_date,
+                game_start_time=str(row.get("game_start_time") or ""),
+                category=str(row.get("category") or ""),
+                tags=tuple(str(value) for value in row.get("tags", []) if str(value)),
+                sports_market_type=str(row.get("sports_market_type") or ""),
+                accepting_orders=bool(row.get("accepting_orders", True)),
+                closed=bool(row.get("closed", False)),
+                enable_order_book=bool(row.get("enable_order_book", True)),
+                neg_risk=bool(row.get("neg_risk", False)),
+            )
+            phase = self.phase_policy.evaluate(context, observed_at=now)
+            if phase.phase is not MarketPhase.NORMAL and not has_inventory:
                 continue
             candidates.append(TargetMarket(
                 str(row.get("market_id") or ""), (tokens[0], tokens[1]), liquidity,
                 end_date, float(row.get("reward_pool_usdc") or 0),
                 float(row.get("min_incentive_size") or 0),
                 float(row.get("max_incentive_spread") or 0),
+                event_id=str(row.get("event_id") or ""),
+                question=str(row.get("question") or ""),
+                game_start_time=str(row.get("game_start_time") or ""),
+                category=str(row.get("category") or ""),
+                tags=context.tags,
+                sports_market_type=str(row.get("sports_market_type") or ""),
+                neg_risk=bool(row.get("neg_risk", False)),
+                accepting_orders=bool(row.get("accepting_orders", True)),
+                closed=bool(row.get("closed", False)),
+                enable_order_book=bool(row.get("enable_order_book", True)),
+                phase_decision=phase,
             ))
         candidates.sort(key=lambda m: (
             0 if inventory_tokens.intersection(m.token_ids) else 1,
@@ -758,32 +816,89 @@ class MarketMakerWorker:
         *,
         maker_side: str,
     ) -> tuple[tuple[float | None, float | None, float | None], int, float | None]:
-        cutoff = utc_now() - timedelta(seconds=_MARKET_TRADE_WINDOW_SECONDS)
-        trades = [row for row in self._trade_history.get(token_id, []) if row[3] >= cutoff]
-        mids = self._mid_history.get(token_id, [])
-        compatible_taker_side = "SELL" if maker_side.upper() == "BUY" else "BUY"
-        values: list[float | None] = []
-        samples_by_horizon: list[list[float]] = []
-        for horizon in (1, 10, 60):
-            samples = []
-            for price, taker_side, _notional, occurred_at in trades:
-                if taker_side != compatible_taker_side:
-                    continue
-                target = occurred_at + timedelta(seconds=horizon)
-                deadline = target + timedelta(seconds=max(2.0, horizon * 0.25))
-                future = next((mid for at, mid in mids if target <= at <= deadline), None)
-                if future is None:
-                    continue
-                maker_sign = 1.0 if maker_side.upper() == "BUY" else -1.0
-                samples.append(maker_sign * (future - price))
-            samples_by_horizon.append(samples)
-            values.append(sum(samples) / len(samples) if samples else None)
+        # Evidence is projected from actual maker Fill prices, never from all
+        # compatible public trades.  The cache contains side-normalized values
+        # and therefore does not need another maker-side transformation here.
+        by_horizon = self._fill_markout_cache.get(token_id, {})
+        samples_by_horizon = [list(by_horizon.get(horizon, ())) for horizon in (1, 10, 60)]
+        values = [sum(samples) / len(samples) if samples else None for samples in samples_by_horizon]
         terminal_samples = samples_by_horizon[-1]
         stderr = (
             statistics.stdev(terminal_samples) / math.sqrt(len(terminal_samples))
             if len(terminal_samples) >= 2 else None
         )
         return (values[0], values[1], values[2]), len(terminal_samples), stderr
+
+    def _project_fill_markouts(self, now: datetime) -> None:
+        since = now - timedelta(seconds=_MARKET_TRADE_WINDOW_SECONDS + _MARKET_HISTORY_MARGIN_SECONDS)
+        fills = self.store.recent_fills(
+            self.config.mode,
+            strategy_version=self.config.maker_strategy_version,
+            data_quality_version=self.config.maker_evidence_version,
+            since=since,
+        )
+        existing_rows = self.store.recent_fill_markouts(
+            self.config.mode,
+            strategy_version=self.config.maker_strategy_version,
+            data_quality_version=self.config.maker_evidence_version,
+            since=since,
+        )
+        existing = {
+            (str(row["fill_id"]), int(row["horizon_seconds"]))
+            for row in existing_rows
+            if str(row["projector_version"]) == _FILL_MARKOUT_PROJECTOR
+        }
+        for fill in fills:
+            occurred_at = parse_utc(str(fill["occurred_at"]))
+            mids = self._mid_history.get(str(fill["token_id"]), [])
+            for horizon in _FILL_MARKOUT_HORIZONS:
+                key = (str(fill["fill_id"]), horizon)
+                if key in existing:
+                    continue
+                target = occurred_at + timedelta(seconds=horizon)
+                if now < target:
+                    continue
+                deadline = target + timedelta(seconds=max(2.0, horizon * 0.25))
+                future = next(((at, mid) for at, mid in mids if target <= at <= deadline), None)
+                if future is not None:
+                    observed_at, reference_mid = future
+                    self.store.record_fill_markout(
+                        str(fill["fill_id"]),
+                        horizon_seconds=horizon,
+                        observed_at=observed_at,
+                        reference_mid=reference_mid,
+                        feed_complete=True,
+                        projector_version=_FILL_MARKOUT_PROJECTOR,
+                    )
+                    existing.add(key)
+                elif now > deadline:
+                    self.store.record_fill_markout(
+                        str(fill["fill_id"]),
+                        horizon_seconds=horizon,
+                        observed_at=now,
+                        reference_mid=None,
+                        feed_complete=False,
+                        censored_reason="healthy two-sided mid is unavailable at the markout horizon",
+                        projector_version=_FILL_MARKOUT_PROJECTOR,
+                    )
+                    existing.add(key)
+        self._refresh_fill_markout_cache(since)
+
+    def _refresh_fill_markout_cache(self, since: datetime) -> None:
+        rows = self.store.recent_fill_markouts(
+            self.config.mode,
+            strategy_version=self.config.maker_strategy_version,
+            data_quality_version=self.config.maker_evidence_version,
+            since=since,
+        )
+        cache: dict[str, dict[int, list[float]]] = {}
+        for row in rows:
+            if not int(row["feed_complete"]) or row["signed_markout"] is None:
+                continue
+            cache.setdefault(str(row["token_id"]), {}).setdefault(
+                int(row["horizon_seconds"]), [],
+            ).append(float(row["signed_markout"]))
+        self._fill_markout_cache = cache
 
     @staticmethod
     def _forward_evidence_complete(economics, statistics: MakerMarketStatistics) -> bool:
@@ -807,9 +922,26 @@ class MarketMakerWorker:
             economics.economically_eligible and complete_forward_evidence
             or (
                 self.config.mode is ExecutionMode.SHADOW
-                and complete_forward_evidence
+                and (
+                    complete_forward_evidence
+                    or self._shadow_bootstrap_evidence_complete(economics, statistics)
+                )
                 and economics.score >= self.config.maker_min_research_score
             )
+        )
+
+    @staticmethod
+    def _shadow_bootstrap_evidence_complete(
+        economics,
+        statistics: MakerMarketStatistics,
+    ) -> bool:
+        """Break the actual-Fill markout cold-start loop in Shadow only."""
+        missing = set(economics.missing_fields)
+        return bool(
+            statistics.trade_arrival_rate_per_minute is not None
+            and statistics.trade_arrival_rate_per_minute > 0
+            and missing
+            and missing.issubset(_BOOTSTRAP_MISSING_FIELDS)
         )
 
     def _queue_at_price(self, book: OrderBook, side: str, price: float) -> float:
@@ -1098,6 +1230,9 @@ class MarketMakerWorker:
         self._refresh_book_states(set(tokens))
         self._reconcile_books(tokens)
         fills = self._consume_market_events(set(tokens))
+        # Project only observations generated by this exact strategy/evidence
+        # generation.  Public trades are not substitutes for our fill quality.
+        self._project_fill_markouts(now)
 
         token_health = self._token_feed_health(tokens)
         ready_targets: list[TargetMarket] = []
@@ -1236,11 +1371,12 @@ class MarketMakerWorker:
             orphan_canceled, orphan_failed = self._cancel_orphan_orders(set())
             canceled += orphan_canceled
             failed += orphan_failed
-            mids = {
-                token: book.mid_price()
+            valuation_bids = {
+                token: book.best_bid().price
                 for token in tokens
                 if token_health[token].ready
                 and (book := self.book_manager.book(token)) is not None
+                and book.best_bid() is not None
             }
             terminal_prices = {
                 token: payout.payout_rate for token, payout in self._terminal_payouts.items()
@@ -1248,14 +1384,14 @@ class MarketMakerWorker:
             try:
                 metrics = self.store.snapshot_metrics(
                     self.config.mode,
-                    mids,
+                    valuation_bids,
                     terminal_prices=terminal_prices,
                     strategy_version=self.config.maker_strategy_version,
                     data_quality_version=self.config.maker_evidence_version,
                 )
                 lifetime_metrics = self.store.lifetime_metrics(
                     self.config.mode,
-                    mids,
+                    valuation_bids,
                     terminal_prices=terminal_prices,
                 )
             except IncompleteMakerValuationError as exc:
@@ -1280,16 +1416,20 @@ class MarketMakerWorker:
         canceled += orphan_canceled
         errors += orphan_errors
         details: list[dict[str, Any]] = list(health_details)
-        valuation_mids = {
-            token: book.mid_price()
+        # Long inventory is marked at the executable bid, not at a midpoint
+        # that cannot necessarily be realized.  Missing valuations are kept
+        # local to their condition and never trigger a global kill switch.
+        valuation_bids = {
+            token: book.best_bid().price
             for token in tokens
             if token_health[token].ready
             and (book := self.book_manager.book(token)) is not None
+            and book.best_bid() is not None
         }
         terminal_prices = {
             token: payout.payout_rate for token, payout in self._terminal_payouts.items()
         }
-        valuation_prices = {**valuation_mids, **terminal_prices}
+        valuation_prices = {**valuation_bids, **terminal_prices}
         strategy_inventories = self.store.inventories(
             self.config.mode,
             strategy_version=self.config.maker_strategy_version,
@@ -1309,22 +1449,27 @@ class MarketMakerWorker:
             )
         ]
         if missing_inventory_prices:
-            orphan_canceled, orphan_failed = self._cancel_orphan_orders(set())
-            canceled += orphan_canceled
-            errors += orphan_failed
+            for token_id in sorted(missing_inventory_prices):
+                one, failed_one = self._cancel_orders(
+                    token_id, reason="local inventory valuation unavailable",
+                )
+                canceled += one
+                errors += failed_one
             self._record_evidence_state(
                 "inventory_valuation_incomplete", complete=False,
                 details={"missing_tokens": sorted(missing_inventory_prices)}, now=now,
             )
-            return MakerCycleResult(
-                iso_utc(now), len(tokens), 0, canceled, len(self.store.active_orders()),
-                errors + 1, 0.0,
-                details + [{"reason": "strategy inventory lacks a current healthy valuation",
-                            "tokens": sorted(missing_inventory_prices)}],
-                fills_recorded=fills, gate_status="blocked",
-            )
+            details.append({
+                "reason": "strategy inventory lacks a current executable valuation; only affected tokens are quarantined",
+                "tokens": sorted(missing_inventory_prices),
+            })
+        quarantined_markets = {
+            market.market_id
+            for market in targets
+            if set(market.token_ids).intersection(missing_inventory_prices)
+        }
         inventory_total = sum(
-            abs(inventory.shares * valuation_prices[inventory.token_id])
+            max(0.0, inventory.cost_basis_usdc)
             for inventory in strategy_inventories
         )
         committed_notional, trimmed, trim_errors = self._trim_order_exposure(
@@ -1333,14 +1478,21 @@ class MarketMakerWorker:
         )
         canceled += trimmed
         errors += trim_errors
-        degraded = len(ready_targets) < selected_target_count or len(targets) < self.config.maker_min_markets
+        degraded = bool(
+            missing_inventory_prices
+            or len(ready_targets) < selected_target_count
+            or len(targets) < self.config.maker_min_markets
+        )
         if len(targets) < self.config.maker_min_markets:
             details.append({
                 "reason": "healthy markets below configured diversification target; unaffected markets remain active",
                 "healthy_markets": len(targets),
                 "target_markets": self.config.maker_min_markets,
             })
+        portfolio_worst_case_loss = 0.0
         for market in targets:
+            state_rows: list[ConditionTokenState] = []
+            executability_by_token: dict[str, Any] = {}
             for index, token_id in enumerate(market.token_ids):
                 complement = market.token_ids[1 - index]
                 plan = quote_plans.get((market.market_id, token_id))
@@ -1370,13 +1522,112 @@ class MarketMakerWorker:
                     minimum_order_shares=1.0,
                     minimum_order_notional_usdc=self.config.clob_min_order_usdc,
                 )
-                desired: list[tuple[str, float, float]] = []
-                if executable.buy.allowed and self._buy_score_allowed(economics, statistics):
-                    desired.append(("BUY", quote.bid_price, executable.buy.executable_size))
-                if executable.sell.allowed:
-                    # Inventory-reducing exits remain available even if the
-                    # market is no longer attractive for adding risk.
-                    desired.append(("SELL", quote.ask_price, executable.sell.executable_size))
+                executability_by_token[token_id] = executable
+                state_rows.append(ConditionTokenState(
+                    token_id=token_id,
+                    complement_token_id=complement,
+                    inventory_shares=inventory.shares,
+                    inventory_cost_usdc=inventory.cost_basis_usdc,
+                    bid_price=quote.bid_price,
+                    bid_size=executable.buy.executable_size,
+                    ask_price=quote.ask_price,
+                    ask_size=executable.sell.executable_size,
+                    buy_allowed=(
+                        executable.buy.allowed
+                        and market.market_id not in quarantined_markets
+                        and self._buy_score_allowed(economics, statistics)
+                    ),
+                    sell_allowed=executable.sell.allowed,
+                    expected_net_ev_lcb_usdc=economics.expected_net_ev_lcb_usdc,
+                    economics_score=economics.score,
+                ))
+            if len(state_rows) != 2 or market.phase_decision is None:
+                for token_id in market.token_ids:
+                    one, failed_one = self._cancel_orders(
+                        token_id, reason="incomplete condition-level quote plan",
+                    )
+                    canceled += one
+                    errors += failed_one
+                details.append({
+                    "market_id": market.market_id,
+                    "reason": "condition-level quote plan is incomplete",
+                })
+                degraded = True
+                continue
+            condition_bootstrap = any(
+                (quote_plans[(market.market_id, token)]["statistics"].markout_sample_count or 0)
+                < self._economics.policy.min_ev_samples
+                for token in market.token_ids
+            )
+            condition_planner = (
+                self.bootstrap_condition_planner
+                if self.config.mode is ExecutionMode.SHADOW and condition_bootstrap
+                else self.condition_planner
+            )
+            condition_plan = condition_planner.plan(
+                market_id=market.market_id,
+                event_id=market.event_id,
+                phase=market.phase_decision,
+                token_states=state_rows,
+                neg_risk=market.neg_risk,
+            )
+            condition_buy_notional = sum(
+                intent.price * intent.size
+                for intent in condition_plan.intents
+                if intent.side == "BUY"
+            )
+            if (
+                inventory_total + committed_notional + condition_buy_notional
+                > self.config.maker_max_total_exposure_usdc + 1e-9
+            ):
+                condition_plan = condition_planner.plan(
+                    market_id=market.market_id,
+                    event_id=market.event_id,
+                    phase=market.phase_decision,
+                    token_states=[replace(state, buy_allowed=False) for state in state_rows],
+                    neg_risk=market.neg_risk,
+                )
+                details.append({
+                    "market_id": market.market_id,
+                    "reason": "gross capital limit suppressed the whole condition BUY plan",
+                    "gross_capital_limit_usdc": self.config.maker_max_total_exposure_usdc,
+                })
+            if (
+                portfolio_worst_case_loss + condition_plan.risk_after.worst_case_loss_usdc
+                > self.config.maker_max_portfolio_worst_loss_usdc + 1e-9
+            ):
+                condition_plan = condition_planner.plan(
+                    market_id=market.market_id,
+                    event_id=market.event_id,
+                    phase=market.phase_decision,
+                    token_states=[replace(state, buy_allowed=False) for state in state_rows],
+                    neg_risk=market.neg_risk,
+                )
+                details.append({
+                    "market_id": market.market_id,
+                    "reason": "portfolio terminal worst-case loss limit suppressed new BUY risk",
+                    "portfolio_limit_usdc": self.config.maker_max_portfolio_worst_loss_usdc,
+                })
+            portfolio_worst_case_loss += condition_plan.risk_after.worst_case_loss_usdc
+            intents_by_token: dict[str, list[Any]] = {token: [] for token in market.token_ids}
+            for intent in condition_plan.intents:
+                intents_by_token[intent.token_id].append(intent)
+
+            for token_id in market.token_ids:
+                plan = quote_plans[(market.market_id, token_id)]
+                book = plan["book"]
+                inventory = plan["inventory"]
+                quote = plan["quote"]
+                sigma = float(plan["sigma"])
+                toxicity = float(plan["toxicity"])
+                economics = plan["economics"]
+                statistics = plan["statistics"]
+                executable = executability_by_token[token_id]
+                complement = next(token for token in market.token_ids if token != token_id)
+                desired = [
+                    (intent.side, intent.price, intent.size)
+                    for intent in intents_by_token[token_id]
+                ]
                 kept, old_canceled, old_errors = self._reconcile_existing_quotes(
                     token_id, desired, book.tick_size
                 )
@@ -1413,6 +1664,8 @@ class MarketMakerWorker:
                             "expected_net_ev_usdc": economics.expected_net_ev_usdc,
                             "expected_net_ev_lcb_usdc": economics.expected_net_ev_lcb_usdc,
                             "expected_value_eligible": economics.expected_value_eligible,
+                            "market_phase": condition_plan.phase.value,
+                            "condition_worst_case_loss_usdc": condition_plan.risk_after.worst_case_loss_usdc,
                         },
                     )
                     submitted += int(ok)
@@ -1449,6 +1702,18 @@ class MarketMakerWorker:
                     "economics_reasons": list(economics.reasons),
                     "buy_executability": executable.buy.reason,
                     "sell_executability": executable.sell.reason,
+                    "market_phase": condition_plan.phase.value,
+                    "phase_policy_version": market.phase_decision.policy_version,
+                    "safe_cutoff": market.risk_cutoff,
+                    "condition_risk_before": condition_plan.risk_before.worst_case_loss_usdc,
+                    "condition_risk_after": condition_plan.risk_after.worst_case_loss_usdc,
+                    "complete_set_bid_edge": condition_plan.complete_set_bid_edge,
+                    "condition_plan_reasons": list(condition_plan.reasons),
+                    "shadow_bootstrap": bool(
+                        self.config.mode is ExecutionMode.SHADOW and condition_bootstrap
+                    ),
+                    "condition_loss_limit_usdc": condition_planner.max_condition_loss_usdc,
+                    "order_purposes": [intent.purpose for intent in intents_by_token[token_id]],
                 })
         resting = len(self.store.active_orders())
         gate_status = "degraded" if degraded else "shadow"
@@ -1458,14 +1723,14 @@ class MarketMakerWorker:
         try:
             metrics = self.store.snapshot_metrics(
                 self.config.mode,
-                valuation_mids,
+                valuation_bids,
                 terminal_prices=terminal_prices,
                 strategy_version=self.config.maker_strategy_version,
                 data_quality_version=self.config.maker_evidence_version,
             )
             lifetime_metrics = self.store.lifetime_metrics(
                 self.config.mode,
-                valuation_mids,
+                valuation_bids,
                 terminal_prices=terminal_prices,
             )
         except IncompleteMakerValuationError as exc:
@@ -1473,11 +1738,10 @@ class MarketMakerWorker:
                 "metric_valuation_incomplete", complete=False,
                 details={"missing_tokens": list(exc.token_ids)}, now=now,
             )
-            self._kill_switch("maker metric valuation incomplete")
             return MakerCycleResult(
-                iso_utc(now), len(tokens), submitted, canceled + resting,
-                len(self.store.active_orders()), errors + 1, inventory_total,
-                details[:19] + [{"reason": str(exc)}], fills, "blocked", {},
+                iso_utc(now), len(tokens), submitted, canceled,
+                len(self.store.active_orders()), errors, inventory_total,
+                details[:19] + [{"reason": str(exc)}], fills, "degraded", {},
             )
         return MakerCycleResult(
             iso_utc(now), len(tokens), submitted, canceled, resting, errors,

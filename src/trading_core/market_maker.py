@@ -150,10 +150,10 @@ class MarketMakerStrategy:
             return None
 
         size = self.order_size_usdc
-        bid_size = round(size / bid_price, 2) if bid_price > 0 else 0.0
+        bid_size = self._floor_size(size / bid_price) if bid_price > 0 else 0.0
         # A synthetic short's worst-case loss is (1-price) per share.  Sizing
         # sells by sale notional would create enormous tail exposure near zero.
-        ask_size = round(size / max(1.0 - ask_price, book.tick_size), 2)
+        ask_size = self._floor_size(size / max(1.0 - ask_price, book.tick_size))
 
         if bid_size < 1.0 or ask_size < 1.0:
             return None
@@ -190,12 +190,12 @@ class MarketMakerStrategy:
         if side == "SELL":
             ask_price = best_ask.price
             bid_price = round(max(0.01, best_bid.price - market_spread), 3)
-            ask_size = round(self.order_size_usdc / ask_price, 2)
+            ask_size = self._floor_size(self.order_size_usdc / ask_price)
             bid_size = 0.0
         else:
             bid_price = best_bid.price
             ask_price = round(min(0.99, best_ask.price + market_spread), 3)
-            bid_size = round(self.order_size_usdc / bid_price, 2)
+            bid_size = self._floor_size(self.order_size_usdc / bid_price)
             ask_size = 0.0
 
         return MakerQuote(
@@ -212,6 +212,11 @@ class MarketMakerStrategy:
             sigma=sigma,
             reason=f"inventory_reduce_{side.lower()}",
         )
+
+    @staticmethod
+    def _floor_size(value: float) -> float:
+        """Never round a requested risk budget upward at 2-share precision."""
+        return math.floor(max(0.0, float(value)) * 100.0 + 1e-9) / 100.0
 
 
 def estimate_sigma(

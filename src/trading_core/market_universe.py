@@ -33,6 +33,25 @@ def _tokens(value: Any) -> tuple[str, ...]:
     return tuple(str(token) for token in value if str(token))
 
 
+def _tag_labels(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            value = [value]
+    if not isinstance(value, (list, tuple)):
+        return ()
+    labels = []
+    for item in value:
+        if isinstance(item, Mapping):
+            label = item.get("slug") or item.get("label") or item.get("name") or item.get("id")
+        else:
+            label = item
+        if label is not None and str(label).strip():
+            labels.append(str(label).strip())
+    return tuple(dict.fromkeys(labels))
+
+
 class ActiveMarketUniverse:
     def __init__(self, events: EventStore, session: requests.Session | None = None, timeout: float = 60):
         self.events = events
@@ -153,12 +172,19 @@ class ActiveMarketUniverse:
                     "market_id": market_id,
                     "event_id": str(event.get("id") or ""),
                     "event_slug": str(event.get("slug") or ""),
+                    "category": str(event.get("category") or ""),
+                    "tags": list(_tag_labels(event.get("tags"))),
+                    "series_slug": str(event.get("seriesSlug") or ""),
                     "question": str(market.get("question") or event.get("title") or ""),
                     "token_ids": list(market_tokens),
                     "outcomes": list(_tokens(market.get("outcomes"))),
                     "liquidity_usdc": liquidity,
                     "end_date": str(market.get("endDate") or event.get("endDate") or ""),
                     "game_start_time": str(market.get("gameStartTime") or ""),
+                    "sports_market_type": str(market.get("sportsMarketType") or ""),
+                    "accepting_orders": bool(market.get("acceptingOrders")),
+                    "closed": bool(market.get("closed")),
+                    "enable_order_book": bool(market.get("enableOrderBook")),
                     "fees_enabled": bool(market.get("feesEnabled")),
                     "fee_schedule": market.get("feeSchedule") or {},
                     "neg_risk": bool(market.get("negRisk")),

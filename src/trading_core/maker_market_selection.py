@@ -26,6 +26,7 @@ class MakerMarketLike(Protocol):
     token_ids: tuple[str, str]
     liquidity_usdc: float
     end_date: str
+    risk_cutoff: str
     reward_pool_usdc: float
     min_incentive_size: float
     max_incentive_spread: float
@@ -192,7 +193,9 @@ class MakerMarketEconomicsSelector:
             "exit_depth": self._depth_score(statistics.exit_depth_usdc, statistics, "exit", reasons),
             "markout": self._markout_score(statistics, reasons),
             "reward_eligibility": self._reward_score(market, statistics, reasons),
-            "resolution_risk": self._resolution_score(market.end_date, now, reasons),
+            "resolution_risk": self._resolution_score(
+                str(getattr(market, "risk_cutoff", "") or market.end_date), now, reasons,
+            ),
         }
         fill_probability, expected_ev, expected_ev_lcb, ev_eligible = self._expected_quote_value(
             statistics,
@@ -202,7 +205,7 @@ class MakerMarketEconomicsSelector:
         confidence = self.policy.confidence_floor + (1.0 - self.policy.confidence_floor) * evidence_ratio
         final = 100.0 * raw * confidence
 
-        hours = self._hours_to_resolution(market.end_date, now)
+        hours = self._hours_to_resolution(str(getattr(market, "risk_cutoff", "") or market.end_date), now)
         hard_stop = hours is None or hours <= self.policy.hard_stop_hours_to_resolution
         if hours is None:
             reasons.append("resolution timestamp is missing or invalid")

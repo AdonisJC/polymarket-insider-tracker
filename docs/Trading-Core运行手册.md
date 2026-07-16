@@ -114,7 +114,7 @@ python scripts/trading_core.py refresh-universe
 python scripts/trading_core.py market-make-once
 ```
 
-执行一个完整的报价周期：加载 token → 读取当前 `clob_book_state` 和最近 15 分钟成交/mid 证据（缺失时才调用 REST）→ 计算 A-S 风险价格并映射到真实盘口 touch → 持久化 Shadow 订单 → 用公开成交推进队列/Fill → 写 maker-state.json。零库存 BUY 必须加入 `best_bid`；不能用发生在 `best_ask` 的 BUY 成交证明 bid 应抬到 ask，更不能跨价制造 taker 成交。
+执行一个完整的报价周期：加载结构化市场事实 → 由 `gameStartTime/endDate` 计算 NORMAL/REDUCE_ONLY/EXIT_ONLY → 读取当前 `clob_book_state` 和最近 30 分钟成交/mid 证据（缺失时才调用 REST）→ 计算 A-S 候选价格 → condition planner 联合规划 YES/NO → 对所有部分成交子场景执行终局风险门 → 持久化 Shadow 订单 → 用公开成交原子推进队列/Fill → 从真实 Fill 投影 markout → 写 maker-state.json。零库存 BUY 必须加入 `best_bid`；不能用发生在 `best_ask` 的 BUY 成交证明 bid 应抬到 ask，更不能跨价制造 taker 成交。
 
 ### 持续做市
 
@@ -161,7 +161,7 @@ python scripts/trading_core.py resolve-break \
 
 Shadow 阶段不要执行。即使签发 arm，live gate 仍会复核 admission、数据水位、Account Truth、orphan、ACK_UNKNOWN 和 reconciliation。
 
-`maker-admission` 的退出码 `2` 表示证据不足而被正常拒绝。r20 的默认最低条件为 28 天、500 Fill、净 MTM PnL > 0、单侧 95% 日 PnL 置信下界 > 0，以及最大回撤不超过 25 USDC。Live 还要求 `maker-user-stream` 新鲜、官方 geoblock 允许开仓，并且只使用认证频道的 `CONFIRMED` Fill。
+`maker-admission` 的退出码 `2` 表示证据不足而被正常拒绝。v4 的默认最低条件为 28 天、500 Fill、至少 50 个已闭合独立 event、净 MTM PnL > 0、单侧 95% 日 PnL 下界 > 0、event block-bootstrap 单侧 95% 均值下界 > 0、移除最大赢家后仍盈利，以及最大回撤不超过 25 USDC。正式 event 检验固定在预先声明的首批 50 个样本，防止反复查看直到偶然通过。Live 还要求 `maker-user-stream` 新鲜、官方 geoblock 允许开仓，并且只使用认证频道的 `CONFIRMED` Fill。
 
 ### `maker-reconcile-lifecycle`
 

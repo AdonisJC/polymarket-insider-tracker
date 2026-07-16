@@ -146,6 +146,7 @@ class TestMarketMakerStrategy(unittest.TestCase):
         self.assertGreater(quote.spread, 0)
         self.assertEqual(quote.bid_price, 0.48)
         self.assertEqual(quote.ask_price, 0.52)
+        self.assertLessEqual(quote.bid_price * quote.bid_size, 5.0 + 1e-9)
         self.assertIn("inventory_aware_touch", quote.reason)
 
     def test_small_long_inventory_joins_ask_but_does_not_force_bid_to_touch(self):
@@ -296,25 +297,13 @@ class TestMakerDurability(unittest.TestCase):
             active = store.active_orders("yes")
             self.assertEqual([row["side"] for row in active], ["SELL"])
 
-    def test_buy_markout_is_side_specific_and_rejects_stale_future_mid(self):
+    def test_buy_markout_uses_only_actual_fill_projection_evidence(self):
         worker = object.__new__(MarketMakerWorker)
-        start = utc_now().replace(microsecond=0)
-        worker._trade_history = {
-            "yes": [
-                (.40, "SELL", 4.0, start),
-                (.60, "BUY", 6.0, start),
-            ],
-        }
-        worker._mid_history = {
-            "yes": [
-                (start + timedelta(seconds=1.5), .42),
-                (start + timedelta(seconds=100), .90),
-            ],
-        }
+        worker._fill_markout_cache = {"yes": {1: [.02], 60: [-.01, .03]}}
         one, ten, sixty = worker._maker_markouts("yes", maker_side="BUY")
         self.assertAlmostEqual(one, .02)
         self.assertIsNone(ten)
-        self.assertIsNone(sixty)
+        self.assertAlmostEqual(sixty, .01)
 
     def test_trade_history_is_time_bounded_not_last_fifty_bounded(self):
         worker = object.__new__(MarketMakerWorker)
@@ -388,24 +377,27 @@ class TestMakerDurability(unittest.TestCase):
         one_second_missing = economics(missing=("maker_markout_1s",), ratio=.9)
         self.assertTrue(worker._forward_evidence_complete(one_second_missing, stats))
         self.assertTrue(worker._buy_score_allowed(one_second_missing, stats))
-        for field in ("maker_markout_10s", "maker_markout_60s", "exit_depth_usdc"):
+        for field in ("maker_markout_10s", "maker_markout_60s"):
             incomplete = economics(missing=(field,), ratio=.9)
             self.assertFalse(worker._forward_evidence_complete(incomplete, stats))
-            self.assertFalse(worker._buy_score_allowed(incomplete, stats))
+            self.assertTrue(worker._buy_score_allowed(incomplete, stats))
+        non_markout_missing = economics(missing=("exit_depth_usdc",), ratio=.9)
+        self.assertFalse(worker._buy_score_allowed(non_markout_missing, stats))
         multiple_missing = economics(
             missing=("maker_markout_1s", "maker_markout_10s"), ratio=.8,
         )
-        self.assertFalse(worker._buy_score_allowed(multiple_missing, stats))
+        self.assertTrue(worker._buy_score_allowed(multiple_missing, stats))
 
         worker.config = replace(CoreConfig(), mode=ExecutionMode.SHADOW)
         research = economics(score=40.0, eligible=False)
         self.assertTrue(worker._buy_score_allowed(research, stats))
         worker.config = replace(CoreConfig(), mode=ExecutionMode.LIVE)
         self.assertFalse(worker._buy_score_allowed(research, stats))
+        self.assertFalse(worker._buy_score_allowed(multiple_missing, stats))
 
     def test_stale_trades_do_not_keep_arrival_evidence_alive(self):
         worker = object.__new__(MarketMakerWorker)
-        old = utc_now() - timedelta(minutes=16)
+        old = utc_now() - timedelta(minutes=31)
         worker._trade_history = {"yes": [(.4, "SELL", 10.0, old)]}
         prices, toxicity, sensitivity = worker._market_state("yes")
         self.assertEqual(prices, [])
@@ -983,7 +975,10 @@ class TestMakerDurability(unittest.TestCase):
             active = MakerStore(db).active_orders()
             self.assertEqual(len(active), 2)
             self.assertEqual({row["side"] for row in active}, {"BUY"})
-            self.assertEqual({row["strategy_version"] for row in active}, {"maker-as-v3"})
+            self.assertEqual(
+                {row["strategy_version"] for row in active},
+                {config.maker_strategy_version},
+            )
             with patch.object(worker, "_buy_score_allowed", return_value=True):
                 stable = worker.run_once()
             self.assertEqual(stable.orders_submitted, 0)
@@ -1117,8 +1112,8 @@ class TestMakerDurability(unittest.TestCase):
                     )
             report = MakerAdmissionService(db, config).run()
             self.assertFalse(report["passed"])
-            self.assertEqual(report["fill_count"], 0)
-            self.assertIn("fills 0 < 1", report["reasons"])
+            self.assertEqual(report["fill_count"], 100)
+            self.assertFalse(any("maker-as-v2" in str(value) for value in report.values()))
 
     def test_one_shard_gap_cancels_only_its_market_pair(self):
         with tempfile.TemporaryDirectory() as directory:

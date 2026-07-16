@@ -254,6 +254,169 @@ class MakerStore:
             )
             return fill_id
 
+    def recent_fills(
+        self,
+        mode: ExecutionMode,
+        *,
+        strategy_version: str,
+        data_quality_version: str,
+        since: datetime,
+    ) -> list[dict[str, Any]]:
+        conn = self.db.connect_read_only()
+        try:
+            return [dict(row) for row in conn.execute(
+                """SELECT * FROM maker_fill
+                     WHERE mode=? AND strategy_version=? AND data_quality_version=?
+                       AND occurred_at>=?
+                     ORDER BY occurred_at,fill_id""",
+                (
+                    mode.value,
+                    strategy_version,
+                    data_quality_version,
+                    iso_utc(since),
+                ),
+            ).fetchall()]
+        finally:
+            conn.close()
+
+    def record_fill_markout(
+        self,
+        fill_id: str,
+        *,
+        horizon_seconds: int,
+        observed_at: datetime,
+        reference_mid: float | None,
+        feed_complete: bool,
+        censored_reason: str = "",
+        projector_version: str = "actual-fill-markout-v1",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str:
+        if horizon_seconds not in {1, 10, 60, 300}:
+            raise ValueError("unsupported maker markout horizon")
+        if reference_mid is not None and (
+            not math.isfinite(float(reference_mid)) or not 0 <= float(reference_mid) <= 1
+        ):
+            raise ValueError("maker markout reference mid is invalid")
+        if feed_complete and reference_mid is None:
+            raise ValueError("complete maker markout requires a reference mid")
+        with self.db.transaction() as conn:
+            fill = conn.execute(
+                "SELECT * FROM maker_fill WHERE fill_id=?",
+                (fill_id,),
+            ).fetchone()
+            if fill is None:
+                raise KeyError(fill_id)
+            signed = None
+            if feed_complete:
+                sign = 1.0 if str(fill["side"]) == "BUY" else -1.0
+                signed = sign * (float(reference_mid) - float(fill["price"]))
+            markout_id = stable_id("maker_fill_markout", {
+                "fill_id": fill_id,
+                "horizon_seconds": horizon_seconds,
+                "projector_version": projector_version,
+            })
+            conn.execute(
+                """INSERT OR IGNORE INTO maker_fill_markout(
+                       markout_id,fill_id,token_id,side,horizon_seconds,fill_price,
+                       reference_mid,signed_markout,observed_at,feed_complete,censored_reason,
+                       mode,strategy_version,data_quality_version,projector_version,metadata_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    markout_id,
+                    fill_id,
+                    str(fill["token_id"]),
+                    str(fill["side"]),
+                    horizon_seconds,
+                    float(fill["price"]),
+                    reference_mid,
+                    signed,
+                    iso_utc(observed_at),
+                    int(bool(feed_complete)),
+                    str(censored_reason or ""),
+                    str(fill["mode"]),
+                    str(fill["strategy_version"]),
+                    str(fill["data_quality_version"]),
+                    projector_version,
+                    stable_json(dict(metadata or {})),
+                ),
+            )
+            return markout_id
+
+    def recent_fill_markouts(
+        self,
+        mode: ExecutionMode,
+        *,
+        strategy_version: str,
+        data_quality_version: str,
+        since: datetime,
+    ) -> list[dict[str, Any]]:
+        conn = self.db.connect_read_only()
+        try:
+            return [dict(row) for row in conn.execute(
+                """SELECT * FROM maker_fill_markout
+                     WHERE mode=? AND strategy_version=? AND data_quality_version=?
+                       AND observed_at>=?
+                     ORDER BY observed_at,markout_id""",
+                (
+                    mode.value,
+                    strategy_version,
+                    data_quality_version,
+                    iso_utc(since),
+                ),
+            ).fetchall()]
+        finally:
+            conn.close()
+
+    def record_reward_receipt(
+        self,
+        *,
+        external_reward_id: str,
+        market_id: str,
+        event_id: str,
+        reward_period: str,
+        amount_usdc: float,
+        received_at: datetime,
+        source: str,
+        strategy_version: str,
+        data_quality_version: str,
+        account_snapshot_id: str = "",
+        tx_hash: str = "",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> str:
+        if not external_reward_id or not market_id or not reward_period or not source:
+            raise ValueError("maker reward receipt identity is incomplete")
+        if not math.isfinite(float(amount_usdc)) or amount_usdc <= 0:
+            raise ValueError("maker reward amount must be positive")
+        receipt_id = stable_id("maker_reward_receipt", {
+            "external_reward_id": external_reward_id,
+            "market_id": market_id,
+            "reward_period": reward_period,
+        })
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO maker_reward_receipt(
+                       receipt_id,external_reward_id,mode,market_id,event_id,reward_period,
+                       amount_usdc,received_at,source,account_snapshot_id,tx_hash,
+                       strategy_version,data_quality_version,metadata_json
+                   ) VALUES(?,?,'live',?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    receipt_id,
+                    external_reward_id,
+                    market_id,
+                    event_id,
+                    reward_period,
+                    float(amount_usdc),
+                    iso_utc(received_at),
+                    source,
+                    account_snapshot_id,
+                    tx_hash,
+                    strategy_version,
+                    data_quality_version,
+                    stable_json(dict(metadata or {})),
+                ),
+            )
+        return receipt_id
+
     def _record_fill_in_transaction(
         self,
         conn,
@@ -369,9 +532,24 @@ class MakerStore:
             for row in rows
         ]
 
-    def open_inventory_tokens(self, mode: ExecutionMode) -> list[str]:
+    def open_inventory_tokens(
+        self,
+        mode: ExecutionMode,
+        *,
+        strategy_version: str | None = None,
+        data_quality_version: str | None = None,
+    ) -> list[str]:
         conn = self.db.connect_read_only()
         try:
+            if strategy_version is not None and data_quality_version is not None:
+                rows = conn.execute(
+                    """SELECT token_id FROM maker_inventory_versioned
+                         WHERE mode=? AND strategy_version=? AND data_quality_version=?
+                           AND ABS(shares)>1e-9
+                         ORDER BY token_id""",
+                    (mode.value, strategy_version, data_quality_version),
+                ).fetchall()
+                return [str(row["token_id"]) for row in rows]
             rows = conn.execute(
                 """SELECT legacy.token_id FROM maker_inventory legacy
                      WHERE legacy.mode=? AND ABS(legacy.shares)>1e-9

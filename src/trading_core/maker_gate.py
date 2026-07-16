@@ -26,7 +26,7 @@ class MakerLiveGate:
         self,
         db: TradingCoreDB,
         strategy_version: str,
-        data_quality_version: str = "maker-feed-v3",
+        data_quality_version: str = "maker-feed-v4",
         environment: Mapping[str, str] | None = None,
         max_arm_ttl_seconds: int = 3600,
     ):
@@ -59,7 +59,7 @@ class MakerLiveGate:
                      ORDER BY created_at DESC LIMIT 1""",
                 (
                     self.strategy_version,
-                    f"maker-forward-fill-v2:{self.data_quality_version}",
+                    f"maker-forward-event-v4:{self.data_quality_version}",
                     iso_utc(now),
                 ),
             ).fetchone()

@@ -70,8 +70,15 @@ class CoreConfig:
     maker_exploration_fraction: float = 0.25
     maker_min_market_liquidity_usdc: float = 10000.0
     maker_min_time_to_resolution_seconds: int = 86400
-    maker_strategy_version: str = "maker-as-v3"
-    maker_data_quality_version: str = "maker-feed-v3"
+    maker_phase_reduce_only_seconds: int = 86400
+    maker_phase_exit_only_seconds: int = 3600
+    maker_max_condition_loss_usdc: float = 10.0
+    maker_shadow_bootstrap_condition_loss_usdc: float = 5.0
+    maker_max_portfolio_worst_loss_usdc: float = 40.0
+    maker_min_complete_set_edge: float = 0.01
+    maker_min_closed_events: int = 50
+    maker_strategy_version: str = "maker-condition-v4"
+    maker_data_quality_version: str = "maker-feed-v4"
     maker_market_catalog_path: str = "data/runtime/active-markets.json"
     maker_book_stale_seconds: int = 90
     maker_event_poll_seconds: float = 1.0
@@ -99,7 +106,7 @@ class CoreConfig:
 
         selection = MarketSelectionPolicy()
         return {
-            "profile_schema": 7,
+            "profile_schema": 8,
             "strategy_version": self.maker_strategy_version,
             "data_quality_base": self.maker_data_quality_version,
             "require_ws": self.maker_require_ws,
@@ -109,11 +116,11 @@ class CoreConfig:
             "ws_mid_sample_period_seconds": 1,
             "ws_bootstrap": "materialized-current-book-plus-bounded-trade-mid-history-v2",
             "ws_book_freshness": "continuous-transport-current-epoch-snapshot-v1",
-            "market_selection": "maker-market-economics-v1",
+            "market_selection": "maker-market-economics-v2-actual-fill-markout",
             "candidate_selection": "reward-volume-liquidity-plus-bounded-rotation-v1",
             "candidate_exploration_fraction": self.maker_exploration_fraction,
             "candidate_rotation_bucket_hours": 6,
-            "quote_placement": "inventory-aware-visible-touch-v1",
+            "quote_placement": "condition-joint-plan-visible-touch-v1",
             "market_selection_policy": {
                 "minimum_score": selection.minimum_score,
                 "arrival_reference_per_minute": selection.arrival_reference_per_minute,
@@ -128,15 +135,25 @@ class CoreConfig:
                 "weights": dict(selection.weights),
             },
             "executability": "shadow-live-executability-v1",
-            "markout_model": "side-specific-second-observations-recent15m-v4",
+            "markout_model": "actual-fill-price-1s-10s-60s-300s-v1",
             "forward_evidence_policy": "arrival-positive-only-1s-optional-evidence90-v1",
             "quote_profitability_gate": "shadow-research-live-positive-ev-lcb-v1",
-            "market_lifecycle": "canonical-resolution-payout-revision-v2",
+            "market_lifecycle": "structured-safe-cutoff-phase-v1",
+            "phase_reduce_only_seconds": self.maker_phase_reduce_only_seconds,
+            "phase_exit_only_seconds": self.maker_phase_exit_only_seconds,
+            "condition_planner": "binary-condition-terminal-scenarios-v1",
+            "max_condition_loss_usdc": self.maker_max_condition_loss_usdc,
+            "shadow_bootstrap": "non-markout-evidence-complete-condition-risk-bounded-v1",
+            "shadow_bootstrap_condition_loss_usdc": self.maker_shadow_bootstrap_condition_loss_usdc,
+            "max_portfolio_worst_loss_usdc": self.maker_max_portfolio_worst_loss_usdc,
+            "min_complete_set_edge": self.maker_min_complete_set_edge,
             "inventory_accounting": "maker-versioned-fill-plus-terminal-settlement-v2",
             "settlement_model": "idempotent-payout-vector-v1",
-            "valuation_policy": "fail-closed-active-mid-or-confirmed-terminal-payout-v2",
+            "valuation_policy": "executable-bid-or-confirmed-terminal-payout-v3",
             "rest_reconcile": "background-progressive-coverage-backoff-6x12s-v3",
-            "admission_policy": "continuous-complete-exposure-v1",
+            "admission_policy": "event-episode-block-bootstrap-v2",
+            "min_closed_events": self.maker_min_closed_events,
+            "incentive_truth": "confirmed-receipt-only-v1",
             "evidence_gap_policy": "per-order-censor-ratio-gated-v1",
             "max_censored_ratio": self.max_censored_ratio,
             "post_only": True,
@@ -208,8 +225,17 @@ class CoreConfig:
             maker_exploration_fraction=_float("POLYMARKET_CORE_MAKER_EXPLORATION_FRACTION", 0.25),
             maker_min_market_liquidity_usdc=_float("POLYMARKET_CORE_MAKER_MIN_LIQUIDITY", 10000.0),
             maker_min_time_to_resolution_seconds=_int("POLYMARKET_CORE_MAKER_MIN_TTR_SECONDS", 86400),
-            maker_strategy_version=os.getenv("POLYMARKET_CORE_MAKER_STRATEGY_VERSION", "maker-as-v3"),
-            maker_data_quality_version=os.getenv("POLYMARKET_CORE_MAKER_DATA_QUALITY_VERSION", "maker-feed-v3"),
+            maker_phase_reduce_only_seconds=_int("POLYMARKET_CORE_MAKER_REDUCE_ONLY_SECONDS", 86400),
+            maker_phase_exit_only_seconds=_int("POLYMARKET_CORE_MAKER_EXIT_ONLY_SECONDS", 3600),
+            maker_max_condition_loss_usdc=_float("POLYMARKET_CORE_MAKER_MAX_CONDITION_LOSS_USDC", 10.0),
+            maker_shadow_bootstrap_condition_loss_usdc=_float(
+                "POLYMARKET_CORE_MAKER_SHADOW_BOOTSTRAP_CONDITION_LOSS_USDC", 5.0,
+            ),
+            maker_max_portfolio_worst_loss_usdc=_float("POLYMARKET_CORE_MAKER_MAX_PORTFOLIO_WORST_LOSS_USDC", 40.0),
+            maker_min_complete_set_edge=_float("POLYMARKET_CORE_MAKER_MIN_COMPLETE_SET_EDGE", 0.01),
+            maker_min_closed_events=_int("POLYMARKET_CORE_MAKER_MIN_CLOSED_EVENTS", 50),
+            maker_strategy_version=os.getenv("POLYMARKET_CORE_MAKER_STRATEGY_VERSION", "maker-condition-v4"),
+            maker_data_quality_version=os.getenv("POLYMARKET_CORE_MAKER_DATA_QUALITY_VERSION", "maker-feed-v4"),
             maker_market_catalog_path=os.getenv(
                 "POLYMARKET_CORE_MARKET_CATALOG", "data/runtime/active-markets.json"
             ),
@@ -254,6 +280,24 @@ class CoreConfig:
             raise ContractError("maker spread bounds are invalid")
         if self.maker_requote_interval_seconds <= 0 or self.maker_book_stale_seconds <= 0:
             raise ContractError("maker timing must be positive")
+        if (
+            self.maker_phase_exit_only_seconds <= 0
+            or self.maker_phase_reduce_only_seconds < self.maker_phase_exit_only_seconds
+        ):
+            raise ContractError("maker phase windows are invalid")
+        if self.maker_max_condition_loss_usdc <= 0:
+            raise ContractError("maker condition loss limit must be positive")
+        if not (
+            0 < self.maker_shadow_bootstrap_condition_loss_usdc
+            <= self.maker_max_condition_loss_usdc
+        ):
+            raise ContractError("maker Shadow bootstrap loss limit is invalid")
+        if self.maker_max_portfolio_worst_loss_usdc < self.maker_max_condition_loss_usdc:
+            raise ContractError("maker portfolio loss limit must cover one condition")
+        if not 0 <= self.maker_min_complete_set_edge < 1:
+            raise ContractError("maker complete-set edge must be within [0,1)")
+        if self.maker_min_closed_events <= 1:
+            raise ContractError("maker closed-event admission sample must exceed one")
         if self.maker_min_markets <= 0 or self.maker_max_markets < self.maker_min_markets:
             raise ContractError("maker market counts are invalid")
         if self.maker_candidate_markets < self.maker_max_markets:

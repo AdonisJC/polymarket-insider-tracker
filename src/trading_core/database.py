@@ -743,6 +743,63 @@ MIGRATIONS: tuple[str, ...] = (
     BEFORE DELETE ON account_maintenance_event
     BEGIN SELECT RAISE(ABORT, 'account maintenance events are immutable'); END;
     """,
+    """
+    CREATE TABLE IF NOT EXISTS maker_fill_markout (
+        markout_id TEXT PRIMARY KEY,
+        fill_id TEXT NOT NULL REFERENCES maker_fill(fill_id),
+        token_id TEXT NOT NULL,
+        side TEXT NOT NULL CHECK(side IN ('BUY','SELL')),
+        horizon_seconds INTEGER NOT NULL CHECK(horizon_seconds IN (1,10,60,300)),
+        fill_price REAL NOT NULL CHECK(fill_price >= 0 AND fill_price <= 1),
+        reference_mid REAL CHECK(reference_mid >= 0 AND reference_mid <= 1),
+        signed_markout REAL,
+        observed_at TEXT NOT NULL,
+        feed_complete INTEGER NOT NULL CHECK(feed_complete IN (0,1)),
+        censored_reason TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+        strategy_version TEXT NOT NULL,
+        data_quality_version TEXT NOT NULL,
+        projector_version TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        UNIQUE(fill_id,horizon_seconds,projector_version)
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_fill_markout_evidence
+        ON maker_fill_markout(
+            mode,strategy_version,data_quality_version,token_id,horizon_seconds,observed_at
+        );
+    CREATE TABLE IF NOT EXISTS maker_reward_receipt (
+        receipt_id TEXT PRIMARY KEY,
+        external_reward_id TEXT NOT NULL UNIQUE,
+        mode TEXT NOT NULL CHECK(mode='live'),
+        market_id TEXT NOT NULL,
+        event_id TEXT NOT NULL DEFAULT '',
+        reward_period TEXT NOT NULL,
+        amount_usdc REAL NOT NULL CHECK(amount_usdc > 0),
+        received_at TEXT NOT NULL,
+        source TEXT NOT NULL,
+        account_snapshot_id TEXT NOT NULL DEFAULT '',
+        tx_hash TEXT NOT NULL DEFAULT '',
+        strategy_version TEXT NOT NULL,
+        data_quality_version TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_reward_receipt_evidence
+        ON maker_reward_receipt(
+            strategy_version,data_quality_version,reward_period,market_id
+        );
+    CREATE TRIGGER IF NOT EXISTS trg_maker_fill_markout_no_update
+    BEFORE UPDATE ON maker_fill_markout
+    BEGIN SELECT RAISE(ABORT, 'maker fill markouts are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_fill_markout_no_delete
+    BEFORE DELETE ON maker_fill_markout
+    BEGIN SELECT RAISE(ABORT, 'maker fill markouts are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_reward_receipt_no_update
+    BEFORE UPDATE ON maker_reward_receipt
+    BEGIN SELECT RAISE(ABORT, 'maker reward receipts are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_reward_receipt_no_delete
+    BEFORE DELETE ON maker_reward_receipt
+    BEGIN SELECT RAISE(ABORT, 'maker reward receipts are immutable'); END;
+    """,
 )
 
 
