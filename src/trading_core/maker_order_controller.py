@@ -162,6 +162,15 @@ class OrderControllerInput:
             if self.intent is None:
                 raise ValueError("replacement value inputs require an active intent")
             candidate = self.replacement_value_inputs
+            if not math.isclose(
+                candidate.price,
+                float(self.intent.placement_price),
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            ):
+                raise ValueError(
+                    "replacement valuation price must equal QuoteIntent placement_price"
+                )
             if not self.intent.price_range.contains(candidate.price):
                 raise ValueError("replacement valuation price is outside the QuoteIntent")
             if not (
@@ -249,8 +258,21 @@ def control_maker_order(state: OrderControllerInput) -> OrderControllerResult:
             and order.watermark_identity == intent.watermark_identity
         )
     )
-    risk_permitted = (
-        state.condition_risk_permitted and state.portfolio_risk_permitted
+    incumbent_notional_permitted = bool(
+        order is None
+        or intent is None
+        or order.side != "BUY"
+        or (
+            intent.maximum_notional_usdc is not None
+            and order.price * order.remaining_size
+            <= intent.maximum_notional_usdc + 1e-9
+        )
+    )
+    risk_permitted = bool(
+        state.condition_risk_permitted
+        and state.portfolio_risk_permitted
+        and (intent is None or intent.risk_permitted)
+        and incumbent_notional_permitted
     )
 
     keep_estimate = (

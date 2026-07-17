@@ -65,26 +65,86 @@ class MakerStore:
         if side not in {"BUY", "SELL"} or not 0 < price < 1 or size <= 0:
             raise ValueError("invalid maker order economics")
         now = now or utc_now()
-        order_id = stable_id("maker_order", {"client_order_id": client_order_id})
         with self.db.transaction() as conn:
-            existing = conn.execute(
-                "SELECT order_id FROM maker_order WHERE client_order_id=?", (client_order_id,)
-            ).fetchone()
-            if existing:
-                return str(existing["order_id"])
-            conn.execute(
-                """INSERT INTO maker_order(
-                       order_id,client_order_id,mode,strategy_version,data_quality_version,market_id,token_id,
-                       complement_token_id,side,price,size,queue_ahead,status,created_at,
-                       updated_at,metadata_json
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    order_id, client_order_id, mode.value, strategy_version, data_quality_version, market_id,
-                    token_id, complement_token_id, side, price, size, max(0.0, queue_ahead),
-                    "PENDING", iso_utc(now), iso_utc(now), stable_json(dict(metadata or {})),
-                ),
+            return self._create_order_in_transaction(
+                conn,
+                client_order_id=client_order_id,
+                mode=mode,
+                strategy_version=strategy_version,
+                data_quality_version=data_quality_version,
+                market_id=market_id,
+                token_id=token_id,
+                complement_token_id=complement_token_id,
+                side=side,
+                price=price,
+                size=size,
+                queue_ahead=queue_ahead,
+                metadata=metadata,
+                now=now,
             )
-            self._event(conn, order_id, None, "PENDING", now, "order created", {})
+
+    @staticmethod
+    def _create_order_in_transaction(
+        conn,
+        *,
+        client_order_id: str,
+        mode: ExecutionMode,
+        strategy_version: str,
+        data_quality_version: str,
+        market_id: str,
+        token_id: str,
+        complement_token_id: str,
+        side: str,
+        price: float,
+        size: float,
+        queue_ahead: float,
+        metadata: Mapping[str, Any] | None,
+        now: datetime,
+    ) -> str:
+        """Prepare one idempotent order inside the caller's transaction."""
+
+        side = side.upper()
+        if (
+            mode not in {ExecutionMode.SHADOW, ExecutionMode.LIVE}
+            or side not in {"BUY", "SELL"}
+            or not 0 < price < 1
+            or size <= 0
+        ):
+            raise ValueError("invalid maker order economics")
+        order_id = stable_id("maker_order", {"client_order_id": client_order_id})
+        metadata_json = stable_json(dict(metadata or {}))
+        existing = conn.execute(
+            "SELECT * FROM maker_order WHERE client_order_id=?", (client_order_id,),
+        ).fetchone()
+        immutable = (
+            order_id, client_order_id, mode.value, strategy_version,
+            data_quality_version, market_id, token_id, complement_token_id,
+            side, price, size, max(0.0, queue_ahead), metadata_json,
+        )
+        if existing is not None:
+            current = tuple(existing[field] for field in (
+                "order_id", "client_order_id", "mode", "strategy_version",
+                "data_quality_version", "market_id", "token_id",
+                "complement_token_id", "side", "price", "size", "queue_ahead",
+                "metadata_json",
+            ))
+            if current != immutable:
+                raise ValueError("maker client order id was reused with different content")
+            return str(existing["order_id"])
+        conn.execute(
+            """INSERT INTO maker_order(
+                   order_id,client_order_id,mode,strategy_version,data_quality_version,
+                   market_id,token_id,complement_token_id,side,price,size,queue_ahead,
+                   status,created_at,updated_at,metadata_json
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                order_id, client_order_id, mode.value, strategy_version,
+                data_quality_version, market_id, token_id, complement_token_id,
+                side, price, size, max(0.0, queue_ahead), "PENDING",
+                iso_utc(now), iso_utc(now), metadata_json,
+            ),
+        )
+        MakerStore._event(conn, order_id, None, "PENDING", now, "order created", {})
         return order_id
 
     def transition(

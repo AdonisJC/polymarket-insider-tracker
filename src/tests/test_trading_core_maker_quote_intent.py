@@ -157,10 +157,31 @@ class QuoteIntentTests(unittest.TestCase):
         )
         self.assertEqual(interior.placement_price, 0.48)
         self.assertEqual(interior.revision_payload()["placement_price"], "0.48")
+        self.assertAlmostEqual(interior.maximum_notional_usdc, 4.8)
+        self.assertEqual(
+            interior.revision_payload()["maximum_notional_usdc"], "4.8",
+        )
         with self.assertRaises(ValueError):
             make_intent(
                 price_range=PriceTickRange(0.46, 0.49, 0.01),
                 placement_price=0.485,
+            )
+
+    def test_buy_notional_authority_covers_fresh_order_and_sell_cannot_add_it(self) -> None:
+        authorized = make_intent(
+            placement_price=0.47,
+            maximum_notional_usdc=5.0,
+        )
+        self.assertEqual(authorized.maximum_notional_usdc, 5.0)
+        with self.assertRaises(ValueError):
+            make_intent(placement_price=0.47, maximum_notional_usdc=4.69)
+        with self.assertRaises(ValueError):
+            make_intent(
+                side="SELL",
+                purpose=QuotePurpose.EXIT,
+                market_phase=MarketPhase.EXIT_ONLY,
+                expected_net_ev_lcb_usdc=-0.01,
+                maximum_notional_usdc=5.0,
             )
 
     def test_rejects_unsafe_entry_or_invalid_sizes(self) -> None:

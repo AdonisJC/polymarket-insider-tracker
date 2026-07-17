@@ -156,6 +156,23 @@ class MarketLifecycleStore:
             for row in rows
         }
 
+    def condition_tokens(self) -> dict[str, tuple[str, ...]]:
+        """Return durable condition identities, including inactive markets."""
+
+        conn = self.db.connect_read_only()
+        try:
+            rows = conn.execute(
+                """SELECT market_id,token_id,outcome_index
+                     FROM market_registry_token
+                     ORDER BY market_id,outcome_index,token_id"""
+            ).fetchall()
+        finally:
+            conn.close()
+        grouped: dict[str, list[str]] = {}
+        for row in rows:
+            grouped.setdefault(str(row["market_id"]), []).append(str(row["token_id"]))
+        return {market_id: tuple(tokens) for market_id, tokens in grouped.items()}
+
     def blocking_issue_count(self, token_ids: Sequence[str]) -> int:
         unique = sorted({str(token) for token in token_ids if token})
         if not unique:

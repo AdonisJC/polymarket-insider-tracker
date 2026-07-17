@@ -27,6 +27,7 @@ class ConditionTokenState:
     sell_allowed: bool
     expected_net_ev_lcb_usdc: float | None = None
     economics_score: float = 0.0
+    buy_notional_budget_usdc: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,13 @@ class ConditionOrderIntent:
     price: float
     size: float
     purpose: str
+    maximum_notional_usdc: float | None = None
+
+    @property
+    def risk_size(self) -> float:
+        if self.side != "BUY" or self.maximum_notional_usdc is None:
+            return self.size
+        return max(self.size, self.maximum_notional_usdc / self.price)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,10 +125,22 @@ class ConditionPlanner:
                 # sizing is normally expressed in dollars, so blindly using
                 # both sizes would leave a directional residual.
                 pair_size = min(state.bid_size for state in candidates)
+                # Target shares remain exchange-rounded.  The hard keep budget
+                # is the largest common-share pair explicitly covered by both
+                # lane budgets, and risk_after evaluates that budget rather
+                # than silently granting a global ticket to either leg.
+                pair_risk_size = max(
+                    pair_size,
+                    min(
+                        self._buy_notional_budget(state) / state.bid_price
+                        for state in candidates
+                    ),
+                )
                 pair = [
                     ConditionOrderIntent(
                         state.token_id, state.complement_token_id, "BUY",
                         state.bid_price, pair_size, "complete_set_pair",
+                        state.bid_price * pair_risk_size,
                     )
                     for state in candidates
                 ]
@@ -138,8 +158,15 @@ class ConditionPlanner:
                     )
                 if (
                     phase_allows_pair
-                    and paired_risk.worst_case_loss_usdc
-                    <= self.max_condition_loss_usdc + _RISK_TOLERANCE_USDC
+                    and (
+                        paired_risk.worst_case_loss_usdc
+                        <= self.max_condition_loss_usdc + _RISK_TOLERANCE_USDC
+                        or (
+                            phase.phase is MarketPhase.REDUCE_ONLY
+                            and paired_risk.worst_case_loss_usdc
+                            <= before.worst_case_loss_usdc + _RISK_TOLERANCE_USDC
+                        )
+                    )
                 ):
                     accepted_buys.extend(pair)
                 elif phase_allows_pair:
@@ -176,8 +203,15 @@ class ConditionPlanner:
                     allowed = False
                 if (
                     allowed
-                    and after.worst_case_loss_usdc
-                    <= self.max_condition_loss_usdc + _RISK_TOLERANCE_USDC
+                    and (
+                        after.worst_case_loss_usdc
+                        <= self.max_condition_loss_usdc + _RISK_TOLERANCE_USDC
+                        or (
+                            phase.phase is MarketPhase.REDUCE_ONLY
+                            and after.worst_case_loss_usdc
+                            <= before.worst_case_loss_usdc + _RISK_TOLERANCE_USDC
+                        )
+                    )
                 ):
                     accepted_buys.append(proposal)
                 elif allowed:
@@ -203,7 +237,18 @@ class ConditionPlanner:
         return ConditionOrderIntent(
             state.token_id, state.complement_token_id, "BUY",
             state.bid_price, state.bid_size, purpose,
+            ConditionPlanner._buy_notional_budget(state),
         )
+
+    @staticmethod
+    def _buy_notional_budget(state: ConditionTokenState) -> float:
+        exact = max(0.0, float(state.bid_price) * float(state.bid_size))
+        if state.buy_notional_budget_usdc is None:
+            return exact
+        budget = float(state.buy_notional_budget_usdc)
+        if not math.isfinite(budget) or budget < 0:
+            raise ValueError("BUY notional budget must be finite and non-negative")
+        return max(exact, budget)
 
     @staticmethod
     def risk(
@@ -246,8 +291,9 @@ class ConditionPlanner:
             if intent.side != "BUY" or intent.token_id not in index:
                 continue
             position = index[intent.token_id]
-            shares[position] += float(intent.size)
-            total_cost += float(intent.price) * float(intent.size)
+            risk_size = float(intent.risk_size)
+            shares[position] += risk_size
+            total_cost += float(intent.price) * risk_size
         loss_first = max(0.0, total_cost - shares[0])
         loss_second = max(0.0, total_cost - shares[1])
         return ConditionRiskSnapshot(

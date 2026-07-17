@@ -49,6 +49,7 @@ def state(
     ask_size: float = 0,
     buy: bool = True,
     sell: bool = False,
+    buy_budget: float | None = None,
 ) -> ConditionTokenState:
     return ConditionTokenState(
         token_id=token, complement_token_id=complement,
@@ -56,6 +57,7 @@ def state(
         bid_price=bid, bid_size=bid_size, ask_price=ask, ask_size=ask_size,
         buy_allowed=buy, sell_allowed=sell,
         expected_net_ev_lcb_usdc=.10, economics_score=80,
+        buy_notional_budget_usdc=buy_budget,
     )
 
 
@@ -122,6 +124,22 @@ class TestConditionPlanner(unittest.TestCase):
         # Only the more expensive leg filling is the binding scenario.
         self.assertAlmostEqual(plan.risk_after.worst_case_loss_usdc, 4.4)
         self.assertLessEqual(plan.risk_after.worst_case_loss_usdc, 10)
+
+    def test_pair_keep_budget_is_explicit_and_included_in_terminal_risk(self):
+        plan = self.planner.plan(
+            market_id="market", event_id="event", phase=phase(MarketPhase.NORMAL),
+            token_states=(
+                state("yes", "no", bid=.40, bid_size=9.09, ask=.42, buy_budget=5.0),
+                state("no", "yes", bid=.55, bid_size=9.09, ask=.57, buy_budget=5.0),
+            ),
+        )
+        buys = [intent for intent in plan.intents if intent.side == "BUY"]
+        self.assertEqual([intent.size for intent in buys], [9.09, 9.09])
+        self.assertAlmostEqual(buys[0].maximum_notional_usdc, .40 * (5.0 / .55))
+        self.assertAlmostEqual(buys[1].maximum_notional_usdc, 5.0)
+        # The binding one-leg fill is evaluated at the authorized budget,
+        # not only at the exchange-rounded fresh target.
+        self.assertAlmostEqual(plan.risk_after.worst_case_loss_usdc, 5.0)
 
     def test_reduce_only_accepts_only_strict_terminal_risk_reduction(self):
         plan = self.planner.plan(

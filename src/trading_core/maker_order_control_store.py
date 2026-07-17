@@ -8,6 +8,7 @@ second accounting authority.
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from enum import Enum
 import json
 from typing import Any, Mapping
@@ -21,6 +22,7 @@ from .maker_order_lifecycle import (
     decide_order_lifecycle,
 )
 from .maker_quote_intent import PriceTickRange, QuoteIntent, QuotePurpose
+from .maker_store import MakerStore
 
 
 class ImmutableControlConflict(RuntimeError):
@@ -126,6 +128,7 @@ class MakerOrderControlStore:
         payload_json = stable_json({
             **metadata_payload,
             "placement_price": intent.placement_price,
+            "maximum_notional_usdc": intent.maximum_notional_usdc,
         })
         values = (
             intent.revision_id,
@@ -308,6 +311,13 @@ class MakerOrderControlStore:
             payload = json.loads(str(row["payload_json"] or "{}"))
         except (TypeError, json.JSONDecodeError):
             payload = {}
+        # Pre-v5.1.2 rows did not persist the explicit placement/risk contract.
+        # They are immutable audit evidence, not executable incumbent mandates.
+        if (
+            "placement_price" not in payload
+            or "maximum_notional_usdc" not in payload
+        ):
+            return None
         return QuoteIntent(
             market_id=str(row["market_id"]),
             event_id=str(row["event_id"]),
@@ -337,7 +347,205 @@ class MakerOrderControlStore:
                 if payload.get("placement_price") is not None
                 else None
             ),
+            maximum_notional_usdc=(
+                float(payload["maximum_notional_usdc"])
+                if payload.get("maximum_notional_usdc") is not None
+                else None
+            ),
         )
+
+    def prepare_submit(
+        self,
+        *,
+        decision_id: str,
+        mode: ExecutionMode | str,
+        intent: QuoteIntent,
+        size: float,
+        queue_ahead: float,
+        arm_id: str = "",
+        diagnostics: Mapping[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Atomically prepare one order and one SUBMIT for one ADD decision."""
+
+        decision_ref = _required_text(decision_id, "decision_id")
+        normalized_mode = _maker_mode(mode)
+        if not isinstance(intent, QuoteIntent):
+            raise ValueError("intent must be a QuoteIntent")
+        timestamp = now or utc_now()
+        if not intent.issued_at <= timestamp < intent.valid_until:
+            raise ValueError("QuoteIntent is not active at SUBMIT preparation")
+        if not intent.risk_permitted:
+            raise ValueError("QuoteIntent risk permission is absent")
+        price = float(intent.placement_price)
+        submitted_size = float(size)
+        client_order_id = stable_id("maker_client", {
+            "decision_id": decision_ref,
+            "intent_revision_id": intent.revision_id,
+        })
+        order_id = stable_id("maker_order", {"client_order_id": client_order_id})
+        idempotency_key = f"{decision_ref}:submit"
+        command_id = stable_id(
+            "maker_execution_command", {"idempotency_key": idempotency_key},
+        )
+        canonical_identity = {
+            "quote_intent_id": intent.intent_id,
+            "quote_intent_revision_id": intent.revision_id,
+            "quote_intent_purpose": intent.purpose.value,
+            "quote_intent_price_range": dict(intent.price_range.identity_payload()),
+            "quote_intent_watermark": intent.watermark_identity,
+        }
+        supplied_diagnostics = dict(diagnostics or {})
+        for key, expected in canonical_identity.items():
+            if key in supplied_diagnostics and supplied_diagnostics[key] != expected:
+                raise ValueError(f"quote diagnostics {key} conflicts with immutable intent")
+        quote_diagnostics = {**supplied_diagnostics, **canonical_identity}
+        order_metadata = {
+            "post_only": True,
+            "arm_id": str(arm_id or ""),
+            "evidence_version": intent.evidence_version,
+            "event_id": intent.event_id,
+            **canonical_identity,
+            "quote_diagnostics": quote_diagnostics,
+        }
+        command_payload = {
+            "market_id": intent.market_id,
+            "token_id": intent.token_id,
+            "side": intent.side,
+            "price": price,
+            "size": submitted_size,
+            "client_order_id": client_order_id,
+            "intent_id": intent.intent_id,
+            "intent_revision_id": intent.revision_id,
+            "intent_purpose": intent.purpose.value,
+            "intent_price_range": dict(intent.price_range.identity_payload()),
+            "intent_watermark": intent.watermark_identity,
+        }
+        command_payload_json = stable_json(command_payload)
+
+        with self.db.transaction() as conn:
+            # BEGIN IMMEDIATE may wait for a writer.  Production freshness is
+            # therefore measured only after the lock is actually held; tests
+            # may inject a deterministic timestamp.
+            locked_at = now or utc_now()
+            if not intent.issued_at <= locked_at < intent.valid_until:
+                raise ValueError("QuoteIntent expired while awaiting the write lock")
+            decision = conn.execute(
+                "SELECT * FROM maker_order_decision WHERE decision_id=?",
+                (decision_ref,),
+            ).fetchone()
+            if decision is None:
+                raise KeyError(decision_ref)
+            if (
+                str(decision["action"]) != "add"
+                or str(decision["order_id"] or "")
+                or str(decision["intent_revision_id"] or "") != intent.revision_id
+                or str(decision["mode"]) != normalized_mode.value
+                or str(decision["strategy_version"]) != intent.strategy_version
+                or str(decision["evidence_version"]) != intent.evidence_version
+            ):
+                raise ValueError("ADD decision does not authorize this QuoteIntent")
+            persisted = conn.execute(
+                "SELECT * FROM maker_quote_intent WHERE revision_id=?",
+                (intent.revision_id,),
+            ).fetchone()
+            if persisted is None:
+                raise KeyError(intent.revision_id)
+            if tuple(persisted[field] for field in (
+                "intent_id", "mode", "strategy_version", "evidence_version",
+                "market_id", "event_id", "token_id", "complement_token_id",
+                "side", "purpose", "watermark_identity",
+            )) != (
+                intent.intent_id, normalized_mode.value, intent.strategy_version,
+                intent.evidence_version, intent.market_id, intent.event_id,
+                intent.token_id, intent.complement_token_id, intent.side,
+                intent.purpose.value, intent.watermark_identity,
+            ):
+                raise ImmutableControlConflict("persisted QuoteIntent identity changed")
+            try:
+                persisted_payload = json.loads(str(persisted["payload_json"] or "{}"))
+                persisted_price = Decimal(str(persisted_payload["placement_price"]))
+                persisted_cap = persisted_payload["maximum_notional_usdc"]
+            except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                raise ValueError("QuoteIntent lacks the executable placement contract") from exc
+            if Decimal(str(price)) != persisted_price:
+                raise ValueError("prepared order price differs from persisted placement")
+            minimum_size = Decimal(str(persisted["minimum_remaining_size"]))
+            target_size = Decimal(str(persisted["target_remaining_size"]))
+            maximum_size = Decimal(str(persisted["maximum_remaining_size"]))
+            candidate_size = Decimal(str(submitted_size))
+            if not minimum_size <= candidate_size <= maximum_size:
+                raise ValueError("prepared order size differs from persisted authorization")
+            if intent.side == "BUY":
+                if candidate_size != target_size or persisted_cap is None:
+                    raise ValueError("BUY SUBMIT must use the persisted target and risk cap")
+                if (
+                    persisted_price * candidate_size
+                    > Decimal(str(persisted_cap)) + Decimal("1e-9")
+                ):
+                    raise ValueError("BUY SUBMIT exceeds the persisted notional cap")
+            elif candidate_size > target_size:
+                raise ValueError("SELL SUBMIT cannot exceed the persisted target")
+
+            prior = conn.execute(
+                """SELECT * FROM maker_execution_command
+                     WHERE decision_id=? AND command_type='SUBMIT' LIMIT 1""",
+                (decision_ref,),
+            ).fetchone()
+            if prior is not None:
+                if (
+                    str(prior["command_id"]) == command_id
+                    and str(prior["order_id"] or "") == order_id
+                    and str(prior["idempotency_key"]) == idempotency_key
+                    and str(prior["payload_json"]) == command_payload_json
+                ):
+                    return {
+                        "order_id": order_id,
+                        "command_id": command_id,
+                        "client_order_id": client_order_id,
+                        "price": price,
+                        "size": submitted_size,
+                        "replayed": True,
+                    }
+                raise ImmutableControlConflict(
+                    "an ADD decision can authorize only one SUBMIT command"
+                )
+
+            MakerStore._create_order_in_transaction(
+                conn,
+                client_order_id=client_order_id,
+                mode=normalized_mode,
+                strategy_version=intent.strategy_version,
+                data_quality_version=intent.evidence_version,
+                market_id=intent.market_id,
+                token_id=intent.token_id,
+                complement_token_id=intent.complement_token_id,
+                side=intent.side,
+                price=price,
+                size=submitted_size,
+                queue_ahead=max(0.0, float(queue_ahead)),
+                metadata=order_metadata,
+                now=locked_at,
+            )
+            conn.execute(
+                """INSERT INTO maker_execution_command(
+                       command_id,decision_id,order_id,command_type,idempotency_key,
+                       status,attempt_count,created_at,updated_at,payload_json
+                   ) VALUES(?,?,?,?,?,'PENDING',0,?,?,?)""",
+                (
+                    command_id, decision_ref, order_id,
+                    ExecutionCommandType.SUBMIT.value, idempotency_key,
+                    iso_utc(locked_at), iso_utc(locked_at), command_payload_json,
+                ),
+            )
+        return {
+            "order_id": order_id,
+            "command_id": command_id,
+            "client_order_id": client_order_id,
+            "price": price,
+            "size": submitted_size,
+            "replayed": False,
+        }
 
     def create_command(
         self,
@@ -359,6 +567,10 @@ class MakerOrderControlStore:
             )
         except ValueError as exc:
             raise ValueError("unsupported maker execution command type") from exc
+        if kind is ExecutionCommandType.SUBMIT:
+            raise ValueError(
+                "SUBMIT commands must be prepared atomically with prepare_submit"
+            )
         order_ref = str(order_id or "").strip() or None
         payload_json = stable_json(dict(payload or {}))
         timestamp = iso_utc(now or utc_now())
@@ -374,7 +586,7 @@ class MakerOrderControlStore:
                 raise KeyError(decision_ref)
             decision_order = str(decision_row["order_id"] or "").strip() or None
             allowed_commands = {
-                "add": {ExecutionCommandType.SUBMIT},
+                "add": set(),
                 "cancel": {ExecutionCommandType.CANCEL, ExecutionCommandType.CANCEL_ALL},
                 "cancel_then_replace": {
                     ExecutionCommandType.CANCEL, ExecutionCommandType.CANCEL_ALL,
@@ -391,8 +603,6 @@ class MakerOrderControlStore:
                 decision_order is None or order_ref != decision_order
             ):
                 raise ValueError("CANCEL must target the order in its lifecycle decision")
-            if kind is ExecutionCommandType.SUBMIT and order_ref is None:
-                raise ValueError("SUBMIT must bind a prepared maker order")
             if order_ref is not None:
                 order_row = conn.execute(
                     "SELECT mode,strategy_version,data_quality_version FROM maker_order WHERE order_id=?",

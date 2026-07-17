@@ -30,6 +30,30 @@ placement 的轻微漂移属于软优化，不会自动撤销仍合法、仍 pos
 越过当前 post-only 上/下界、Tick 失效、风险门失败或 continuation UCB 已证实为负时
 才立即撤销。替换仍须满足扣除队列损失后的增量 LCB 并完成连续确认。
 
+BUY Intent 还显式携带本轮 ConditionPlan 实际批准的 `maximum_notional_usdc`，而不是
+全局单笔上限。价格区间只表示哪些 Tick 可以继续工作，不会扩大资金授权：即使
+incumbent 仍位于价格区间，只要其实际剩余数量乘以实际价格超过该 revision 的名义
+敞口上限，控制器也必须硬撤单。新单与替换单的经济性统一在 `placement_price` 上
+估值，不能在区间端点估值后提交另一个价格。
+
+最终提交前会再次验证 Intent 的有效期、策略与证据分区、condition/event/token 身份、
+Tick、数量、名义敞口、双边盘口和 POST_ONLY 边界；Live SELL 按已确认库存缩量后必须
+重新通过同一校验。订单元数据、client identity 和 Outbox 只能从 Intent 派生，并须绑定
+同一 revision 的不可变 `ADD` 决策。每个 ADD 通过一个 SQLite 事务原子准备一个稳定
+client/order 和一个 SUBMIT Outbox；重放只返回原准备结果，不会生成第二个订单。调用方
+diagnostics 仅供观察，发生身份冲突时在任何落库或交易所请求之前拒绝。
+
+BUY 风险预算分成当前 lane 已占用的 reservation 与全局尚可分配的增量容量。续期或替换
+合规 incumbent 时只把 `max(0, 新 cap - incumbent remaining notional)` 计为新增承诺；
+总敞口刚好占满不会触发撤单再重挂，真实缩小总上限时仍按确定性优先级收缩。
+组合终局风险在健康检查和选市之前，从当前策略分区的全部库存及全部 active/ACK_UNKNOWN
+BUY 重建跨 condition 基线，再只计新计划相对各自基线的正风险增量。无法从持久注册表
+恢复完整二元身份时，BUY 授权全局失效并进入撤单流程；基线越限但身份完整时，只允许
+“任意填充子集不恶化、完全成交严格降低终局最坏损失”的恢复型 BUY，普通 ENTRY 仍撤权。
+未决 Outbox 命令对账是周期第一项可变动作；只有它安全收敛后，该硬门才在其余所有周期
+早退、健康检查和选市之前执行，避免把尚未 dispatch 的 PENDING SUBMIT 污染成未知撤单。
+SELL/退出通道始终保持可用。
+
 ## 2. 不变量
 
 - 现有 `maker_order / maker_fill / maker_inventory_versioned / maker_metric_snapshot` 仍是唯一订单、成交、库存和 PnL 账本；v5 不建立第二套财务账。

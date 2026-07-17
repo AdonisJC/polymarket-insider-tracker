@@ -13,7 +13,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from trading_core.book_builder import LiveOrderBookManager, OrderBook, BookLevel
+from trading_core.book_builder import BookHealth, LiveOrderBookManager, OrderBook, BookLevel
 from trading_core.market_maker import MarketMakerStrategy, estimate_sigma
 from trading_core.config import CoreConfig
 from trading_core.contracts import CanonicalEvent, ContractError, ExecutionMode, iso_utc, stable_id, utc_now
@@ -27,7 +27,13 @@ from trading_core.maker_admission import MakerAdmissionService
 from trading_core.maker_order_control_store import MakerOrderControlStore
 from trading_core.maker_market_phase import MarketPhase
 from trading_core.maker_quote_intent import PriceTickRange, QuoteIntent, QuotePurpose
-from trading_core.maker_order_lifecycle import HealthState
+from trading_core.market_lifecycle import MarketLifecycleStore
+from trading_core.maker_order_lifecycle import (
+    HealthState,
+    OrderLifecycleState,
+    QuoteIntentEnvelope,
+    decide_order_lifecycle,
+)
 from trading_core.venues import ShadowVenue
 
 
@@ -214,6 +220,28 @@ class TestSigmaEstimation(unittest.TestCase):
 
 
 class TestMakerDurability(unittest.TestCase):
+    def test_unresolved_command_reconciliation_precedes_mutating_risk_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "maker.sqlite3")
+            db.migrate()
+            worker = MarketMakerWorker(
+                replace(CoreConfig(), core_db_path=str(db.path)),
+                ShadowVenue(),
+                db=db,
+            )
+            with (
+                patch.object(
+                    worker,
+                    "_reconcile_unresolved_execution_commands",
+                    return_value=([{"reason": "test unresolved submit"}], True),
+                ),
+                patch.object(worker, "_apply_global_terminal_risk_guard") as guard,
+            ):
+                result = worker.run_once()
+            guard.assert_not_called()
+            self.assertEqual(result.gate_status, "blocked")
+            self.assertEqual(result.orders_submitted, 0)
+
     def test_strategy_inventory_and_metrics_are_evidence_version_isolated(self):
         with tempfile.TemporaryDirectory() as directory:
             db = TradingCoreDB(Path(directory) / "maker.sqlite3")
@@ -1225,6 +1253,7 @@ class TestMakerDurability(unittest.TestCase):
                 maker_min_markets=1,
                 maker_require_ws=False,
                 maker_min_book_depth_usdc=10, maker_book_stale_seconds=60,
+                maker_order_size_usdc=5.0, maker_max_total_exposure_usdc=10.0,
             )
             worker = MarketMakerWorker(
                 config, ShadowVenue(), db=db, book_manager=manager,
@@ -1238,6 +1267,10 @@ class TestMakerDurability(unittest.TestCase):
             active = MakerStore(db).active_orders()
             self.assertEqual(len(active), 2)
             self.assertEqual({row["side"] for row in active}, {"BUY"})
+            self.assertGreater(
+                sum(worker._order_risk(row) for row in active),
+                9.9,
+            )
             self.assertEqual(
                 {row["strategy_version"] for row in active},
                 {config.maker_strategy_version},
@@ -1269,6 +1302,39 @@ class TestMakerDurability(unittest.TestCase):
                     ).fetchone()[0],
                     2,
                 )
+                bindings = conn.execute(
+                    """SELECT o.price,o.size,o.metadata_json,c.payload_json,
+                              i.intent_id,i.revision_id,i.payload_json AS intent_payload
+                         FROM maker_execution_command c
+                         JOIN maker_order_decision d ON d.decision_id=c.decision_id
+                         JOIN maker_quote_intent i ON i.revision_id=d.intent_revision_id
+                         JOIN maker_order o ON o.order_id=c.order_id
+                        WHERE c.command_type='SUBMIT'"""
+                ).fetchall()
+                self.assertEqual(len(bindings), 2)
+                for binding in bindings:
+                    order_metadata = json.loads(str(binding["metadata_json"]))
+                    command_payload = json.loads(str(binding["payload_json"]))
+                    intent_payload = json.loads(str(binding["intent_payload"]))
+                    self.assertEqual(
+                        order_metadata["quote_intent_id"], binding["intent_id"],
+                    )
+                    self.assertEqual(
+                        order_metadata["quote_intent_revision_id"],
+                        binding["revision_id"],
+                    )
+                    self.assertEqual(
+                        command_payload["intent_revision_id"], binding["revision_id"],
+                    )
+                    self.assertEqual(
+                        float(command_payload["price"]),
+                        float(intent_payload["placement_price"]),
+                    )
+                    self.assertEqual(
+                        float(binding["price"]),
+                        float(intent_payload["placement_price"]),
+                    )
+                    self.assertEqual(float(command_payload["size"]), float(binding["size"]))
                 self.assertEqual(
                     conn.execute(
                         """SELECT COUNT(*) FROM maker_execution_command
@@ -1290,6 +1356,260 @@ class TestMakerDurability(unittest.TestCase):
                 second = worker.run_once()
             self.assertGreaterEqual(second.fills_recorded, 1)
             self.assertGreater(MakerStore(db).inventory(ExecutionMode.SHADOW, "yes").shares, 0)
+
+    def test_incumbent_buys_are_revoked_when_portfolio_baseline_breaches_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "maker.sqlite3")
+            db.migrate()
+            catalog = root / "active-markets.json"
+            catalog.write_text(json.dumps({"markets": [{
+                "market_id": "m1", "token_ids": ["yes", "no"],
+                "liquidity_usdc": 100000,
+                "end_date": (utc_now() + timedelta(days=3)).isoformat(),
+                "reward_pool_usdc": 10,
+            }]}), encoding="utf-8")
+            manager = LiveOrderBookManager()
+            manager.reconcile_from_rest(
+                "yes", [{"price": .45, "size": 1000}], [{"price": .55, "size": 1000}],
+            )
+            manager.reconcile_from_rest(
+                "no", [{"price": .45, "size": 1000}], [{"price": .55, "size": 1000}],
+            )
+            config = replace(
+                CoreConfig(), core_db_path=str(db.path),
+                maker_market_catalog_path=str(catalog), maker_max_markets=1,
+                maker_min_market_liquidity_usdc=1000, maker_min_markets=1,
+                maker_require_ws=False, maker_min_book_depth_usdc=10,
+                maker_book_stale_seconds=60, maker_order_size_usdc=5.0,
+                maker_max_total_exposure_usdc=10.0,
+                maker_max_portfolio_worst_loss_usdc=.01,
+            )
+            worker = MarketMakerWorker(
+                config, ShadowVenue(), db=db, book_manager=manager,
+                catalog_file=catalog, state_file=root / "state.json",
+                rest_reconcile_interval=9999,
+            )
+            worker._last_rest_reconcile = __import__("time").monotonic()
+            store = MakerStore(db)
+            now = utc_now()
+            order_id = store.create_order(
+                client_order_id="incumbent-over-portfolio-limit",
+                mode=config.mode,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.48, size=10.0, queue_ahead=0.0,
+                metadata={
+                    "evidence_version": config.maker_evidence_version,
+                    "quote_intent_watermark": stable_id("maker_quote_watermark", {
+                        "token_id": "yes",
+                        "connection_epoch": "",
+                        "data_quality_version": config.maker_evidence_version,
+                    }),
+                },
+                now=now,
+            )
+            store.transition(
+                order_id, "RESTING", "test incumbent",
+                exchange_order_id="shadow-incumbent", now=now,
+            )
+            self.assertEqual(len(store.active_orders()), 1)
+            suspect_health = {
+                token_id: BookHealth(
+                    token_id=token_id, ready=False, transport_healthy=True,
+                    snapshot_current=False, fresh=True, two_sided=True,
+                    gap_open=True, snapshot_at=iso_utc(now),
+                    last_update_at=iso_utc(now), reason="test suspect feed",
+                )
+                for token_id in ("yes", "no")
+            }
+            with patch.object(
+                worker, "_token_feed_health", return_value=suspect_health,
+            ):
+                closed = worker.run_once()
+            self.assertEqual(closed.orders_submitted, 0)
+            self.assertEqual(
+                closed.orders_canceled,
+                1,
+                (closed, store.active_orders()),
+            )
+            self.assertEqual(closed.resting_count, 0)
+            self.assertEqual(store.active_orders(), [])
+
+    def test_unselected_inventory_is_in_global_portfolio_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "maker.sqlite3")
+            db.migrate()
+            catalog = root / "active-markets.json"
+            catalog.write_text(json.dumps({"markets": [{
+                "market_id": "m1", "token_ids": ["yes-1", "no-1"],
+                "liquidity_usdc": 100000,
+                "end_date": (utc_now() + timedelta(days=3)).isoformat(),
+                "reward_pool_usdc": 10,
+            }]}), encoding="utf-8")
+            MarketLifecycleStore(db).register_active_markets([{
+                "market_id": "m2", "token_ids": ["yes-2", "no-2"],
+            }])
+            manager = LiveOrderBookManager()
+            for token_id in ("yes-1", "no-1"):
+                manager.reconcile_from_rest(
+                    token_id,
+                    [{"price": .45, "size": 1000}],
+                    [{"price": .55, "size": 1000}],
+                )
+            config = replace(
+                CoreConfig(), core_db_path=str(db.path),
+                maker_market_catalog_path=str(catalog), maker_max_markets=1,
+                maker_min_market_liquidity_usdc=1000, maker_min_markets=1,
+                maker_require_ws=False, maker_min_book_depth_usdc=10,
+                maker_book_stale_seconds=60,
+                maker_max_portfolio_worst_loss_usdc=.01,
+            )
+            store = MakerStore(db)
+            now = utc_now()
+            order_id = store.create_order(
+                client_order_id="historical-inventory-m2", mode=config.mode,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+                market_id="m2", token_id="yes-2", complement_token_id="no-2",
+                side="BUY", price=.48, size=10.0, queue_ahead=0.0, now=now,
+            )
+            store.transition(
+                order_id, "RESTING", "test inventory",
+                exchange_order_id="shadow-inventory", now=now,
+            )
+            store.record_fill(
+                order_id, fill_size=10.0, fill_price=.48,
+                occurred_at=now, source_event_id="inventory-fill-m2",
+            )
+            self.assertEqual(store.active_orders(), [])
+            self.assertGreater(
+                store.inventory(
+                    config.mode, "yes-2",
+                    strategy_version=config.maker_strategy_version,
+                    data_quality_version=config.maker_evidence_version,
+                ).shares,
+                0,
+            )
+            worker = MarketMakerWorker(
+                config, ShadowVenue(), db=db, book_manager=manager,
+                catalog_file=catalog, state_file=root / "state.json",
+                rest_reconcile_interval=9999,
+            )
+            worker._last_rest_reconcile = __import__("time").monotonic()
+            with patch.object(worker, "_buy_score_allowed", return_value=True):
+                result = worker.run_once()
+            self.assertEqual(result.orders_submitted, 0)
+            self.assertEqual(store.active_orders(), [])
+            self.assertTrue(any(
+                "global terminal-risk baseline" in str(detail.get("reason", ""))
+                for detail in result.details
+            ))
+
+    def test_over_limit_risk_reducing_buy_survives_suspect_early_return(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = TradingCoreDB(root / "maker.sqlite3")
+            db.migrate()
+            catalog = root / "active-markets.json"
+            catalog.write_text(json.dumps({"markets": [{
+                "market_id": "m1", "token_ids": ["yes", "no"],
+                "liquidity_usdc": 100000,
+                "end_date": (utc_now() + timedelta(days=3)).isoformat(),
+                "reward_pool_usdc": 10,
+            }]}), encoding="utf-8")
+            MarketLifecycleStore(db).register_active_markets([{
+                "market_id": "m1", "token_ids": ["yes", "no"],
+            }])
+            manager = LiveOrderBookManager()
+            manager.reconcile_from_rest(
+                "yes", [{"price": .89, "size": 1000}], [{"price": .91, "size": 1000}],
+            )
+            manager.reconcile_from_rest(
+                "no", [{"price": .04, "size": 1000}], [{"price": .06, "size": 1000}],
+            )
+            config = replace(
+                CoreConfig(), core_db_path=str(db.path),
+                maker_market_catalog_path=str(catalog), maker_min_markets=1,
+                maker_min_market_liquidity_usdc=1000, maker_require_ws=False,
+                maker_min_book_depth_usdc=1, maker_book_stale_seconds=60,
+                maker_max_portfolio_worst_loss_usdc=10.0,
+            )
+            store = MakerStore(db)
+            now = utc_now()
+            inventory_order = store.create_order(
+                client_order_id="high-cost-yes-inventory", mode=config.mode,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.90, size=20.0, queue_ahead=0.0, now=now,
+            )
+            store.transition(
+                inventory_order, "RESTING", "test inventory",
+                exchange_order_id="shadow-yes", now=now,
+            )
+            store.record_fill(
+                inventory_order, fill_size=20.0, fill_price=.90,
+                occurred_at=now, source_event_id="high-cost-yes-fill",
+            )
+            hedge_order = store.create_order(
+                client_order_id="risk-reducing-no-hedge", mode=config.mode,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+                market_id="m1", token_id="no", complement_token_id="yes",
+                side="BUY", price=.05, size=20.0, queue_ahead=0.0,
+                metadata={"evidence_version": config.maker_evidence_version}, now=now,
+            )
+            store.transition(
+                hedge_order, "RESTING", "test hedge",
+                exchange_order_id="shadow-no", now=now,
+            )
+            worker = MarketMakerWorker(
+                config, ShadowVenue(), db=db, book_manager=manager,
+                catalog_file=catalog, state_file=root / "state.json",
+                rest_reconcile_interval=9999,
+            )
+            worker._last_rest_reconcile = __import__("time").monotonic()
+            baseline = worker._global_portfolio_risk_baseline()
+            self.assertGreater(baseline.total_worst_loss_usdc, 10.0)
+            self.assertIn("m1", baseline.risk_reducing_buy_markets)
+            suspect = {
+                token_id: BookHealth(
+                    token_id=token_id, ready=False, transport_healthy=True,
+                    snapshot_current=False, fresh=True, two_sided=True,
+                    gap_open=True, snapshot_at=iso_utc(now),
+                    last_update_at=iso_utc(now), reason="test suspect feed",
+                )
+                for token_id in ("yes", "no")
+            }
+            with patch.object(worker, "_token_feed_health", return_value=suspect):
+                result = worker.run_once()
+            self.assertEqual(result.orders_submitted, 0)
+            self.assertEqual(
+                result.orders_canceled,
+                0,
+                (result, store.active_orders()),
+            )
+            self.assertEqual(
+                [row["order_id"] for row in store.active_orders()],
+                [hedge_order],
+            )
+            canceled, cancel_errors = worker._cancel_orders(
+                "no", reason="test recovery re-entry",
+            )
+            self.assertEqual((canceled, cancel_errors), (1, 0))
+            with patch.object(worker, "_buy_score_allowed", return_value=True):
+                recovery = worker.run_once()
+            self.assertGreaterEqual(recovery.orders_submitted, 1)
+            self.assertTrue(
+                any(
+                    row["side"] == "BUY" and row["token_id"] == "no"
+                    for row in store.active_orders()
+                ),
+                (recovery, store.active_orders()),
+            )
 
     def test_submit_uses_only_the_quote_intent_canonical_price_and_size(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1322,7 +1642,29 @@ class TestMakerDurability(unittest.TestCase):
                 evidence_version=config.maker_evidence_version,
                 watermark_identity="watermark-1",
             )
-            ok, reason = worker._submit(market, intent, book)
+            control = MakerOrderControlStore(db)
+            revision_id = control.record_quote_intent(
+                mode=config.mode, intent=intent, metadata={"source": "test"},
+            )
+            lifecycle_state = OrderLifecycleState(
+                health=HealthState.HEALTHY,
+                has_working_order=False,
+                intent=QuoteIntentEnvelope(
+                    .56, .57, .58, 8.0, 8.68, 9.0, tick_size=.01,
+                ),
+            )
+            decision_id = control.record_decision(
+                mode=config.mode,
+                strategy_version=config.maker_strategy_version,
+                evidence_version=config.maker_evidence_version,
+                state=lifecycle_state,
+                decision=decide_order_lifecycle(lifecycle_state),
+                observed_at=now,
+                intent_revision_id=revision_id,
+            )
+            ok, reason = worker._submit(
+                market, intent, book, decision_id=decision_id,
+            )
             self.assertTrue(ok, reason)
             order = MakerStore(db).active_orders("yes")[0]
             self.assertEqual(float(order["price"]), .57)
@@ -1333,12 +1675,124 @@ class TestMakerDurability(unittest.TestCase):
                 <= float(order["size"])
                 <= intent.maximum_remaining_size
             )
+            metadata = json.loads(str(order["metadata_json"]))
+            self.assertEqual(metadata["quote_intent_id"], intent.intent_id)
+            self.assertEqual(
+                metadata["quote_intent_revision_id"], intent.revision_id,
+            )
+
+            conflicted, conflict_reason = worker._submit(
+                market,
+                intent,
+                book,
+                decision_id=decision_id,
+                diagnostics={"quote_intent_revision_id": "invented-revision"},
+            )
+            self.assertFalse(conflicted)
+            self.assertIn("conflicts with immutable intent", conflict_reason)
+            self.assertEqual(len(MakerStore(db).active_orders("yes")), 1)
 
             mismatched_book = replace(book, tick_size=.001)
-            blocked, blocked_reason = worker._submit(market, intent, mismatched_book)
+            blocked, blocked_reason = worker._submit(
+                market, intent, mismatched_book, decision_id=decision_id,
+            )
             self.assertFalse(blocked)
             self.assertIn("tick sizes differ", blocked_reason)
             self.assertEqual(len(MakerStore(db).active_orders("yes")), 1)
+
+            wrong_token_book = replace(book, token_id="no")
+            wrong_token, wrong_token_reason = worker._submit(
+                market, intent, wrong_token_book, decision_id=decision_id,
+            )
+            self.assertFalse(wrong_token)
+            self.assertIn("book token identity mismatch", wrong_token_reason)
+            self.assertEqual(len(MakerStore(db).active_orders("yes")), 1)
+
+            crossing_book = replace(
+                book,
+                asks=[BookLevel(price=.57, size=1000)],
+            )
+            crossing, crossing_reason = worker._submit(
+                market, intent, crossing_book, decision_id=decision_id,
+            )
+            self.assertFalse(crossing)
+            self.assertIn("would cross", crossing_reason)
+            self.assertEqual(len(MakerStore(db).active_orders("yes")), 1)
+
+            sell_intent = QuoteIntent(
+                market_id="m1", event_id="event-1", token_id="yes",
+                complement_token_id="no", side="SELL", purpose=QuotePurpose.EXIT,
+                price_range=PriceTickRange(.57, .58, .01), placement_price=.57,
+                minimum_remaining_size=8.0, target_remaining_size=8.68,
+                maximum_remaining_size=9.0, expected_net_ev_lcb_usdc=-.01,
+                condition_risk_permitted=True, portfolio_risk_permitted=True,
+                market_phase=MarketPhase.NORMAL, issued_at=now,
+                valid_until=now + timedelta(minutes=5),
+                strategy_version=config.maker_strategy_version,
+                evidence_version=config.maker_evidence_version,
+                watermark_identity="watermark-1",
+            )
+            sell_crossing = worker._submission_contract_error(
+                market,
+                sell_intent,
+                book,
+                price=.57,
+                size=8.68,
+                observed_at=now,
+            )
+            self.assertIn("SELL would cross", sell_crossing)
+
+    def test_quote_intent_notional_cap_is_the_plan_lane_not_global_ticket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "maker.sqlite3")
+            db.migrate()
+            config = replace(
+                CoreConfig(),
+                core_db_path=str(db.path),
+                maker_order_size_usdc=5.0,
+            )
+            worker = MarketMakerWorker(config, ShadowVenue(), db=db)
+            now = utc_now()
+            market = TargetMarket(
+                "m1", ("yes", "no"), 100000,
+                (now + timedelta(days=3)).isoformat(), 10, 0, 0,
+                event_id="event-1",
+            )
+            book = OrderBook(
+                token_id="yes",
+                bids=[BookLevel(price=.19, size=1000)],
+                asks=[BookLevel(price=.30, size=1000)],
+                tick_size=.01,
+            )
+            health = BookHealth(
+                token_id="yes", ready=True, transport_healthy=True,
+                snapshot_current=True, fresh=True, two_sided=True,
+                gap_open=False, connection_epoch=iso_utc(now),
+            )
+            intent = worker._quote_intent(
+                market=market,
+                token_id="yes",
+                complement="no",
+                side="BUY",
+                price=.20,
+                size=10.0,
+                maximum_notional_usdc=2.0,
+                purpose="complete_set_pair",
+                expected_ev_lcb=.01,
+                production_evidence_complete=True,
+                phase=MarketPhase.NORMAL,
+                condition_risk_permitted=True,
+                portfolio_risk_permitted=True,
+                health=health,
+                book=book,
+                inventory_shares=0.0,
+                now=now,
+            )
+            self.assertAlmostEqual(intent.maximum_notional_usdc, 2.0)
+            self.assertLess(
+                intent.maximum_notional_usdc,
+                config.maker_order_size_usdc,
+            )
 
     def test_shadow_order_crossing_a_feed_gap_cannot_fill_after_reconnect(self):
         with tempfile.TemporaryDirectory() as directory:

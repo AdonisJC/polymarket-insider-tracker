@@ -23,7 +23,11 @@ from .database import TradingCoreDB
 from .event_store import _row_to_event
 from .feed_health import CLOBFeedHealth
 from .maker_gate import MakerLiveGate
-from .maker_condition_planner import ConditionPlanner, ConditionTokenState
+from .maker_condition_planner import (
+    ConditionOrderIntent,
+    ConditionPlanner,
+    ConditionTokenState,
+)
 from .maker_executability import (
     MakerInventoryAvailability,
     ShadowLiveExecutabilityPolicy,
@@ -114,6 +118,19 @@ class MakerCycleResult:
     gate_status: str = "shadow"
     metrics: dict[str, Any] | None = None
     lifetime_metrics: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GlobalPortfolioRiskBaseline:
+    incumbent_intents_by_market: Mapping[str, tuple[ConditionOrderIntent, ...]]
+    condition_worst_loss_usdc: Mapping[str, float]
+    total_worst_loss_usdc: float
+    identity_errors: tuple[str, ...]
+    risk_reducing_buy_markets: frozenset[str]
+
+    @property
+    def complete(self) -> bool:
+        return not self.identity_errors
 
 
 class MarketMakerWorker:
@@ -1560,6 +1577,7 @@ class MarketMakerWorker:
         side: str,
         price: float,
         size: float,
+        maximum_notional_usdc: float | None,
         purpose: str,
         expected_ev_lcb: float | None,
         production_evidence_complete: bool,
@@ -1660,6 +1678,9 @@ class MarketMakerWorker:
             evidence_version=self.config.maker_evidence_version,
             watermark_identity=watermark_identity,
             placement_price=preferred,
+            maximum_notional_usdc=(
+                maximum_notional_usdc if side == "BUY" else None
+            ),
         )
 
     def _queue_flow_evidence(
@@ -1803,6 +1824,7 @@ class MarketMakerWorker:
         now: datetime,
         risk_delta_by_side: Mapping[str, float] | None = None,
         capital_cost_usdc_per_second: float = 0.0,
+        allow_pinned_buy_intent: bool = False,
     ) -> tuple[set[str], dict[str, str], int, int, list[dict[str, Any]]]:
         """Apply the single queue-aware lifecycle authority for one token."""
 
@@ -1841,7 +1863,7 @@ class MarketMakerWorker:
                     "reason": "token market feed gap",
                 })
                 continue
-            if intent is None:
+            if intent is None and side == "BUY" and allow_pinned_buy_intent:
                 pinned_revision = str(order_metadata.get("quote_intent_revision_id") or "")
                 if pinned_revision:
                     intent = self.control_store.quote_intent(pinned_revision)
@@ -1853,15 +1875,12 @@ class MarketMakerWorker:
                 candidate_values = self._order_value_inputs(
                     token_id=token_id,
                     side=side,
-                    price=(
-                        intent.price_range.maximum
-                        if side == "BUY" else intent.price_range.minimum
-                    ),
+                    price=float(intent.placement_price),
                     remaining_size=intent.target_remaining_size,
                     queue_ahead=self._queue_at_price(
                         book,
                         side,
-                        intent.price_range.maximum if side == "BUY" else intent.price_range.minimum,
+                        float(intent.placement_price),
                     ),
                     book=book,
                     statistics=statistics,
@@ -2078,9 +2097,7 @@ class MarketMakerWorker:
         for side, intent in by_side.items():
             if side in seen:
                 continue
-            candidate_price = (
-                intent.price_range.maximum if side == "BUY" else intent.price_range.minimum
-            )
+            candidate_price = float(intent.placement_price)
             candidate_values = self._order_value_inputs(
                 token_id=token_id,
                 side=side,
@@ -2335,7 +2352,250 @@ class MarketMakerWorker:
             ok = self._cancel_one(order)
             canceled += int(ok)
             errors += int(not ok)
+            if not ok:
+                # A failed cancel is still live exposure.  Keep it reserved so
+                # the same cycle cannot allocate its capital to another order.
+                kept_risk += risk
         return kept_risk, canceled, errors
+
+    def _global_portfolio_risk_baseline(
+        self,
+        *,
+        inventories: Sequence[Any] | None = None,
+        active_orders: Sequence[Mapping[str, Any]] | None = None,
+    ) -> GlobalPortfolioRiskBaseline:
+        """Reconstruct terminal risk without using health or target filters."""
+
+        inventory_rows = list(inventories) if inventories is not None else self.store.inventories(
+            self.config.mode,
+            strategy_version=self.config.maker_strategy_version,
+            data_quality_version=self.config.maker_evidence_version,
+        )
+        order_rows = list(active_orders) if active_orders is not None else self._active_orders()
+        condition_tokens = self.lifecycle.condition_tokens()
+        identity_errors: list[str] = []
+        for order in order_rows:
+            market_id = str(order["market_id"])
+            pair = (str(order["token_id"]), str(order["complement_token_id"]))
+            existing = condition_tokens.get(market_id)
+            if (
+                not market_id
+                or not pair[0]
+                or not pair[1]
+                or pair[0] == pair[1]
+                or (existing is not None and set(existing) != set(pair))
+            ):
+                identity_errors.append(f"active order identity conflict for {market_id or 'unknown'}")
+            else:
+                condition_tokens[market_id] = pair
+
+        token_market: dict[str, str] = {}
+        for market_id, market_tokens in condition_tokens.items():
+            if len(market_tokens) != 2 or market_tokens[0] == market_tokens[1]:
+                continue
+            for token_id in market_tokens:
+                previous = token_market.get(token_id)
+                if previous is not None and previous != market_id:
+                    identity_errors.append(f"token {token_id} maps to multiple conditions")
+                else:
+                    token_market[token_id] = market_id
+
+        inventory_by_token = {row.token_id: row for row in inventory_rows}
+        incumbent_buy_notional: dict[str, float] = {}
+        incumbent_buy_shares: dict[str, float] = {}
+        for order in order_rows:
+            if str(order["side"]) != "BUY":
+                continue
+            token_id = str(order["token_id"])
+            incumbent_buy_notional[token_id] = (
+                incumbent_buy_notional.get(token_id, 0.0) + self._order_risk(order)
+            )
+            incumbent_buy_shares[token_id] = (
+                incumbent_buy_shares.get(token_id, 0.0)
+                + max(0.0, float(order["size"]) - float(order["filled_size"]))
+            )
+        risk_tokens = {
+            row.token_id
+            for row in inventory_rows
+            if row.shares > 1e-9 or row.cost_basis_usdc > 1e-9
+        } | set(incumbent_buy_notional)
+        for token_id in sorted(risk_tokens):
+            if token_id not in token_market:
+                identity_errors.append(
+                    f"risk token {token_id} lacks a durable binary condition identity"
+                )
+
+        intents_by_market: dict[str, tuple[ConditionOrderIntent, ...]] = {}
+        risk_by_market: dict[str, float] = {}
+        risk_reducing_buy_markets: set[str] = set()
+        relevant_market_ids = {
+            token_market[token_id]
+            for token_id in risk_tokens
+            if token_id in token_market
+        }
+        for market_id in sorted(relevant_market_ids):
+            market_tokens = condition_tokens.get(market_id, ())
+            if len(market_tokens) != 2 or market_tokens[0] == market_tokens[1]:
+                identity_errors.append(f"condition {market_id} is not a durable binary condition")
+                continue
+            states: list[ConditionTokenState] = []
+            intents: list[ConditionOrderIntent] = []
+            for index, token_id in enumerate(market_tokens):
+                complement = market_tokens[1 - index]
+                inventory = inventory_by_token.get(token_id)
+                states.append(ConditionTokenState(
+                    token_id=token_id,
+                    complement_token_id=complement,
+                    inventory_shares=inventory.shares if inventory is not None else 0.0,
+                    inventory_cost_usdc=(
+                        inventory.cost_basis_usdc if inventory is not None else 0.0
+                    ),
+                    bid_price=0.5,
+                    bid_size=0.0,
+                    ask_price=0.5,
+                    ask_size=0.0,
+                    buy_allowed=False,
+                    sell_allowed=False,
+                ))
+                shares = incumbent_buy_shares.get(token_id, 0.0)
+                notional = incumbent_buy_notional.get(token_id, 0.0)
+                if shares > 1e-12 and notional > 0:
+                    intents.append(ConditionOrderIntent(
+                        token_id=token_id,
+                        complement_token_id=complement,
+                        side="BUY",
+                        price=notional / shares,
+                        size=shares,
+                        purpose="incumbent_reservation",
+                        maximum_notional_usdc=notional,
+                    ))
+            intents_by_market[market_id] = tuple(intents)
+            inventory_risk = ConditionPlanner.risk(market_id, states)
+            pending_risk = ConditionPlanner.risk(
+                market_id,
+                states,
+                intents,
+            )
+            risk_by_market[market_id] = pending_risk.worst_case_loss_usdc
+            if intents:
+                full_fill_risk = ConditionPlanner._risk_for_filled_subset(
+                    market_id,
+                    states,
+                    intents,
+                )
+                if (
+                    pending_risk.worst_case_loss_usdc
+                    <= inventory_risk.worst_case_loss_usdc + 1e-9
+                    and full_fill_risk.worst_case_loss_usdc + 1e-9
+                    < inventory_risk.worst_case_loss_usdc
+                ):
+                    risk_reducing_buy_markets.add(market_id)
+        return GlobalPortfolioRiskBaseline(
+            incumbent_intents_by_market=intents_by_market,
+            condition_worst_loss_usdc=risk_by_market,
+            total_worst_loss_usdc=sum(risk_by_market.values()),
+            identity_errors=tuple(sorted(set(identity_errors))),
+            risk_reducing_buy_markets=frozenset(risk_reducing_buy_markets),
+        )
+
+    def _apply_global_terminal_risk_guard(
+        self,
+        *,
+        reason: str,
+    ) -> tuple[GlobalPortfolioRiskBaseline, int, int, list[dict[str, Any]]]:
+        baseline = self._global_portfolio_risk_baseline()
+        incomplete = not baseline.complete
+        over_limit = (
+            baseline.total_worst_loss_usdc
+            > self.config.maker_max_portfolio_worst_loss_usdc + 1e-9
+        )
+        if not incomplete and not over_limit:
+            return baseline, 0, 0, []
+        details = [{
+            "reason": reason,
+            "baseline_complete": baseline.complete,
+            "portfolio_worst_case_loss_usdc": baseline.total_worst_loss_usdc,
+            "portfolio_limit_usdc": self.config.maker_max_portfolio_worst_loss_usdc,
+            "identity_errors": list(baseline.identity_errors),
+            "risk_reducing_buy_markets": sorted(baseline.risk_reducing_buy_markets),
+        }]
+        canceled = errors = 0
+        for order in self._active_orders():
+            if str(order["side"]) != "BUY":
+                continue
+            if (
+                not incomplete
+                and str(order["market_id"]) in baseline.risk_reducing_buy_markets
+            ):
+                continue
+            ok = self._cancel_one(order, reason=f"risk: {reason}")
+            canceled += int(ok)
+            errors += int(not ok)
+        return baseline, canceled, errors, details
+
+    def _submission_contract_error(
+        self,
+        market: TargetMarket,
+        intent: QuoteIntent,
+        book: OrderBook,
+        *,
+        price: float,
+        size: float,
+        observed_at: datetime,
+    ) -> str:
+        """Validate the complete immutable mandate immediately before mutation."""
+
+        if not intent.issued_at <= observed_at < intent.valid_until:
+            return "quote intent is not currently active"
+        if not intent.risk_permitted:
+            return "quote intent risk permission is absent"
+        if intent.strategy_version != self.config.maker_strategy_version:
+            return "quote intent strategy version mismatch"
+        if intent.evidence_version != self.config.maker_evidence_version:
+            return "quote intent evidence version mismatch"
+        if market.market_id != intent.market_id:
+            return "quote intent market identity mismatch"
+        if (market.event_id or market.market_id) != intent.event_id:
+            return "quote intent event identity mismatch"
+        if (
+            intent.token_id not in market.token_ids
+            or intent.complement_token_id not in market.token_ids
+            or intent.token_id == intent.complement_token_id
+        ):
+            return "quote intent token identity mismatch"
+        if book.token_id != intent.token_id:
+            return "order book token identity mismatch"
+        if Decimal(str(book.tick_size)) != Decimal(str(intent.price_range.tick_size)):
+            return "quote intent and order book tick sizes differ"
+        if not intent.price_range.contains(price):
+            return "quote intent placement price is invalid"
+        if not (
+            intent.minimum_remaining_size
+            <= size
+            <= intent.maximum_remaining_size
+        ):
+            return "quote intent placement size is invalid"
+        notional = price * size
+        if size < 1.0 or notional + 1e-9 < self.config.clob_min_order_usdc:
+            return "quote intent placement is below the venue minimum"
+        if (
+            intent.side == "BUY"
+            and (
+                intent.maximum_notional_usdc is None
+                or notional > intent.maximum_notional_usdc + 1e-9
+            )
+        ):
+            return "quote intent BUY notional limit exceeded"
+        best_bid = book.best_bid()
+        best_ask = book.best_ask()
+        if best_bid is None or best_ask is None:
+            return "two-sided order book is required for post-only submission"
+        candidate = Decimal(str(price))
+        if intent.side == "BUY" and candidate >= Decimal(str(best_ask.price)):
+            return "post-only BUY would cross the best ask"
+        if intent.side == "SELL" and candidate <= Decimal(str(best_bid.price)):
+            return "post-only SELL would cross the best bid"
+        return ""
 
     def _submit(
         self,
@@ -2354,20 +2614,56 @@ class MarketMakerWorker:
         side = intent.side
         price = float(intent.placement_price)
         size = intent.placement_size
-        if market.market_id != intent.market_id:
-            return False, "quote intent market identity mismatch"
-        if token_id not in market.token_ids or complement not in market.token_ids:
-            return False, "quote intent token identity mismatch"
-        if not intent.price_range.contains(price):
-            return False, "quote intent placement price is invalid"
-        if not (
-            intent.minimum_remaining_size
-            <= size
-            <= intent.maximum_remaining_size
+        contract_error = self._submission_contract_error(
+            market, intent, book, price=price, size=size, observed_at=utc_now(),
+        )
+        if contract_error:
+            return False, contract_error
+
+        supplied_diagnostics = dict(diagnostics or {})
+        canonical_identity: dict[str, Any] = {
+            "quote_intent_id": intent.intent_id,
+            "quote_intent_revision_id": intent.revision_id,
+            "quote_intent_purpose": intent.purpose.value,
+            "quote_intent_price_range": dict(intent.price_range.identity_payload()),
+            "quote_intent_watermark": intent.watermark_identity,
+        }
+        for key, expected in canonical_identity.items():
+            if key in supplied_diagnostics and supplied_diagnostics[key] != expected:
+                return False, f"quote diagnostics {key} conflicts with immutable intent"
+        diagnostics_payload = {**supplied_diagnostics, **canonical_identity}
+
+        # An execution decision is an immutable authorization, not a log line.
+        # Verify that this exact ADD decision and evidence partition exist
+        # before preparing an order or an outbox command.
+        if not decision_id:
+            return False, "maker ADD decision is required"
+        conn = self.db.connect_read_only()
+        try:
+            decision_row = conn.execute(
+                "SELECT * FROM maker_order_decision WHERE decision_id=?",
+                (decision_id,),
+            ).fetchone()
+            submit_count = int(conn.execute(
+                """SELECT COUNT(*) FROM maker_execution_command
+                     WHERE decision_id=? AND command_type='SUBMIT'""",
+                (decision_id,),
+            ).fetchone()[0])
+        finally:
+            conn.close()
+        if decision_row is None:
+            return False, "maker ADD decision is missing"
+        if (
+            str(decision_row["action"]) != LifecycleAction.ADD.value
+            or str(decision_row["intent_revision_id"] or "") != intent.revision_id
+            or str(decision_row["mode"]) != self.config.mode.value
+            or str(decision_row["strategy_version"]) != self.config.maker_strategy_version
+            or str(decision_row["evidence_version"]) != self.config.maker_evidence_version
+            or str(decision_row["order_id"] or "")
+            or submit_count != 0
         ):
-            return False, "quote intent placement size is invalid"
-        if Decimal(str(book.tick_size)) != Decimal(str(intent.price_range.tick_size)):
-            return False, "quote intent and order book tick sizes differ"
+            return False, "maker ADD decision does not authorize this quote intent"
+
         notional = price * size
         arm_id = ""
         if self.config.mode is ExecutionMode.LIVE:
@@ -2380,79 +2676,59 @@ class MarketMakerWorker:
             if side == "SELL":
                 size = min(size, max(0.0, inventory.shares))
                 notional = price * size
-                if size < 1.0 or notional < self.config.clob_min_order_usdc:
+                if (
+                    size < intent.minimum_remaining_size
+                    or size < 1.0
+                    or notional < self.config.clob_min_order_usdc
+                ):
                     return False, "insufficient confirmed maker inventory"
+            contract_error = self._submission_contract_error(
+                market, intent, book, price=price, size=size, observed_at=utc_now(),
+            )
+            if contract_error:
+                return False, contract_error
             decision = self.gate.evaluate(notional)
             if not decision.allowed:
                 return False, decision.reason
             arm_id = decision.arm_id
-        diagnostics_payload = dict(diagnostics or {})
-        conn = self.db.connect_read_only()
-        try:
-            generation = int(conn.execute(
-                """SELECT COUNT(*) FROM maker_order
-                     WHERE strategy_version=? AND data_quality_version=?
-                       AND market_id=? AND token_id=? AND side=?""",
-                (
-                    self.config.maker_strategy_version,
-                    self.config.maker_evidence_version,
-                    market.market_id,
-                    token_id,
-                    side,
-                ),
-            ).fetchone()[0]) + 1
-        finally:
-            conn.close()
-        client_order_id = stable_id("maker_client", {
-            "market": market.market_id,
-            "token": token_id,
-            "side": side,
-            "intent_revision_id": diagnostics_payload.get("quote_intent_revision_id", ""),
-            "generation": generation,
-        })
-        order_id = self.store.create_order(
-            client_order_id=client_order_id, mode=self.config.mode,
-            strategy_version=self.config.maker_strategy_version,
-            data_quality_version=self.config.maker_evidence_version,
-            market_id=market.market_id,
-            token_id=token_id, complement_token_id=complement, side=side, price=price,
-            size=size, queue_ahead=self._queue_at_price(book, side, price),
-            metadata={
-                "post_only": True,
-                "arm_id": arm_id,
-                "evidence_version": self.config.maker_evidence_version,
-                "event_id": market.event_id or market.market_id,
-                "quote_intent_id": diagnostics_payload.get("quote_intent_id", ""),
-                "quote_intent_revision_id": diagnostics_payload.get("quote_intent_revision_id", ""),
-                "quote_intent_watermark": diagnostics_payload.get("quote_intent_watermark", ""),
-                "quote_diagnostics": diagnostics_payload,
-            },
+        contract_error = self._submission_contract_error(
+            market, intent, book, price=price, size=size, observed_at=utc_now(),
         )
-        command_id = ""
-        if decision_id:
-            try:
-                command_id = self.control_store.create_command(
-                    decision_id=decision_id,
-                    command_type=ExecutionCommandType.SUBMIT,
-                    idempotency_key=f"{decision_id}:submit:{order_id}",
-                    order_id=order_id,
-                    payload={
-                        "market_id": market.market_id,
-                        "token_id": token_id,
-                        "side": side,
-                        "price": price,
-                        "size": size,
-                        "client_order_id": client_order_id,
-                        "intent_revision_id": diagnostics_payload.get(
-                            "quote_intent_revision_id", "",
-                        ),
-                    },
-                )
-            except Exception as exc:
-                self.store.transition(
-                    order_id, "REJECTED", "execution outbox preparation failed", error=str(exc),
-                )
-                return False, str(exc)
+        if contract_error:
+            return False, contract_error
+        try:
+            prepared = self.control_store.prepare_submit(
+                decision_id=decision_id,
+                mode=self.config.mode,
+                intent=intent,
+                size=size,
+                queue_ahead=self._queue_at_price(book, side, price),
+                arm_id=arm_id,
+                diagnostics=diagnostics_payload,
+            )
+        except Exception as exc:
+            return False, str(exc)
+        order_id = str(prepared["order_id"])
+        command_id = str(prepared["command_id"])
+        client_order_id = str(prepared["client_order_id"])
+        if bool(prepared["replayed"]):
+            return False, "maker ADD decision was already prepared"
+        dispatch_error = self._submission_contract_error(
+            market, intent, book, price=price, size=size, observed_at=utc_now(),
+        )
+        if dispatch_error:
+            self.store.transition(
+                order_id,
+                "REJECTED",
+                "prepared maker order failed final dispatch validation",
+                error=dispatch_error,
+            )
+            self.control_store.transition_command(
+                command_id,
+                ExecutionCommandStatus.FAILED,
+                error=dispatch_error,
+            )
+            return False, dispatch_error
         reservation_id = ""
         dispatched = False
         try:
@@ -2599,8 +2875,13 @@ class MarketMakerWorker:
                 iso_utc(now), 0, 0, 0, len(self._active_orders()),
                 1, 0.0, command_details, gate_status="blocked",
             )
+        _, initial_risk_canceled, initial_risk_errors, initial_risk_details = (
+            self._apply_global_terminal_risk_guard(
+                reason="global terminal-risk guard ran after command reconciliation and before cycle early returns",
+            )
+        )
         lifecycle_details, lifecycle_blocked = self._project_market_lifecycle(now)
-        lifecycle_details = command_details + lifecycle_details
+        lifecycle_details = [*command_details, *initial_risk_details, *lifecycle_details]
         if lifecycle_blocked:
             try:
                 self._kill_switch("market lifecycle evidence conflict")
@@ -2613,10 +2894,13 @@ class MarketMakerWorker:
                 now=now,
             )
             return MakerCycleResult(
-                iso_utc(now), 0, 0, 0, len(self._active_orders()),
-                1, 0.0, lifecycle_details, gate_status="blocked",
+                iso_utc(now), 0, 0, initial_risk_canceled, len(self._active_orders()),
+                initial_risk_errors + 1, 0.0,
+                lifecycle_details, gate_status="blocked",
             )
         version_canceled, version_errors = self._cancel_stale_strategy_orders()
+        version_canceled += initial_risk_canceled
+        version_errors += initial_risk_errors
         targets = self._load_targets()
         tokens = [token for market in targets for token in market.token_ids]
         if not targets:
@@ -2658,13 +2942,19 @@ class MarketMakerWorker:
         # generation.  Public trades are not substitutes for our fill quality.
         self._project_fill_markouts(now)
 
+        _, pre_risk_canceled, pre_risk_errors, pre_risk_details = (
+            self._apply_global_terminal_risk_guard(
+                reason="global terminal-risk guard ran before health and target selection",
+            )
+        )
+
         token_health = self._token_feed_health(tokens)
         gap_canceled, gap_errors = self._sweep_shadow_gap_orders(token_health)
         ready_targets: list[TargetMarket] = []
         affected_tokens: set[str] = set()
         suspect_tokens: set[str] = set()
         unrecoverable_tokens: set[str] = set()
-        health_details: list[dict[str, Any]] = list(lifecycle_details)
+        health_details: list[dict[str, Any]] = [*lifecycle_details, *pre_risk_details]
         for market in targets:
             unhealthy = [token_health[token] for token in market.token_ids if not token_health[token].ready]
             if not unhealthy:
@@ -2702,8 +2992,8 @@ class MarketMakerWorker:
                 ],
             })
 
-        canceled = version_canceled + gap_canceled
-        failed = version_errors + gap_errors
+        canceled = version_canceled + gap_canceled + pre_risk_canceled
+        failed = version_errors + gap_errors + pre_risk_errors
         for token_id in sorted(unrecoverable_tokens):
             one, errors = self._cancel_orders(token_id, reason="token market feed gap")
             canceled += one
@@ -2961,6 +3251,23 @@ class MarketMakerWorker:
         )
         canceled += trimmed
         errors += trim_errors
+        # Existing BUYs already own their lane reservation.  Re-authorizing a
+        # compliant incumbent must not consume the same portfolio capacity a
+        # second time; only the positive increase over this amount is new risk.
+        incumbent_buy_notional: dict[str, float] = {}
+        incumbent_buy_shares: dict[str, float] = {}
+        for order in self._active_orders():
+            if str(order["side"]) != "BUY":
+                continue
+            token_id = str(order["token_id"])
+            incumbent_buy_notional[token_id] = (
+                incumbent_buy_notional.get(token_id, 0.0) + self._order_risk(order)
+            )
+            incumbent_buy_shares[token_id] = (
+                incumbent_buy_shares.get(token_id, 0.0)
+                + max(0.0, float(order["size"]) - float(order["filled_size"]))
+            )
+        committed_notional = sum(incumbent_buy_notional.values())
         degraded = bool(
             missing_inventory_prices
             or len(ready_targets) < selected_target_count
@@ -2972,7 +3279,56 @@ class MarketMakerWorker:
                 "healthy_markets": len(targets),
                 "target_markets": self.config.maker_min_markets,
             })
-        portfolio_worst_case_loss = 0.0
+        # Portfolio terminal risk is reconstructed from the complete strategy
+        # partition, independent of feed health, economics ranking and target
+        # selection.  SUSPECT/ACK_UNKNOWN orders and inactive inventory remain
+        # real exposure even when no current quote plan exists.
+        active_partition_orders = self._active_orders()
+        global_baseline = self._global_portfolio_risk_baseline(
+            inventories=strategy_inventories,
+            active_orders=active_partition_orders,
+        )
+        incumbent_intents_by_market = global_baseline.incumbent_intents_by_market
+        incumbent_risk_by_market = global_baseline.condition_worst_loss_usdc
+        portfolio_worst_case_loss = global_baseline.total_worst_loss_usdc
+        portfolio_baseline_incomplete = not global_baseline.complete
+        portfolio_operational_restricted = orphan_errors > 0
+        portfolio_baseline_over_limit = (
+            portfolio_worst_case_loss
+            > self.config.maker_max_portfolio_worst_loss_usdc + 1e-9
+        )
+        portfolio_risk_restricted = (
+            portfolio_baseline_incomplete
+            or portfolio_baseline_over_limit
+            or portfolio_operational_restricted
+        )
+        if portfolio_risk_restricted:
+            details.append({
+                "reason": "global terminal-risk baseline is incomplete or over limit; risk-increasing BUY authority revoked",
+                "portfolio_worst_case_loss_usdc": portfolio_worst_case_loss,
+                "portfolio_limit_usdc": self.config.maker_max_portfolio_worst_loss_usdc,
+                "identity_errors": list(global_baseline.identity_errors),
+                "orphan_cancel_errors": orphan_errors,
+                "risk_reducing_buy_markets": sorted(
+                    global_baseline.risk_reducing_buy_markets
+                ),
+            })
+            if portfolio_baseline_incomplete or portfolio_baseline_over_limit:
+                for order in active_partition_orders:
+                    if str(order["side"]) != "BUY":
+                        continue
+                    if (
+                        not portfolio_baseline_incomplete
+                        and str(order["market_id"])
+                        in global_baseline.risk_reducing_buy_markets
+                    ):
+                        continue
+                    ok = self._cancel_one(
+                        order,
+                        reason="risk: global terminal-risk baseline incomplete or over limit",
+                    )
+                    canceled += int(ok)
+                    errors += int(not ok)
         for market in targets:
             state_rows: list[ConditionTokenState] = []
             executability_by_token: dict[str, Any] = {}
@@ -2992,6 +3348,11 @@ class MarketMakerWorker:
                     0.0,
                     self.config.maker_max_total_exposure_usdc - inventory_total - committed_notional,
                 )
+                lane_notional = incumbent_buy_notional.get(token_id, 0.0)
+                lane_budget = min(
+                    self.config.maker_order_size_usdc,
+                    lane_notional + free_risk_budget,
+                )
                 executable = self._executability.evaluate_two_sided(
                     token_id=token_id,
                     bid_price=quote.bid_price,
@@ -2999,7 +3360,7 @@ class MarketMakerWorker:
                     ask_price=quote.ask_price,
                     ask_size=quote.ask_size,
                     availability=MakerInventoryAvailability(
-                        cash_usdc=free_risk_budget,
+                        cash_usdc=lane_budget,
                         token_shares={token_id: max(0.0, inventory.shares)},
                     ),
                     minimum_order_shares=1.0,
@@ -3023,6 +3384,10 @@ class MarketMakerWorker:
                     sell_allowed=executable.sell.allowed,
                     expected_net_ev_lcb_usdc=economics.expected_net_ev_lcb_usdc,
                     economics_score=economics.score,
+                    buy_notional_budget_usdc=min(
+                        self.config.maker_order_size_usdc,
+                        lane_budget,
+                    ),
                 ))
             if len(state_rows) != 2 or market.phase_decision is None:
                 for token_id in market.token_ids:
@@ -3047,26 +3412,57 @@ class MarketMakerWorker:
                 if self.config.mode is ExecutionMode.SHADOW and condition_bootstrap
                 else self.condition_planner
             )
+            incumbent_condition_risk = incumbent_risk_by_market.get(market.market_id, 0.0)
+            condition_baseline_over_limit = (
+                incumbent_condition_risk
+                > condition_planner.max_condition_loss_usdc + 1e-9
+            )
+            planning_phase = market.phase_decision
+            if (
+                (
+                    portfolio_baseline_over_limit
+                    or condition_baseline_over_limit
+                    or portfolio_operational_restricted
+                )
+                and planning_phase.phase is MarketPhase.NORMAL
+            ):
+                planning_phase = replace(
+                    planning_phase,
+                    phase=MarketPhase.REDUCE_ONLY,
+                    reasons=(*planning_phase.reasons, "terminal-risk recovery only"),
+                )
             condition_plan = condition_planner.plan(
                 market_id=market.market_id,
                 event_id=market.event_id,
-                phase=market.phase_decision,
+                phase=planning_phase,
                 token_states=state_rows,
                 neg_risk=market.neg_risk,
             )
-            condition_buy_notional = sum(
-                intent.price * intent.size
+            if portfolio_baseline_incomplete:
+                condition_plan = condition_planner.plan(
+                    market_id=market.market_id,
+                    event_id=market.event_id,
+                    phase=planning_phase,
+                    token_states=[replace(state, buy_allowed=False) for state in state_rows],
+                    neg_risk=market.neg_risk,
+                )
+            condition_incremental_buy_notional = sum(
+                max(
+                    0.0,
+                    float(intent.maximum_notional_usdc or intent.price * intent.size)
+                    - incumbent_buy_notional.get(intent.token_id, 0.0),
+                )
                 for intent in condition_plan.intents
                 if intent.side == "BUY"
             )
             if (
-                inventory_total + committed_notional + condition_buy_notional
+                inventory_total + committed_notional + condition_incremental_buy_notional
                 > self.config.maker_max_total_exposure_usdc + 1e-9
             ):
                 condition_plan = condition_planner.plan(
                     market_id=market.market_id,
                     event_id=market.event_id,
-                    phase=market.phase_decision,
+                    phase=planning_phase,
                     token_states=[replace(state, buy_allowed=False) for state in state_rows],
                     neg_risk=market.neg_risk,
                 )
@@ -3075,14 +3471,68 @@ class MarketMakerWorker:
                     "reason": "gross capital limit suppressed the whole condition BUY plan",
                     "gross_capital_limit_usdc": self.config.maker_max_total_exposure_usdc,
                 })
+
+            incumbent_condition_intents = incumbent_intents_by_market.get(
+                market.market_id, (),
+            )
+
+            def effective_condition_risk(plan: Any) -> Any:
+                planned_buys = tuple(
+                    intent for intent in plan.intents if intent.side == "BUY"
+                )
+                planned_tokens = {intent.token_id for intent in planned_buys}
+                effective_buys = (
+                    *planned_buys,
+                    *(
+                        intent for intent in incumbent_condition_intents
+                        if intent.token_id not in planned_tokens
+                    ),
+                )
+                return ConditionPlanner.risk(
+                    market.market_id,
+                    state_rows,
+                    effective_buys,
+                )
+
+            projected_condition_risk = effective_condition_risk(condition_plan)
             if (
-                portfolio_worst_case_loss + condition_plan.risk_after.worst_case_loss_usdc
-                > self.config.maker_max_portfolio_worst_loss_usdc + 1e-9
+                projected_condition_risk.worst_case_loss_usdc
+                > condition_planner.max_condition_loss_usdc + 1e-9
+                and projected_condition_risk.worst_case_loss_usdc
+                > incumbent_condition_risk + 1e-9
             ):
                 condition_plan = condition_planner.plan(
                     market_id=market.market_id,
                     event_id=market.event_id,
-                    phase=market.phase_decision,
+                    phase=planning_phase,
+                    token_states=[replace(state, buy_allowed=False) for state in state_rows],
+                    neg_risk=market.neg_risk,
+                )
+                projected_condition_risk = effective_condition_risk(condition_plan)
+                details.append({
+                    "market_id": market.market_id,
+                    "reason": "condition terminal risk including incumbent BUYs suppressed new BUY risk",
+                    "condition_limit_usdc": condition_planner.max_condition_loss_usdc,
+                })
+            incremental_portfolio_risk = max(
+                0.0,
+                projected_condition_risk.worst_case_loss_usdc - incumbent_condition_risk,
+            )
+            if (
+                portfolio_baseline_incomplete
+                or (
+                    incremental_portfolio_risk > 1e-9
+                    and (
+                        portfolio_operational_restricted
+                        or portfolio_worst_case_loss + incremental_portfolio_risk
+                        > self.config.maker_max_portfolio_worst_loss_usdc + 1e-9
+                    )
+                )
+            ):
+                condition_plan = condition_planner.plan(
+                    market_id=market.market_id,
+                    event_id=market.event_id,
+                    phase=planning_phase,
                     token_states=[replace(state, buy_allowed=False) for state in state_rows],
                     neg_risk=market.neg_risk,
                 )
@@ -3091,13 +3541,30 @@ class MarketMakerWorker:
                     "reason": "portfolio terminal worst-case loss limit suppressed new BUY risk",
                     "portfolio_limit_usdc": self.config.maker_max_portfolio_worst_loss_usdc,
                 })
-            portfolio_worst_case_loss += condition_plan.risk_after.worst_case_loss_usdc
+                projected_condition_risk = effective_condition_risk(condition_plan)
+                incremental_portfolio_risk = max(
+                    0.0,
+                    projected_condition_risk.worst_case_loss_usdc - incumbent_condition_risk,
+                )
+            portfolio_worst_case_loss += incremental_portfolio_risk
             condition_risk_delta = (
-                condition_plan.risk_after.worst_case_loss_usdc
-                - condition_plan.risk_before.worst_case_loss_usdc
+                projected_condition_risk.worst_case_loss_usdc
+                - incumbent_condition_risk
+            )
+            allow_pinned_buy_intent = (
+                not portfolio_baseline_incomplete
+                and market.market_id not in quarantined_markets
+                and (
+                    (
+                        not portfolio_baseline_over_limit
+                        and not condition_baseline_over_limit
+                        and market.phase_decision.phase is MarketPhase.NORMAL
+                    )
+                    or market.market_id in global_baseline.risk_reducing_buy_markets
+                )
             )
             buy_notional_total = sum(
-                intent.price * intent.size
+                float(intent.maximum_notional_usdc or intent.price * intent.size)
                 for intent in condition_plan.intents
                 if intent.side == "BUY"
             )
@@ -3124,6 +3591,7 @@ class MarketMakerWorker:
                         side=intent.side,
                         price=intent.price,
                         size=intent.size,
+                        maximum_notional_usdc=intent.maximum_notional_usdc,
                         purpose=intent.purpose,
                         expected_ev_lcb=economics.expected_net_ev_lcb_usdc,
                         production_evidence_complete=(
@@ -3134,12 +3602,25 @@ class MarketMakerWorker:
                         ),
                         phase=condition_plan.phase,
                         condition_risk_permitted=(
-                            condition_plan.risk_after.worst_case_loss_usdc
+                            intent.side == "SELL"
+                            or projected_condition_risk.worst_case_loss_usdc
                             <= condition_planner.max_condition_loss_usdc + 1e-9
+                            or (
+                                condition_plan.phase is MarketPhase.REDUCE_ONLY
+                                and projected_condition_risk.worst_case_loss_usdc
+                                <= incumbent_condition_risk + 1e-9
+                            )
                         ),
                         portfolio_risk_permitted=(
-                            portfolio_worst_case_loss
-                            <= self.config.maker_max_portfolio_worst_loss_usdc + 1e-9
+                            intent.side == "SELL"
+                            or (
+                                not portfolio_baseline_incomplete
+                                and (
+                                    portfolio_worst_case_loss
+                                    <= self.config.maker_max_portfolio_worst_loss_usdc + 1e-9
+                                    or incremental_portfolio_risk <= 1e-9
+                                )
+                            )
                         ),
                         health=token_health[token_id],
                         book=book,
@@ -3150,7 +3631,7 @@ class MarketMakerWorker:
                 ]
                 risk_delta_by_side: dict[str, float] = {}
                 token_buy_notional = sum(
-                    intent.price * intent.size
+                    float(intent.maximum_notional_usdc or intent.price * intent.size)
                     for intent in intents_by_token[token_id]
                     if intent.side == "BUY"
                 )
@@ -3179,6 +3660,7 @@ class MarketMakerWorker:
                         now=now,
                         risk_delta_by_side=risk_delta_by_side,
                         capital_cost_usdc_per_second=capital_opportunity_cost_rate,
+                        allow_pinned_buy_intent=allow_pinned_buy_intent,
                     )
                 )
                 canceled += old_canceled
@@ -3191,7 +3673,15 @@ class MarketMakerWorker:
                         continue
                     if side in kept or side not in add_sides:
                         continue
-                    incremental_risk = price * size if side == "BUY" else 0.0
+                    proposed_notional = (
+                        float(active_intent.maximum_notional_usdc or price * size)
+                        if side == "BUY"
+                        else 0.0
+                    )
+                    incremental_risk = max(
+                        0.0,
+                        proposed_notional - incumbent_buy_notional.get(token_id, 0.0),
+                    )
                     if inventory_total + committed_notional + incremental_risk > self.config.maker_max_total_exposure_usdc:
                         continue
                     best_bid = book.best_bid()
@@ -3224,7 +3714,7 @@ class MarketMakerWorker:
                             "expected_net_ev_lcb_usdc": economics.expected_net_ev_lcb_usdc,
                             "expected_value_eligible": economics.expected_value_eligible,
                             "market_phase": condition_plan.phase.value,
-                            "condition_worst_case_loss_usdc": condition_plan.risk_after.worst_case_loss_usdc,
+                            "condition_worst_case_loss_usdc": projected_condition_risk.worst_case_loss_usdc,
                             "quote_intent_id": active_intent.intent_id,
                             "quote_intent_revision_id": active_intent.revision_id,
                             "quote_intent_purpose": active_intent.purpose.value,
@@ -3237,6 +3727,11 @@ class MarketMakerWorker:
                     submitted += int(ok)
                     if ok:
                         committed_notional += incremental_risk
+                        if side == "BUY":
+                            incumbent_buy_notional[token_id] = max(
+                                incumbent_buy_notional.get(token_id, 0.0),
+                                proposed_notional,
+                            )
                     errors += int(not ok and reason not in {"insufficient confirmed maker inventory"})
                 details.append({
                     "market_id": market.market_id, "token_id": token_id,
@@ -3271,8 +3766,8 @@ class MarketMakerWorker:
                     "market_phase": condition_plan.phase.value,
                     "phase_policy_version": market.phase_decision.policy_version,
                     "safe_cutoff": market.risk_cutoff,
-                    "condition_risk_before": condition_plan.risk_before.worst_case_loss_usdc,
-                    "condition_risk_after": condition_plan.risk_after.worst_case_loss_usdc,
+                    "condition_risk_before": incumbent_condition_risk,
+                    "condition_risk_after": projected_condition_risk.worst_case_loss_usdc,
                     "complete_set_bid_edge": condition_plan.complete_set_bid_edge,
                     "condition_plan_reasons": list(condition_plan.reasons),
                     "shadow_bootstrap": bool(

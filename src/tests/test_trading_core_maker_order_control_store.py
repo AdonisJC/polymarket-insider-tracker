@@ -98,7 +98,12 @@ class MakerOrderControlStoreTests(unittest.TestCase):
         )
         return order_id
 
-    def _decision(self, *, working: bool = False) -> tuple[str, OrderLifecycleState]:
+    def _decision(
+        self,
+        *,
+        working: bool = False,
+        case: str = "",
+    ) -> tuple[str, OrderLifecycleState]:
         order_id = self._working_order() if working else ""
         state = OrderLifecycleState(
             health=HealthState.HEALTHY,
@@ -121,9 +126,22 @@ class MakerOrderControlStoreTests(unittest.TestCase):
             observed_at=NOW,
             intent_revision_id=self.revision_id,
             order_id=order_id or None,
-            details={"case": "working" if working else "new"},
+            details={"case": case or ("working" if working else "new")},
         )
         return decision_id, state
+
+    def _prepared_submit(self, *, case: str) -> tuple[str, dict]:
+        decision_id, _ = self._decision(case=case)
+        prepared = self.store.prepare_submit(
+            decision_id=decision_id,
+            mode=ExecutionMode.SHADOW,
+            intent=self.intent,
+            size=self.intent.target_remaining_size,
+            queue_ahead=100.0,
+            diagnostics={"case": case},
+            now=NOW,
+        )
+        return decision_id, prepared
 
     def test_migration_12_has_only_control_plane_tables_and_is_repeatable(self) -> None:
         self.db.migrate()
@@ -191,6 +209,22 @@ class MakerOrderControlStoreTests(unittest.TestCase):
             ),
             risk_reducing.revision_id,
         )
+
+    def test_legacy_intent_without_placement_risk_contract_fails_closed(self) -> None:
+        # Simulate an immutable row written by the pre-v5.1.2 binary.  Dropping
+        # the trigger is confined to this disposable fixture; production rows
+        # remain append-only and are retained as non-executable audit evidence.
+        conn = self.db.connect()
+        try:
+            conn.execute("DROP TRIGGER trg_maker_quote_intent_no_update")
+            conn.execute(
+                "UPDATE maker_quote_intent SET payload_json='{}' WHERE revision_id=?",
+                (self.revision_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertIsNone(self.store.quote_intent(self.revision_id))
 
     def test_decision_references_existing_order_ledger_and_is_immutable(self) -> None:
         decision_id, state = self._decision(working=True)
@@ -267,33 +301,15 @@ class MakerOrderControlStoreTests(unittest.TestCase):
             )
 
     def test_command_outbox_transition_graph_and_restart_enumeration(self) -> None:
-        decision_id, _ = self._decision()
-        prepared_order = self._working_order()
-        pending = self.store.create_command(
-            decision_id=decision_id,
-            command_type=ExecutionCommandType.SUBMIT,
-            order_id=prepared_order,
-            idempotency_key="submit-pending",
-            payload={"price": 0.40},
-            now=NOW,
-        )
-        dispatching = self.store.create_command(
-            decision_id=decision_id,
-            command_type=ExecutionCommandType.SUBMIT,
-            order_id=prepared_order,
-            idempotency_key="submit-dispatching",
-            now=NOW + timedelta(seconds=1),
-        )
+        _, pending_prepared = self._prepared_submit(case="pending")
+        pending = str(pending_prepared["command_id"])
+        _, dispatching_prepared = self._prepared_submit(case="dispatching")
+        dispatching = str(dispatching_prepared["command_id"])
         self.store.transition_command(
             dispatching, ExecutionCommandStatus.DISPATCHING, now=NOW + timedelta(seconds=2),
         )
-        unknown = self.store.create_command(
-            decision_id=decision_id,
-            command_type=ExecutionCommandType.SUBMIT,
-            order_id=prepared_order,
-            idempotency_key="submit-unknown",
-            now=NOW + timedelta(seconds=3),
-        )
+        _, unknown_prepared = self._prepared_submit(case="unknown")
+        unknown = str(unknown_prepared["command_id"])
         self.store.transition_command(
             unknown, ExecutionCommandStatus.DISPATCHING, now=NOW + timedelta(seconds=4),
         )
@@ -303,24 +319,14 @@ class MakerOrderControlStoreTests(unittest.TestCase):
             error="venue timeout; outcome unknown",
             now=NOW + timedelta(seconds=5),
         )
-        acked = self.store.create_command(
-            decision_id=decision_id,
-            command_type=ExecutionCommandType.SUBMIT,
-            order_id=prepared_order,
-            idempotency_key="submit-acked",
-            now=NOW + timedelta(seconds=6),
-        )
+        _, acked_prepared = self._prepared_submit(case="acked")
+        acked = str(acked_prepared["command_id"])
         self.store.transition_command(acked, ExecutionCommandStatus.DISPATCHING)
         self.store.transition_command(
             acked, ExecutionCommandStatus.ACKED, response={"order_id": "venue-1"},
         )
-        failed = self.store.create_command(
-            decision_id=decision_id,
-            command_type=ExecutionCommandType.SUBMIT,
-            order_id=prepared_order,
-            idempotency_key="submit-failed",
-            now=NOW + timedelta(seconds=7),
-        )
+        _, failed_prepared = self._prepared_submit(case="failed")
+        failed = str(failed_prepared["command_id"])
         self.store.transition_command(
             failed, ExecutionCommandStatus.FAILED, error="preflight rejected",
         )
@@ -341,14 +347,8 @@ class MakerOrderControlStoreTests(unittest.TestCase):
         self.assertEqual(by_id[unknown]["status"], ExecutionCommandStatus.UNKNOWN.value)
 
     def test_invalid_command_transition_and_terminal_mutation_are_blocked(self) -> None:
-        decision_id, _ = self._decision()
-        prepared_order = self._working_order()
-        command_id = self.store.create_command(
-            decision_id=decision_id,
-            command_type=ExecutionCommandType.SUBMIT,
-            order_id=prepared_order,
-            idempotency_key="invalid-transition",
-        )
+        _, prepared = self._prepared_submit(case="invalid-transition")
+        command_id = str(prepared["command_id"])
         with self.assertRaises(sqlite3.IntegrityError):
             self.store.transition_command(command_id, ExecutionCommandStatus.ACKED)
         self.store.transition_command(command_id, ExecutionCommandStatus.DISPATCHING)
@@ -368,31 +368,55 @@ class MakerOrderControlStoreTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_command_idempotency_key_cannot_change_immutable_payload(self) -> None:
-        decision_id, _ = self._decision()
-        prepared_order = self._working_order()
-        first = self.store.create_command(
+    def test_submit_preparation_is_atomic_and_idempotent(self) -> None:
+        decision_id, _ = self._decision(case="stable-submit")
+        first = self.store.prepare_submit(
             decision_id=decision_id,
-            command_type=ExecutionCommandType.SUBMIT,
-            order_id=prepared_order,
-            idempotency_key="stable-command",
-            payload={"price": 0.40},
+            mode=ExecutionMode.SHADOW,
+            intent=self.intent,
+            size=self.intent.target_remaining_size,
+            queue_ahead=100.0,
+            diagnostics={"case": "stable-submit"},
+            now=NOW,
         )
-        replay = self.store.create_command(
+        replay = self.store.prepare_submit(
             decision_id=decision_id,
-            command_type=ExecutionCommandType.SUBMIT,
-            order_id=prepared_order,
-            idempotency_key="stable-command",
-            payload={"price": 0.40},
+            mode=ExecutionMode.SHADOW,
+            intent=self.intent,
+            size=self.intent.target_remaining_size,
+            queue_ahead=100.0,
+            diagnostics={"case": "stable-submit"},
+            now=NOW,
         )
-        self.assertEqual(replay, first)
-        with self.assertRaises(ImmutableControlConflict):
-            self.store.create_command(
+        self.assertEqual(replay["order_id"], first["order_id"])
+        self.assertEqual(replay["command_id"], first["command_id"])
+        self.assertTrue(replay["replayed"])
+        conn = self.db.connect_read_only()
+        try:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM maker_order WHERE order_id=?",
+                    (first["order_id"],),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM maker_execution_command WHERE decision_id=?",
+                    (decision_id,),
+                ).fetchone()[0],
+                1,
+            )
+        finally:
+            conn.close()
+        with self.assertRaises(ValueError):
+            self.store.prepare_submit(
                 decision_id=decision_id,
-                command_type=ExecutionCommandType.SUBMIT,
-                order_id=prepared_order,
-                idempotency_key="stable-command",
-                payload={"price": 0.41},
+                mode=ExecutionMode.SHADOW,
+                intent=self.intent,
+                size=self.intent.target_remaining_size,
+                queue_ahead=100.0,
+                diagnostics={"quote_intent_revision_id": "forged"},
             )
 
     def test_keep_decision_cannot_emit_an_execution_command(self) -> None:

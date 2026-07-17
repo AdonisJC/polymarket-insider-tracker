@@ -128,6 +128,7 @@ class QuoteIntent:
     evidence_version: str
     watermark_identity: str
     placement_price: float | None = None
+    maximum_notional_usdc: float | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -181,6 +182,24 @@ class QuoteIntent:
             raise ValueError("remaining sizes must be non-negative with a positive target and maximum")
         if not minimum_size <= target_size <= maximum_size:
             raise ValueError("remaining sizes must satisfy minimum <= target <= maximum")
+        if side == "BUY":
+            maximum_notional = (
+                placement_price * float(target_size)
+                if self.maximum_notional_usdc is None
+                else float(self.maximum_notional_usdc)
+            )
+            if (
+                not math.isfinite(maximum_notional)
+                or maximum_notional <= 0
+                or maximum_notional + 1e-9
+                < placement_price * float(target_size)
+            ):
+                raise ValueError(
+                    "BUY maximum_notional_usdc must cover the fresh placement"
+                )
+            object.__setattr__(self, "maximum_notional_usdc", maximum_notional)
+        elif self.maximum_notional_usdc is not None:
+            raise ValueError("SELL intents do not authorize new notional risk")
 
         ev_lcb = _decimal(self.expected_net_ev_lcb_usdc, "expected EV LCB")
         if purpose is QuotePurpose.ENTRY and ev_lcb <= 0:
@@ -249,6 +268,10 @@ class QuoteIntent:
             "intent_id": self.intent_id,
             "price_range": dict(self.price_range.identity_payload()),
             "placement_price": _canonical_number(float(self.placement_price)),
+            "maximum_notional_usdc": (
+                _canonical_number(float(self.maximum_notional_usdc))
+                if self.maximum_notional_usdc is not None else None
+            ),
             "minimum_remaining_size": _canonical_number(self.minimum_remaining_size),
             "target_remaining_size": _canonical_number(self.target_remaining_size),
             "maximum_remaining_size": _canonical_number(self.maximum_remaining_size),

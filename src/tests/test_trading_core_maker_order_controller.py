@@ -38,6 +38,7 @@ def _intent(**changes) -> QuoteIntent:
         "side": "BUY",
         "purpose": QuotePurpose.ENTRY,
         "price_range": PriceTickRange(0.44, 0.46, 0.01),
+        "placement_price": 0.45,
         "minimum_remaining_size": 8.0,
         "target_remaining_size": 10.0,
         "maximum_remaining_size": 12.0,
@@ -164,6 +165,58 @@ class MakerOrderControllerTests(unittest.TestCase):
         self.assertEqual(result.lifecycle.action, LifecycleAction.CANCEL)
         self.assertEqual(result.lifecycle.reason, DecisionReason.NO_ACTIVE_INTENT)
 
+    def test_incumbent_inside_price_band_still_obeys_buy_notional_authority(self):
+        intent = _intent(
+            price_range=PriceTickRange(0.46, 0.49, 0.01),
+            placement_price=0.48,
+            target_remaining_size=10.0,
+            maximum_remaining_size=12.0,
+            maximum_notional_usdc=5.0,
+        )
+        permitted = control_maker_order(_state(
+            intent=intent,
+            working_order=_working(price=0.49, remaining_size=10.2),
+            keep_value_inputs=None,
+            replacement_value_inputs=None,
+        ))
+        breached = control_maker_order(_state(
+            intent=intent,
+            working_order=_working(price=0.49, remaining_size=10.3),
+            keep_value_inputs=None,
+            replacement_value_inputs=None,
+        ))
+        self.assertEqual(permitted.lifecycle.action, LifecycleAction.FREEZE)
+        self.assertEqual(permitted.lifecycle.reason, DecisionReason.VALUATION_UNAVAILABLE)
+        self.assertEqual(breached.lifecycle.action, LifecycleAction.CANCEL)
+        self.assertEqual(breached.lifecycle.reason, DecisionReason.RISK_LIMIT_BREACH)
+
+    def test_rounding_tail_drift_keeps_queue_until_the_plan_budget_really_falls(self):
+        stable_budget = _intent(
+            price_range=PriceTickRange(0.55, 0.57, 0.01),
+            placement_price=0.56,
+            minimum_remaining_size=8.0,
+            target_remaining_size=8.92,
+            maximum_remaining_size=9.0,
+            maximum_notional_usdc=5.0,
+        )
+        incumbent = _working(price=0.57, remaining_size=8.77)
+        kept = control_maker_order(_state(
+            intent=stable_budget,
+            working_order=incumbent,
+            keep_value_inputs=None,
+            replacement_value_inputs=None,
+        ))
+        reduced_budget = replace(stable_budget, maximum_notional_usdc=4.998)
+        canceled = control_maker_order(_state(
+            intent=reduced_budget,
+            working_order=incumbent,
+            keep_value_inputs=None,
+            replacement_value_inputs=None,
+        ))
+        self.assertEqual(kept.lifecycle.action, LifecycleAction.FREEZE)
+        self.assertEqual(canceled.lifecycle.action, LifecycleAction.CANCEL)
+        self.assertEqual(canceled.lifecycle.reason, DecisionReason.RISK_LIMIT_BREACH)
+
     def test_version_or_watermark_change_is_hard_cancel(self):
         version = control_maker_order(_state(
             working_order=_working(strategy_version="old"),
@@ -207,6 +260,8 @@ class MakerOrderControllerTests(unittest.TestCase):
             _state(keep_value_inputs=_value(price=0.44))
         with self.assertRaises(ValueError):
             _state(replacement_value_inputs=_value(price=0.47))
+        with self.assertRaises(ValueError):
+            _state(replacement_value_inputs=_value(price=0.44))
         with self.assertRaises(ValueError):
             _state(working_order=None, keep_value_inputs=_value())
 
