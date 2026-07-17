@@ -2,7 +2,7 @@
 
 ## 2026-07-17 maker-condition-v5 queue-aware control
 
-- Production release: `20260717-maker-condition-v5.1-final`.
+- Production release: `20260717-maker-condition-v5.1.1-final`.
 - Strategy/data identities advance to `maker-condition-v5 / maker-feed-v5:<profile fingerprint>` with evidence profile schema 10. v4 remains immutable historical evidence.
 - Schema 12 adds the quote-intent, lifecycle-decision and execution-command control plane; schema 13 adds immutable Live arm reservations; schema 14 adds content-hashed frozen Shadow markout model artifacts. Existing order, fill, inventory and PnL ledgers remain authoritative.
 - Exact-target re-quoting is replaced by queue-preserving Intent envelopes and one lifecycle controller. Short feed interruptions freeze mutations while the last trustworthy book remains inside the existing stale bound.
@@ -11,7 +11,7 @@
 - Research and production evidence are separate generations. Production can only read an immutable artifact containing exact Shadow sample IDs, absolute training bounds and a content hash, with Research disabled; its financial evidence starts from zero. A predeclared side/price-decile stratum permits supported new tokens without learning on production outcomes.
 - `/api/maker-v5` is the current Dashboard endpoint; `/api/maker-v4` remains a compatibility alias.
 - Deployment remains Shadow-only. Live must not be enabled until the independent v5 Admission and separately authorized tiny-live canary pass.
-- Pre-deployment verification: 295 tests, Python compilation, JavaScript syntax, repeated schema-14 migration, SQLite `quick_check`, Git whitespace checks and CodeGraph sync all passed.
+- Pre-deployment verification: 296 tests, Python compilation, JavaScript syntax, repeated schema-14 migration, SQLite `quick_check`, Git whitespace checks and CodeGraph sync all passed.
 - v5.1 closes the production-observed dual-price-authority defect: a fresh order, its queue estimate, risk notional, outbox payload and venue request are now derived only from the same immutable `QuoteIntent` revision. Raw condition-plan prices cannot bypass tick alignment, and lifecycle validation rejects prices that are numerically inside an envelope but off tick.
 
 ## 2026-07-16 maker-condition-v4 observability dashboard
@@ -103,7 +103,7 @@ Target host: Ubuntu 22.04 x64 (神舟 mini PC)
 3. `shared/polymarket-smart-money.env` contains required settings
 4. `systemctl list-timers 'polymarket*'` shows active timers
 5. `curl -s http://100.76.34.30:8787/api/overview` returns JSON with `mode: shadow`; Dashboard is not listening on LAN/wildcard addresses
-6. `python -m unittest discover -s src/tests` passes (295 tests at the v5.1 release)
+6. `python -m unittest discover -s src/tests` passes (296 tests at the v5.1.1 release)
 7. `journalctl -u polymarket-trading-core-onchain-cache.service -n 5` shows `confirmed_cache_complete: true`
 
 ## r23 promotion contract

@@ -25,6 +25,11 @@ queue estimate、risk notional、`maker_order`、execution outbox 和 venue requ
 集合上。这样可以从结构上阻止“控制器授权已对齐价格、执行层却提交原始浮点价格”
 导致的周期性撤挂和队列重置。
 
+Intent 显式区分 fresh-order `placement_price` 与 incumbent hard safe envelope。
+placement 的轻微漂移属于软优化，不会自动撤销仍合法、仍 post-only 的旧单；旧单只有
+越过当前 post-only 上/下界、Tick 失效、风险门失败或 continuation UCB 已证实为负时
+才立即撤销。替换仍须满足扣除队列损失后的增量 LCB 并完成连续确认。
+
 ## 2. 不变量
 
 - 现有 `maker_order / maker_fill / maker_inventory_versioned / maker_metric_snapshot` 仍是唯一订单、成交、库存和 PnL 账本；v5 不建立第二套财务账。

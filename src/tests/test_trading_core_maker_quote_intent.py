@@ -151,6 +151,18 @@ class QuoteIntentTests(unittest.TestCase):
         self.assertTrue(buy.price_range.contains(buy.placement_price))
         self.assertTrue(sell.price_range.contains(sell.placement_price))
 
+        interior = make_intent(
+            price_range=PriceTickRange(0.46, 0.49, 0.01),
+            placement_price=0.48,
+        )
+        self.assertEqual(interior.placement_price, 0.48)
+        self.assertEqual(interior.revision_payload()["placement_price"], "0.48")
+        with self.assertRaises(ValueError):
+            make_intent(
+                price_range=PriceTickRange(0.46, 0.49, 0.01),
+                placement_price=0.485,
+            )
+
     def test_rejects_unsafe_entry_or_invalid_sizes(self) -> None:
         invalid = (
             {"side": "SELL"},

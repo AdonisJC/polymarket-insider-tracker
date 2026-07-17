@@ -1312,7 +1312,7 @@ class TestMakerDurability(unittest.TestCase):
             intent = QuoteIntent(
                 market_id="m1", event_id="event-1", token_id="yes",
                 complement_token_id="no", side="BUY", purpose=QuotePurpose.ENTRY,
-                price_range=PriceTickRange(.56, .57, .01),
+                price_range=PriceTickRange(.56, .58, .01), placement_price=.57,
                 minimum_remaining_size=8.0, target_remaining_size=8.68,
                 maximum_remaining_size=9.0, expected_net_ev_lcb_usdc=.01,
                 condition_risk_permitted=True, portfolio_risk_permitted=True,

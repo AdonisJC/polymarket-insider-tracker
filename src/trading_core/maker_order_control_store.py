@@ -120,7 +120,13 @@ class MakerOrderControlStore:
         normalized_mode = _maker_mode(mode)
         if not isinstance(intent, QuoteIntent):
             raise ValueError("intent must be a QuoteIntent")
-        payload_json = stable_json(dict(metadata or {}))
+        metadata_payload = dict(metadata or {})
+        if "placement_price" in metadata_payload:
+            raise ValueError("placement_price is reserved QuoteIntent metadata")
+        payload_json = stable_json({
+            **metadata_payload,
+            "placement_price": intent.placement_price,
+        })
         values = (
             intent.revision_id,
             intent.intent_id,
@@ -298,6 +304,10 @@ class MakerOrderControlStore:
             conn.close()
         if row is None:
             return None
+        try:
+            payload = json.loads(str(row["payload_json"] or "{}"))
+        except (TypeError, json.JSONDecodeError):
+            payload = {}
         return QuoteIntent(
             market_id=str(row["market_id"]),
             event_id=str(row["event_id"]),
@@ -322,6 +332,11 @@ class MakerOrderControlStore:
             strategy_version=str(row["strategy_version"]),
             evidence_version=str(row["evidence_version"]),
             watermark_identity=str(row["watermark_identity"]),
+            placement_price=(
+                float(payload["placement_price"])
+                if payload.get("placement_price") is not None
+                else None
+            ),
         )
 
     def create_command(

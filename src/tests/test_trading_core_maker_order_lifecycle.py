@@ -59,6 +59,22 @@ class MakerOrderLifecycleTests(unittest.TestCase):
         self.assertEqual(result.reason, DecisionReason.PRICE_OUTSIDE_INTENT)
         self.assertFalse(result.price_within_intent)
 
+    def test_safe_incumbent_survives_one_tick_preferred_price_drift(self) -> None:
+        drifted = QuoteIntentEnvelope(
+            0.46, 0.48, 0.49, 8.0, 10.0, 12.0, tick_size=0.01,
+        )
+        result = decide_order_lifecycle(working(
+            intent=drifted,
+            order_price=0.49,
+            keep_value_lcb=None,
+            keep_value_ucb=None,
+            replacement_value_lcb=None,
+            replacement_advantage_lcb=None,
+        ))
+        self.assertEqual(result.action, LifecycleAction.FREEZE)
+        self.assertEqual(result.reason, DecisionReason.VALUATION_UNAVAILABLE)
+        self.assertTrue(result.price_within_intent)
+
     def test_confirmed_positive_incremental_advantage_replaces(self) -> None:
         result = decide_order_lifecycle(working(
             replacement_value_lcb=0.09,

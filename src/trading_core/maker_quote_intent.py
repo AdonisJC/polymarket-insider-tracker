@@ -127,6 +127,7 @@ class QuoteIntent:
     strategy_version: str
     evidence_version: str
     watermark_identity: str
+    placement_price: float | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -163,6 +164,16 @@ class QuoteIntent:
 
         if not isinstance(self.price_range, PriceTickRange):
             raise ValueError("price_range must be a PriceTickRange")
+        placement_price = (
+            self.price_range.maximum
+            if self.placement_price is None and side == "BUY"
+            else self.price_range.minimum
+            if self.placement_price is None
+            else float(self.placement_price)
+        )
+        if not self.price_range.contains(placement_price):
+            raise ValueError("placement_price must be an authorized price tick")
+        object.__setattr__(self, "placement_price", placement_price)
         minimum_size = _decimal(self.minimum_remaining_size, "minimum remaining size")
         target_size = _decimal(self.target_remaining_size, "target remaining size")
         maximum_size = _decimal(self.maximum_remaining_size, "maximum remaining size")
@@ -208,23 +219,6 @@ class QuoteIntent:
         return self.condition_risk_permitted and self.portfolio_risk_permitted
 
     @property
-    def placement_price(self) -> float:
-        """Return the one canonical price authorized for a fresh order.
-
-        The rest of ``price_range`` is a keep envelope for an incumbent.  A
-        fresh BUY is placed at its highest authorized tick and a fresh SELL at
-        its lowest authorized tick.  Keeping this derivation on the immutable
-        intent prevents strategy-plan floats from becoming a second execution
-        authority.
-        """
-
-        return (
-            self.price_range.maximum
-            if self.side == "BUY"
-            else self.price_range.minimum
-        )
-
-    @property
     def placement_size(self) -> float:
         """Return the canonical remaining size authorized for a fresh order."""
 
@@ -254,6 +248,7 @@ class QuoteIntent:
         return {
             "intent_id": self.intent_id,
             "price_range": dict(self.price_range.identity_payload()),
+            "placement_price": _canonical_number(float(self.placement_price)),
             "minimum_remaining_size": _canonical_number(self.minimum_remaining_size),
             "target_remaining_size": _canonical_number(self.target_remaining_size),
             "maximum_remaining_size": _canonical_number(self.maximum_remaining_size),

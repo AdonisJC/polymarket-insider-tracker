@@ -1582,10 +1582,20 @@ class MarketMakerWorker:
         )
         if side == "BUY":
             minimum = max(tick, self._aligned_price(preferred - allowed_width, tick, upward=True))
-            maximum = preferred
+            best_ask = book.best_ask()
+            post_only_ceiling = (
+                self._aligned_price(best_ask.price - tick, tick)
+                if best_ask is not None else preferred
+            )
+            maximum = min(1.0 - tick, max(preferred, post_only_ceiling))
             maximum_size = max(size, self.config.maker_order_size_usdc / minimum)
         else:
-            minimum = preferred
+            best_bid = book.best_bid()
+            post_only_floor = (
+                self._aligned_price(best_bid.price + tick, tick, upward=True)
+                if best_bid is not None else preferred
+            )
+            minimum = max(tick, min(preferred, post_only_floor))
             maximum = min(1.0 - tick, self._aligned_price(preferred + allowed_width, tick))
             maximum_size = max(size, inventory_shares)
         minimum = round(minimum, 12)
@@ -1649,6 +1659,7 @@ class MarketMakerWorker:
             strategy_version=self.config.maker_strategy_version,
             evidence_version=self.config.maker_evidence_version,
             watermark_identity=watermark_identity,
+            placement_price=preferred,
         )
 
     def _queue_flow_evidence(
@@ -2341,7 +2352,7 @@ class MarketMakerWorker:
         token_id = intent.token_id
         complement = intent.complement_token_id
         side = intent.side
-        price = intent.placement_price
+        price = float(intent.placement_price)
         size = intent.placement_size
         if market.market_id != intent.market_id:
             return False, "quote intent market identity mismatch"

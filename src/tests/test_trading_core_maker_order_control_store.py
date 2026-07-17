@@ -154,6 +154,9 @@ class MakerOrderControlStoreTests(unittest.TestCase):
             metadata={"source": "test"},
         )
         self.assertEqual(replay, self.revision_id)
+        loaded = self.store.quote_intent(self.revision_id)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.placement_price, self.intent.placement_price)
         with self.assertRaises(ImmutableControlConflict):
             self.store.record_quote_intent(
                 mode=ExecutionMode.SHADOW,
