@@ -1,8 +1,10 @@
 # Polymarket 做市系统项目指南
 
-> 最后更新：2026-07-16
+> 最后更新：2026-07-17
 > 适用部署：神舟主机 `/srv/polymarket-insider-tracker`
-> 当前版本：maker-condition-v4（condition 联合报价、结构化阶段和事件级盈利证据）
+> 当前版本：maker-condition-v5（condition 联合风险、队列感知订单生命周期和事务执行闭环）
+
+v5 的完整设计、不变量、研究/正式证据代际切换、回放与 Live 准入见 `docs/MAKER_V5_QUEUE_AWARE_CONTROL.md`。v4 章节保留为历史基线；v4 证据不得混入 v5。
 
 ---
 
@@ -153,11 +155,12 @@ PROPOSED → RISK_RESERVED → PREFLIGHT_OK → SUBMITTING
 | /api/audit | audit-state.json | 审计结果 |
 | /api/services | systemctl | 服务状态 |
 | /api/maker | maker-state.json | 做市状态 |
-| /api/maker-v4 | maker 状态 + v4 精确分区 SQLite 投影 | 前向准入、markout、event episode、风险、订单和局部隔离原因 |
+| /api/maker-v5 | maker 状态 + v5 精确分区 SQLite 投影 | 前向准入、队列控制、markout、event episode、风险、订单和局部隔离原因 |
+| /api/maker-v4 | 兼容别名 | 返回同一份当前 v5 投影，供旧客户端过渡 |
 
 ### 6.2 前端
 
-- `dashboard/index.html` — 4 个 v4 观测面：前向准入、成交证据、风险与订单、系统健康
+- `dashboard/index.html` — 4 个 v5 观测面：前向准入、成交证据、风险与订单、系统健康
 - `dashboard/assets/app.js` — 每 10 秒并行消费 4 个有界端点，不再拉取 `/api/all` 全量聚合
 - `dashboard/assets/style.css` — 桌面与移动端自适应的深色控制台设计系统
 
@@ -250,10 +253,10 @@ python scripts/trading_core.py market-make-once
 
 # Dashboard API 测试
 curl http://localhost:8787/api/overview
-curl http://localhost:8787/api/maker-v4
+curl http://localhost:8787/api/maker-v5
 ```
 
-## 10. maker-condition-v4 当前结论
+## 10. maker-condition-v5 当前结论
 
 - 生产运行：CLOB、Dashboard、Maker Shadow 正常常驻，Maker Admission 定时器已启用；认证 Maker User Stream 在 Shadow 阶段按设计停用。
 - Shadow 行为：使用真实公开成交、下单时队列前置量和严格价格穿透规则，通过 `trade-through-queue-v2-atomic-application` 原子生成 Fill；禁止无库存裸 SELL，跨数据缺口订单不得补记 Fill。
@@ -261,5 +264,5 @@ curl http://localhost:8787/api/maker-v4
 - 故障边界：当前连接 epoch 的 Token 快照、真实盘口新鲜度和双边深度同时通过才可报价；单市场异常只撤对应 YES/NO，账户/用户流/未知订单才触发全局 kill switch。
 - 性能与稳定性：WebSocket 事件使用 `0.5s / 1000 events / 500 frames` 有界微批并与 shard 水位单事务落库；REST 每分钟最多渐进补偿 6 个 Token、单请求 3 秒，不能拖住健康市场。稳定报价保留队列位置，默认每 `5s` 发起下一次检查。
 - 安全状态：Live 开关关闭；总资金占用仍有 `100 USDC` 硬上限，另有 `10 USDC/condition` 与 `40 USDC/portfolio` 的终局部分成交最坏损失上限。
-- 当前阻断：33 个历史外部持仓已经闭环且 `unlinked_positions=0`。v4 是新证据代际，必须从零满足 28 天、500 Fill、50 个已闭合独立 event、日级和事件级正下界及去最大赢家后仍盈利。
-- 直接判断：系统已经具备可投产运行 Shadow 的完整风险与证据闭环，但“真正赚钱”仍必须由新的 v4 前向样本和后续 tiny-live canary 证明，不能由测试通过或历史 v3 PnL 推断。
+- 当前阻断：33 个历史外部持仓已经闭环且 `unlinked_positions=0`。v5 是新的队列感知证据代际，必须从零满足 28 天、500 Fill、50 个已闭合独立 event、日级和事件级正下界及去最大赢家后仍盈利；Research cohort 不计入生产准入。
+- 直接判断：系统已经具备可投产运行 Shadow 的风险、控制和证据闭环，但“真正赚钱”仍必须由干净的 v5 production cohort 和后续 tiny-live canary 证明，不能由测试通过或历史 PnL 推断。

@@ -227,9 +227,9 @@ class TestEventAdmissionStatistics(unittest.TestCase):
 
     def test_v4_defaults_start_a_new_evidence_generation(self):
         config = CoreConfig()
-        self.assertEqual(config.maker_strategy_version, "maker-condition-v4")
-        self.assertEqual(config.maker_data_quality_version, "maker-feed-v4")
-        self.assertEqual(config.maker_evidence_profile["profile_schema"], 8)
+        self.assertEqual(config.maker_strategy_version, "maker-condition-v5")
+        self.assertEqual(config.maker_data_quality_version, "maker-feed-v5")
+        self.assertEqual(config.maker_evidence_profile["profile_schema"], 10)
         self.assertLess(
             config.maker_shadow_bootstrap_condition_loss_usdc,
             config.maker_max_condition_loss_usdc,

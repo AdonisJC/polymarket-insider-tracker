@@ -29,6 +29,24 @@ from .maker_executability import (
 )
 from .maker_market_selection import MakerMarketEconomicsSelector, MakerMarketStatistics
 from .maker_market_phase import MarketContext, MarketPhase, MarketPhaseDecision, MarketPhasePolicy
+from .maker_order_controller import (
+    MakerOrderController,
+    OrderControllerInput,
+    WorkingMakerOrder,
+)
+from .maker_order_control_store import (
+    ExecutionCommandStatus,
+    ExecutionCommandType,
+    MakerOrderControlStore,
+)
+from .maker_order_lifecycle import (
+    HealthState,
+    LifecycleAction,
+    OrderLifecycleState,
+    decide_order_lifecycle,
+)
+from .maker_order_value import OrderValueInputs, QueueEstimate, QueueFlowEvidence
+from .maker_quote_intent import PriceTickRange, QuoteIntent, QuotePurpose
 from .maker_store import IncompleteMakerValuationError, MakerStore
 from .market_lifecycle import MarketLifecycleStore, TerminalPayout
 from .market_maker import MarketMakerStrategy, estimate_sigma
@@ -51,6 +69,7 @@ _MARKET_HISTORY_MARGIN_SECONDS = 330
 _MAX_TOKEN_TRADE_HISTORY = 10_000
 _FILL_MARKOUT_HORIZONS = (1, 10, 60, 300)
 _FILL_MARKOUT_PROJECTOR = "actual-fill-markout-v1"
+_MARKOUT_MODEL_WINDOW_DAYS = 28
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +138,7 @@ class MarketMakerWorker:
         self.db = db or TradingCoreDB(config.core_db_path)
         self.db.migrate()
         self.store = MakerStore(self.db)
+        self.control_store = MakerOrderControlStore(self.db)
         self.lifecycle = MarketLifecycleStore(self.db)
         self.gate = MakerLiveGate(
             self.db, config.maker_strategy_version, config.maker_evidence_version,
@@ -152,7 +172,19 @@ class MarketMakerWorker:
             max_condition_loss_usdc=config.maker_shadow_bootstrap_condition_loss_usdc,
             min_complete_set_edge=config.maker_min_complete_set_edge,
         )
-        self._fill_markout_cache: dict[str, dict[int, list[float]]] = {}
+        # token -> side -> horizon -> (signed markout, historical fill price).
+        # Long-lived, side-conditioned evidence is deliberately separate from
+        # the short public-flow window used for queue depletion.
+        self._fill_markout_cache: dict[
+            str, dict[str, dict[int, list[tuple[float, float]]]]
+        ] = {}
+        # Frozen artifacts also expose a pre-registered hierarchical fallback:
+        # side/price plus phase/category/spread/queue/depth when supported.
+        # Exact-token evidence wins when sufficiently supported; unseen tokens
+        # may only use a supported frozen stratum, never production outcomes.
+        self._fill_markout_strata: dict[
+            tuple[object, ...], dict[int, list[tuple[float, float]]]
+        ] = {}
         self.rest_reconcile_interval = max(5.0, rest_reconcile_interval)
         self.rest_reconcile_max_tokens = max(1, int(rest_reconcile_max_tokens))
         self.rest_reconcile_timeout = max(0.25, float(rest_reconcile_timeout))
@@ -177,6 +209,331 @@ class MarketMakerWorker:
         self._hydrated_through_rowid = -1
         self._book_state_seen: dict[str, str] = {}
         self._terminal_payouts: dict[str, TerminalPayout] = {}
+        self._replacement_signals: dict[tuple[str, str], str] = {}
+
+    def _active_orders(self, token_id: str | None = None) -> list[dict[str, Any]]:
+        """Working orders owned by this exact execution partition."""
+
+        return self.store.active_orders(
+            token_id,
+            mode=self.config.mode,
+            strategy_version=self.config.maker_strategy_version,
+            data_quality_version=self.config.maker_evidence_version,
+        )
+
+    @staticmethod
+    def _response_order_id(row: Mapping[str, Any]) -> str:
+        return str(
+            row.get("order_id") or row.get("orderID") or row.get("id") or ""
+        )
+
+    def _cancel_is_confirmed(
+        self,
+        *,
+        response: Mapping[str, Any],
+        target_order_id: str,
+        token_id: str,
+    ) -> bool:
+        """Require explicit cancel acknowledgement or authenticated absence."""
+
+        status = str(response.get("status") or "").upper()
+        response_id = self._response_order_id(response)
+        if status in {"CANCELED", "CANCELLED"} and response_id == target_order_id:
+            return True
+        canceled = response.get("canceled") or response.get("cancelled") or ()
+        if isinstance(canceled, str):
+            canceled = (canceled,)
+        if isinstance(canceled, (list, tuple, set)) and target_order_id in {
+            str(value) for value in canceled
+        }:
+            return True
+        open_orders = self.venue.get_open_orders(token_id or None)
+        if not isinstance(open_orders, list):
+            raise RuntimeError("venue open-order reconciliation returned malformed data")
+        return target_order_id not in {
+            self._response_order_id(row)
+            for row in open_orders
+            if isinstance(row, Mapping)
+        }
+
+    def _handoff_stale_live_generations(self) -> tuple[list[dict[str, Any]], bool]:
+        """Account-level Live handoff without granting cross-partition trading."""
+
+        if self.config.mode is not ExecutionMode.LIVE:
+            return [], False
+        conn = self.db.connect_read_only()
+        try:
+            marks = ",".join("?" for _ in (
+                "PENDING", "RESTING", "PARTIAL", "CANCEL_PENDING", "ACK_UNKNOWN",
+            ))
+            rows = [dict(row) for row in conn.execute(
+                f"""SELECT * FROM maker_order
+                      WHERE mode='live' AND status IN ({marks})
+                        AND (strategy_version<>? OR data_quality_version<>?)
+                      ORDER BY created_at,order_id""",
+                (
+                    "PENDING", "RESTING", "PARTIAL", "CANCEL_PENDING", "ACK_UNKNOWN",
+                    self.config.maker_strategy_version,
+                    self.config.maker_evidence_version,
+                ),
+            ).fetchall()]
+        finally:
+            conn.close()
+        details: list[dict[str, Any]] = []
+        blocked = False
+        for order in rows:
+            if not str(order.get("exchange_order_id") or ""):
+                blocked = True
+                details.append({
+                    "reason": "stale Live generation lacks an exact venue order id",
+                    "order_id": str(order["order_id"]),
+                    "strategy_version": str(order["strategy_version"]),
+                    "evidence_version": str(order.get("data_quality_version") or ""),
+                })
+                continue
+            ok = self._cancel_one(order, reason="account-level Live generation handoff")
+            blocked = blocked or not ok
+            details.append({
+                "reason": (
+                    "stale Live generation order canceled"
+                    if ok else "stale Live generation cancel unresolved"
+                ),
+                "order_id": str(order["order_id"]),
+            })
+        conn = self.db.connect_read_only()
+        try:
+            unresolved = [dict(row) for row in conn.execute(
+                """SELECT c.command_id,c.order_id,o.status order_status
+                     FROM maker_execution_command c
+                     JOIN maker_order_decision d ON d.decision_id=c.decision_id
+                     LEFT JOIN maker_order o ON o.order_id=c.order_id
+                    WHERE d.mode='live'
+                      AND (d.strategy_version<>? OR d.evidence_version<>?)
+                      AND c.status IN ('PENDING','DISPATCHING','UNKNOWN')""",
+                (
+                    self.config.maker_strategy_version,
+                    self.config.maker_evidence_version,
+                ),
+            ).fetchall()]
+        finally:
+            conn.close()
+        for command in unresolved:
+            if str(command.get("order_status") or "") in {
+                "FILLED", "CANCELED", "REJECTED", "EXPIRED",
+            }:
+                self.control_store.transition_command(
+                    str(command["command_id"]),
+                    ExecutionCommandStatus.FAILED,
+                    error="account-level handoff confirmed no working exposure",
+                )
+                details.append({
+                    "reason": "stale Live execution command retired after handoff",
+                    "command_id": str(command["command_id"]),
+                })
+            else:
+                blocked = True
+                details.append({
+                    "reason": "stale Live execution command remains unresolved",
+                    "command_id": str(command["command_id"]),
+                })
+        return details, blocked
+
+    def _reconcile_unresolved_execution_commands(
+        self,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Resolve the durable outbox before any new exposure can be added."""
+
+        details: list[dict[str, Any]] = []
+        blocked = False
+        handoff_details, handoff_blocked = self._handoff_stale_live_generations()
+        details.extend(handoff_details)
+        blocked = blocked or handoff_blocked
+        conn = self.db.connect_read_only()
+        try:
+            orphan_prepared = [dict(row) for row in conn.execute(
+                """SELECT o.* FROM maker_order o
+                     WHERE o.mode=? AND o.strategy_version=?
+                       AND o.data_quality_version=? AND o.status='PENDING'
+                       AND NOT EXISTS(
+                           SELECT 1 FROM maker_execution_command c
+                           WHERE c.order_id=o.order_id AND c.command_type='SUBMIT'
+                       )""",
+                (
+                    self.config.mode.value,
+                    self.config.maker_strategy_version,
+                    self.config.maker_evidence_version,
+                ),
+            ).fetchall()]
+            reservations = [dict(row) for row in conn.execute(
+                """SELECT r.reservation_id,r.order_id,o.status
+                     FROM maker_live_arm_reservation r
+                     JOIN maker_order o ON o.order_id=r.order_id
+                    WHERE r.status='RESERVED' AND o.mode=?
+                      AND o.strategy_version=? AND o.data_quality_version=?""",
+                (
+                    self.config.mode.value,
+                    self.config.maker_strategy_version,
+                    self.config.maker_evidence_version,
+                ),
+            ).fetchall()]
+        finally:
+            conn.close()
+        for order in orphan_prepared:
+            order_id = str(order["order_id"])
+            self.store.transition(
+                order_id, "REJECTED",
+                "prepared order had no durable SUBMIT command",
+            )
+            if self.config.mode is ExecutionMode.LIVE:
+                self.gate.release_reservation(
+                    order_id=order_id,
+                    reason="prepared order had no durable SUBMIT command",
+                )
+            details.append({
+                "reason": "orphan prepared order retired",
+                "order_id": order_id,
+            })
+        for reservation in reservations:
+            status = str(reservation["status"])
+            reservation_id = str(reservation["reservation_id"])
+            if status in {"RESTING", "PARTIAL", "FILLED"}:
+                self.gate.finalize_reservation(reservation_id)
+                details.append({
+                    "reason": "accepted order reservation finalized during startup",
+                    "order_id": str(reservation["order_id"]),
+                })
+            elif status in {"REJECTED", "CANCELED", "EXPIRED"}:
+                self.gate.release_reservation(
+                    reservation_id=reservation_id,
+                    reason="terminal order reservation released during startup",
+                )
+                details.append({
+                    "reason": "terminal order reservation released during startup",
+                    "order_id": str(reservation["order_id"]),
+                })
+        for command in self.control_store.unresolved_commands(
+            mode=self.config.mode,
+            strategy_version=self.config.maker_strategy_version,
+            evidence_version=self.config.maker_evidence_version,
+            limit=1000,
+        ):
+            command_id = str(command["command_id"])
+            status = str(command["status"])
+            command_type = str(command["command_type"])
+            try:
+                payload = json.loads(str(command.get("payload_json") or "{}"))
+            except (TypeError, json.JSONDecodeError):
+                payload = {}
+            token_id = str(payload.get("token_id") or "")
+            order_id = str(command.get("order_id") or "")
+            try:
+                if status == ExecutionCommandStatus.PENDING.value:
+                    # PENDING proves dispatch never started.  A ledger row may
+                    # have been prepared immediately before a process death,
+                    # but no Venue side effect is credited.
+                    if command_type == ExecutionCommandType.SUBMIT.value and order_id:
+                        matching = next((
+                            order for order in self._active_orders(token_id or None)
+                            if str(order["order_id"]) == order_id
+                        ), None)
+                        if matching is not None and str(matching["status"]) == "PENDING":
+                            self.store.transition(
+                                order_id, "REJECTED",
+                                "undispatched outbox command recovered after restart",
+                            )
+                        if self.config.mode is ExecutionMode.LIVE:
+                            self.gate.release_reservation(
+                                order_id=order_id,
+                                reason="undispatched outbox command recovered after restart",
+                            )
+                    self.control_store.transition_command(
+                        command_id,
+                        ExecutionCommandStatus.FAILED,
+                        error="command was durably queued but never dispatched before restart",
+                    )
+                    details.append({
+                        "reason": "undispatched execution command retired",
+                        "command_id": command_id,
+                    })
+                    continue
+
+                if status == ExecutionCommandStatus.UNKNOWN.value:
+                    self.control_store.transition_command(
+                        command_id, ExecutionCommandStatus.DISPATCHING,
+                    )
+                if command_type == ExecutionCommandType.CANCEL.value and order_id:
+                    rows = [
+                        order for order in self._active_orders()
+                        if str(order["order_id"]) == order_id
+                    ]
+                    if rows:
+                        order = rows[0]
+                        if not str(order.get("exchange_order_id") or ""):
+                            raise RuntimeError(
+                                "exact cancel reconciliation requires exchange_order_id"
+                            )
+                        response = self.venue.cancel_order(
+                            str(order["exchange_order_id"]),
+                        )
+                        target_order_id = str(
+                            order["exchange_order_id"]
+                        )
+                        if not self._cancel_is_confirmed(
+                            response=response,
+                            target_order_id=target_order_id,
+                            token_id=str(order["token_id"]),
+                        ):
+                            raise RuntimeError("venue did not confirm cancel and order remains open")
+                        self.store.transition(
+                            order_id, "CANCELED",
+                            "unresolved cancel reconciled after restart",
+                            details=dict(response),
+                        )
+                    else:
+                        response = {"status": "already_terminal_or_absent"}
+                elif command_type == ExecutionCommandType.SUBMIT.value:
+                    # A submit with an unknown outcome cannot be resolved by a
+                    # broad token/account cancel without destroying unrelated
+                    # queues.  Keep it UNKNOWN and fail closed until an exact
+                    # client-order-id venue reconciliation is available.
+                    blocked = True
+                    details.append({
+                        "reason": "unknown submit requires exact venue reconciliation",
+                        "command_id": command_id,
+                        "token_id": token_id,
+                    })
+                    continue
+                else:
+                    blocked = True
+                    details.append({
+                        "reason": "unsupported unresolved command requires supervisor reconciliation",
+                        "command_id": command_id,
+                        "command_type": command_type,
+                    })
+                    continue
+                self.control_store.transition_command(
+                    command_id, ExecutionCommandStatus.ACKED, response=dict(response),
+                )
+                details.append({
+                    "reason": "unresolved execution command reconciled",
+                    "command_id": command_id,
+                    "command_type": command_type,
+                })
+            except Exception as exc:
+                blocked = True
+                try:
+                    if status == ExecutionCommandStatus.DISPATCHING.value:
+                        self.control_store.transition_command(
+                            command_id, ExecutionCommandStatus.UNKNOWN, error=str(exc),
+                        )
+                except Exception:
+                    pass
+                details.append({
+                    "reason": "execution command reconciliation failed",
+                    "command_id": command_id,
+                    "error": str(exc),
+                })
+        return details, blocked
 
     def _project_market_lifecycle(self, now: datetime) -> tuple[list[dict[str, Any]], bool]:
         try:
@@ -188,7 +545,7 @@ class MarketMakerWorker:
             inventory_tokens = self.store.open_inventory_tokens(self.config.mode)
             monitored_tokens = set(inventory_tokens)
             monitored_tokens.update(
-                str(order["token_id"]) for order in self.store.active_orders()
+                str(order["token_id"]) for order in self._active_orders()
             )
             blocking_issues = self.lifecycle.blocking_issue_count(sorted(monitored_tokens))
             self._terminal_payouts = self.lifecycle.terminal_payouts(inventory_tokens)
@@ -449,7 +806,7 @@ class MarketMakerWorker:
         history = self._trade_history.setdefault(event.token_id, [])
         history.append((
             float(event.price), event.economic_side,
-            float(event.notional_usdc), event.available_at,
+            float(event.shares), event.available_at,
         ))
         cutoff = utc_now() - timedelta(
             seconds=_MARKET_TRADE_WINDOW_SECONDS + _MARKET_HISTORY_MARGIN_SECONDS,
@@ -653,7 +1010,7 @@ class MarketMakerWorker:
         if event.price is None or event.shares <= 0:
             return 0
         recorded = 0
-        for order in self.store.active_orders(event.token_id):
+        for order in self._active_orders(event.token_id):
             if order["mode"] != "shadow" or parse_utc(str(order["created_at"])) >= event.available_at:
                 continue
             if minimum_created_at is not None and parse_utc(str(order["created_at"])) < minimum_created_at:
@@ -713,6 +1070,36 @@ class MarketMakerWorker:
             return False
         return min(book.depth_usdc("BUY"), book.depth_usdc("SELL")) >= self.config.maker_min_book_depth_usdc
 
+    def _health_state(self, health: BookHealth, *, now: datetime) -> HealthState:
+        """Map transport facts to the lifecycle's three-state safety model.
+
+        A short feed interruption makes new decisions unknowable, but it does
+        not instantly prove that a previously post-only order became unsafe.
+        Such orders are frozen while their last trustworthy two-sided book is
+        inside the existing staleness budget.  Once that bounded evidence is
+        gone, cancellation is mandatory.
+        """
+
+        if health.ready:
+            return HealthState.HEALTHY
+        # Live has no redundant price source in this process.  A disconnected
+        # public feed therefore cannot justify leaving executable stale quotes
+        # exposed, even if the last local book is still inside its wall-clock
+        # TTL.  Shadow may freeze briefly because it has no venue exposure.
+        if self.config.mode is ExecutionMode.LIVE:
+            return HealthState.UNRECOVERABLE
+        book = self.book_manager.book(health.token_id)
+        if book is None or not book.is_two_sided():
+            return HealthState.UNRECOVERABLE
+        timestamps = [value for value in (health.last_update_at, health.snapshot_at) if value]
+        for value in timestamps:
+            try:
+                if (now - parse_utc(value)).total_seconds() <= self.config.maker_book_stale_seconds:
+                    return HealthState.SUSPECT
+            except ValueError:
+                continue
+        return HealthState.UNRECOVERABLE
+
     def _market_state(self, token_id: str) -> tuple[list[float], float, float]:
         now = utc_now()
         cutoff = now - timedelta(seconds=_MARKET_TRADE_WINDOW_SECONDS)
@@ -726,6 +1113,95 @@ class MarketMakerWorker:
         arrival_sensitivity = max(80.0, min(300.0, 80.0 + 4.0 * len(rows)))
         return prices, toxicity, arrival_sensitivity
 
+    def _sweep_shadow_gap_orders(
+        self,
+        token_health: Mapping[str, BookHealth],
+    ) -> tuple[int, int]:
+        """Censor every cross-epoch Shadow order before ranking/orphan cleanup."""
+
+        if self.config.mode is not ExecutionMode.SHADOW:
+            return 0, 0
+        canceled = errors = 0
+        for order in self._active_orders():
+            token_id = str(order["token_id"])
+            health = token_health.get(token_id)
+            if health is None or not health.ready:
+                continue
+            try:
+                metadata = json.loads(str(order.get("metadata_json") or "{}"))
+            except (TypeError, json.JSONDecodeError):
+                metadata = {}
+            pinned = str(metadata.get("quote_intent_watermark") or "unavailable")
+            current = stable_id("maker_quote_watermark", {
+                "token_id": token_id,
+                "connection_epoch": health.connection_epoch,
+                "data_quality_version": self.config.maker_evidence_version,
+            })
+            if pinned == current:
+                continue
+            ok = self._cancel_one(order, reason="token market feed gap")
+            canceled += int(ok)
+            errors += int(not ok)
+        return canceled, errors
+
+    def _research_reentry_allowed(
+        self,
+        token_id: str,
+        *,
+        side: str,
+        price: float,
+        tick: float,
+        queue_ahead: float,
+        flow: QueueFlowEvidence,
+    ) -> bool:
+        """Allow a suppressed research lane only after material improvement."""
+
+        conn = self.db.connect_read_only()
+        try:
+            row = conn.execute(
+                """SELECT e.details_json FROM maker_order_event e
+                     JOIN maker_order o ON o.order_id=e.order_id
+                    WHERE o.mode=? AND o.strategy_version=?
+                      AND o.data_quality_version=? AND o.token_id=?
+                      AND e.reason='research exploration lease expired'
+                      AND json_extract(e.details_json,'$.research_suppression') IS NOT NULL
+                    ORDER BY e.occurred_at DESC LIMIT 1""",
+                (
+                    self.config.mode.value,
+                    self.config.maker_strategy_version,
+                    self.config.maker_evidence_version,
+                    token_id,
+                ),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return True
+        try:
+            baseline = json.loads(str(row["details_json"] or "{}"))["research_suppression"]
+            baseline_queue = max(0.0, float(baseline["queue_ahead_shares"]))
+            baseline_price = float(baseline["price"])
+            baseline_flow = max(0.0, float(baseline["same_price_rate_per_second"]))
+            baseline_side = str(baseline["side"])
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return False
+        current_flow = (
+            sum(flow.same_price_volume_blocks)
+            / max(1.0, len(flow.same_price_volume_blocks) * flow.block_seconds)
+        )
+        return bool(
+            side != baseline_side
+            or abs(price - baseline_price) >= 2.0 * tick - 1e-12
+            or (
+                baseline_queue > 0
+                and queue_ahead <= baseline_queue * 0.5
+            )
+            or (
+                current_flow > 0
+                and current_flow >= max(2.0 * baseline_flow, baseline_flow + 1e-12)
+            )
+        )
+
     def _market_statistics(
         self,
         market: TargetMarket,
@@ -738,16 +1214,25 @@ class MarketMakerWorker:
     ) -> MakerMarketStatistics:
         mid = book.mid_price()
         if hasattr(self, "_trade_history") and hasattr(self, "_mid_history"):
+            queue_ahead = self._queue_at_price(book, "BUY", bid_price)
             markouts, markout_count, markout_stderr = self._maker_markout_evidence(
                 token_id,
                 maker_side="BUY",
+                candidate_price=bid_price,
+                category=market.category,
+                market_phase=market.phase_decision.phase.value,
+                spread_cents=book.spread() * 100.0,
+                queue_ahead_shares=queue_ahead,
+                book_depth_usdc=min(book.depth_usdc("BUY"), book.depth_usdc("SELL")),
             )
             compatible_arrival = self._compatible_trade_arrival_rate(
                 token_id,
                 taker_side="SELL",
             )
         else:
-            markouts = self._maker_markouts(token_id, maker_side="BUY")
+            markouts = self._maker_markouts(
+                token_id, maker_side="BUY", candidate_price=bid_price,
+            )
             markout_count, markout_stderr = 0, None
             compatible_arrival = arrival_rate
         markout_1s, markout_10s, markout_60s = markouts
@@ -807,20 +1292,97 @@ class MarketMakerWorker:
         token_id: str,
         *,
         maker_side: str,
+        candidate_price: float | None = None,
     ) -> tuple[float | None, float | None, float | None]:
-        return self._maker_markout_evidence(token_id, maker_side=maker_side)[0]
+        return self._maker_markout_evidence(
+            token_id, maker_side=maker_side, candidate_price=candidate_price,
+        )[0]
+
+    @staticmethod
+    def _markout_price_decile(price: float) -> int:
+        return min(9, max(0, int(math.floor(float(price) * 10.0))))
+
+    def _markout_rows(
+        self,
+        token_id: str,
+        *,
+        maker_side: str,
+        horizon: int,
+        candidate_price: float | None,
+        category: str = "",
+        market_phase: str = "",
+        spread_cents: float | None = None,
+        queue_ahead_shares: float | None = None,
+        book_depth_usdc: float | None = None,
+    ) -> list[tuple[float, float]]:
+        side = maker_side.upper()
+        exact = self._fill_markout_cache.get(token_id, {}).get(side, {}).get(horizon, [])
+        minimum = self._economics.policy.min_ev_samples if hasattr(self, "_economics") else 30
+        artifact_id = str(
+            getattr(getattr(self, "config", None), "maker_markout_model_artifact_id", "")
+        )
+        if (
+            not artifact_id
+            or len(exact) >= minimum
+            or candidate_price is None
+        ):
+            return list(exact)
+        price_decile = self._markout_price_decile(candidate_price)
+        keys: list[tuple[object, ...]] = []
+        if category and market_phase and spread_cents is not None:
+            keys.append((
+                "full", side, category.lower(), market_phase.upper(), price_decile,
+                self._spread_bucket(spread_cents),
+                self._magnitude_bucket(queue_ahead_shares),
+                self._magnitude_bucket(book_depth_usdc),
+            ))
+        if market_phase:
+            keys.append(("phase_price", side, market_phase.upper(), price_decile))
+        keys.append(("price", side, price_decile))
+        for key in keys:
+            rows = self._fill_markout_strata.get(key, {}).get(horizon, [])
+            if len(rows) >= minimum:
+                return list(rows)
+        return []
+
+    @staticmethod
+    def _spread_bucket(spread_cents: float | None) -> int:
+        return min(10, max(0, int(math.floor(max(0.0, float(spread_cents or 0.0)) / 2.0))))
+
+    @staticmethod
+    def _magnitude_bucket(value: float | None) -> int:
+        number = max(0.0, float(value or 0.0))
+        return 0 if number <= 0 else min(20, 1 + int(math.floor(math.log2(number))))
 
     def _maker_markout_evidence(
         self,
         token_id: str,
         *,
         maker_side: str,
+        candidate_price: float | None = None,
+        category: str = "",
+        market_phase: str = "",
+        spread_cents: float | None = None,
+        queue_ahead_shares: float | None = None,
+        book_depth_usdc: float | None = None,
     ) -> tuple[tuple[float | None, float | None, float | None], int, float | None]:
         # Evidence is projected from actual maker Fill prices, never from all
         # compatible public trades.  The cache contains side-normalized values
         # and therefore does not need another maker-side transformation here.
-        by_horizon = self._fill_markout_cache.get(token_id, {})
-        samples_by_horizon = [list(by_horizon.get(horizon, ())) for horizon in (1, 10, 60)]
+        samples_by_horizon = [
+            [
+                signed
+                for signed, _historical_price in self._markout_rows(
+                    token_id, maker_side=maker_side, horizon=horizon,
+                    candidate_price=candidate_price,
+                    category=category, market_phase=market_phase,
+                    spread_cents=spread_cents,
+                    queue_ahead_shares=queue_ahead_shares,
+                    book_depth_usdc=book_depth_usdc,
+                )
+            ]
+            for horizon in (1, 10, 60)
+        ]
         values = [sum(samples) / len(samples) if samples else None for samples in samples_by_horizon]
         terminal_samples = samples_by_horizon[-1]
         stderr = (
@@ -882,23 +1444,58 @@ class MarketMakerWorker:
                         projector_version=_FILL_MARKOUT_PROJECTOR,
                     )
                     existing.add(key)
-        self._refresh_fill_markout_cache(since)
+        self._refresh_fill_markout_cache(
+            now - timedelta(days=_MARKOUT_MODEL_WINDOW_DAYS),
+        )
 
     def _refresh_fill_markout_cache(self, since: datetime) -> None:
-        rows = self.store.recent_fill_markouts(
-            self.config.mode,
-            strategy_version=self.config.maker_strategy_version,
-            data_quality_version=self.config.maker_evidence_version,
-            since=since,
-        )
-        cache: dict[str, dict[int, list[float]]] = {}
+        artifact_id = self.config.maker_markout_model_artifact_id.strip()
+        if artifact_id:
+            manifest, rows = self.store.load_markout_model_artifact(artifact_id)
+            if (
+                str(manifest["source_mode"]) != ExecutionMode.SHADOW.value
+                or str(manifest["strategy_version"]) != self.config.maker_strategy_version
+                or str(manifest["data_quality_version"])
+                != self.config.maker_markout_model_evidence_version
+                or str(manifest["model_schema"])
+                != "side-price-decile-hierarchical-v1"
+            ):
+                raise RuntimeError("configured markout model artifact identity mismatch")
+        else:
+            rows = self.store.recent_fill_markouts(
+                self.config.mode,
+                strategy_version=self.config.maker_strategy_version,
+                data_quality_version=self.config.maker_evidence_version,
+                since=since,
+            )
+        cache: dict[str, dict[str, dict[int, list[tuple[float, float]]]]] = {}
+        strata: dict[tuple[object, ...], dict[int, list[tuple[float, float]]]] = {}
         for row in rows:
             if not int(row["feed_complete"]) or row["signed_markout"] is None:
                 continue
+            side = str(row["side"]).upper()
+            horizon = int(row["horizon_seconds"])
+            sample = (float(row["signed_markout"]), float(row["fill_price"]))
             cache.setdefault(str(row["token_id"]), {}).setdefault(
-                int(row["horizon_seconds"]), [],
-            ).append(float(row["signed_markout"]))
+                side, {},
+            ).setdefault(horizon, []).append(sample)
+            price_decile = self._markout_price_decile(float(row["fill_price"]))
+            category = str(row.get("category") or "unknown").lower()
+            phase = str(row.get("market_phase") or "unknown").upper()
+            keys = (
+                (
+                    "full", side, category, phase, price_decile,
+                    self._spread_bucket(float(row.get("spread_cents") or 0.0)),
+                    self._magnitude_bucket(float(row.get("queue_ahead_shares") or 0.0)),
+                    self._magnitude_bucket(float(row.get("book_depth_usdc") or 0.0)),
+                ),
+                ("phase_price", side, phase, price_decile),
+                ("price", side, price_decile),
+            )
+            for key in keys:
+                strata.setdefault(key, {}).setdefault(horizon, []).append(sample)
         self._fill_markout_cache = cache
+        self._fill_markout_strata = strata
 
     @staticmethod
     def _forward_evidence_complete(economics, statistics: MakerMarketStatistics) -> bool:
@@ -912,23 +1509,23 @@ class MarketMakerWorker:
 
     def _buy_score_allowed(self, economics, statistics: MakerMarketStatistics) -> bool:
         complete_forward_evidence = self._forward_evidence_complete(economics, statistics)
-        if self.config.mode is ExecutionMode.LIVE:
-            return bool(
-                economics.economically_eligible
-                and complete_forward_evidence
-                and bool(getattr(economics, "expected_value_eligible", False))
-            )
-        return bool(
-            economics.economically_eligible and complete_forward_evidence
-            or (
-                self.config.mode is ExecutionMode.SHADOW
-                and (
-                    complete_forward_evidence
-                    or self._shadow_bootstrap_evidence_complete(economics, statistics)
-                )
-                and economics.score >= self.config.maker_min_research_score
-            )
+        production_allowed = bool(
+            economics.economically_eligible
+            and complete_forward_evidence
+            and bool(getattr(economics, "expected_value_eligible", False))
         )
+        if self.config.mode is ExecutionMode.LIVE:
+            return production_allowed
+        research_allowed = bool(
+            self.config.mode is ExecutionMode.SHADOW
+            and self.config.maker_research_enabled
+            and (
+                complete_forward_evidence
+                or self._shadow_bootstrap_evidence_complete(economics, statistics)
+            )
+            and economics.score >= self.config.maker_min_research_score
+        )
+        return production_allowed or research_allowed
 
     @staticmethod
     def _shadow_bootstrap_evidence_complete(
@@ -948,55 +1545,718 @@ class MarketMakerWorker:
         levels = book.bids if side == "BUY" else book.asks
         return sum(level.size for level in levels if abs(level.price - price) <= book.tick_size / 2) * self.config.maker_shadow_queue_fraction
 
+    @staticmethod
+    def _aligned_price(value: float, tick: float, *, upward: bool = False) -> float:
+        ticks = math.ceil((value - 1e-12) / tick) if upward else math.floor((value + 1e-12) / tick)
+        return round(ticks * tick, 12)
+
+    def _quote_intent(
+        self,
+        *,
+        market: TargetMarket,
+        token_id: str,
+        complement: str,
+        side: str,
+        price: float,
+        size: float,
+        purpose: str,
+        expected_ev_lcb: float | None,
+        production_evidence_complete: bool,
+        phase: MarketPhase,
+        condition_risk_permitted: bool,
+        portfolio_risk_permitted: bool,
+        health: BookHealth,
+        book: OrderBook,
+        inventory_shares: float,
+        now: datetime,
+    ) -> QuoteIntent:
+        """Translate a condition plan into a durable price/size mandate."""
+
+        tick = book.tick_size
+        preferred = self._aligned_price(price, tick)
+        incentive_width = max(0.0, float(market.max_incentive_spread)) / 100.0
+        allowed_width = max(
+            tick,
+            min(book.spread(), incentive_width if incentive_width > 0 else tick),
+        )
+        if side == "BUY":
+            minimum = max(tick, self._aligned_price(preferred - allowed_width, tick, upward=True))
+            maximum = preferred
+            maximum_size = max(size, self.config.maker_order_size_usdc / minimum)
+        else:
+            minimum = preferred
+            maximum = min(1.0 - tick, self._aligned_price(preferred + allowed_width, tick))
+            maximum_size = max(size, inventory_shares)
+        minimum = round(minimum, 12)
+        maximum = round(max(minimum, maximum), 12)
+
+        if side == "SELL":
+            quote_purpose = QuotePurpose.EXIT
+        elif phase is MarketPhase.REDUCE_ONLY or purpose == "risk_reduce_pair":
+            quote_purpose = QuotePurpose.RISK_REDUCING_BUY
+        elif production_evidence_complete:
+            quote_purpose = QuotePurpose.ENTRY
+        else:
+            if not self.config.maker_research_enabled:
+                raise ValueError(
+                    "research authorization is disabled for this evidence generation"
+                )
+            quote_purpose = QuotePurpose.RESEARCH_ENTRY
+
+        candidates: list[datetime] = []
+        for raw in (market.risk_cutoff, market.end_date):
+            if not raw:
+                continue
+            try:
+                candidate = parse_utc(raw)
+            except ValueError:
+                continue
+            if candidate > now:
+                candidates.append(candidate)
+        authorization_horizon = now + timedelta(
+            seconds=max(
+                self.config.maker_book_stale_seconds,
+                self.config.maker_requote_interval_seconds * 3,
+            )
+        )
+        valid_until = min([authorization_horizon, *candidates])
+        watermark_identity = stable_id("maker_quote_watermark", {
+            "token_id": token_id,
+            "connection_epoch": health.connection_epoch,
+            "data_quality_version": self.config.maker_evidence_version,
+        })
+        return QuoteIntent(
+            market_id=market.market_id,
+            event_id=market.event_id or market.market_id,
+            token_id=token_id,
+            complement_token_id=complement,
+            side=side,
+            purpose=quote_purpose,
+            price_range=PriceTickRange(minimum, maximum, tick),
+            minimum_remaining_size=min(
+                size,
+                max(1.0, self.config.clob_min_order_usdc / preferred),
+            ),
+            target_remaining_size=size,
+            maximum_remaining_size=maximum_size,
+            expected_net_ev_lcb_usdc=float(expected_ev_lcb or 0.0),
+            condition_risk_permitted=condition_risk_permitted,
+            portfolio_risk_permitted=portfolio_risk_permitted,
+            market_phase=phase,
+            issued_at=now,
+            valid_until=valid_until,
+            strategy_version=self.config.maker_strategy_version,
+            evidence_version=self.config.maker_evidence_version,
+            watermark_identity=watermark_identity,
+        )
+
+    def _queue_flow_evidence(
+        self,
+        token_id: str,
+        *,
+        side: str,
+        price: float,
+        tick: float,
+        now: datetime,
+        connection_epoch: str = "",
+    ) -> QueueFlowEvidence:
+        block_seconds = 60.0
+        minimum_blocks = 12
+        requested_start = now - timedelta(seconds=block_seconds * minimum_blocks)
+        try:
+            epoch = parse_utc(connection_epoch) if connection_epoch else now
+        except ValueError:
+            epoch = now
+        observation_start = max(requested_start, epoch)
+        completed_blocks = min(
+            minimum_blocks,
+            max(0, int((now - observation_start).total_seconds() // block_seconds)),
+        )
+        start = now - timedelta(seconds=block_seconds * completed_blocks)
+        same_price = [0.0 for _ in range(completed_blocks)]
+        strictly_through = 0
+        for trade_price, taker_side, shares, occurred_at in self._trade_history.get(token_id, ()):
+            if occurred_at < start or occurred_at > now:
+                continue
+            compatible_side = (
+                side == "BUY" and taker_side == "SELL"
+            ) or (
+                side == "SELL" and taker_side == "BUY"
+            )
+            if not compatible_side:
+                continue
+            if not same_price:
+                continue
+            index = min(
+                completed_blocks - 1,
+                max(0, int((occurred_at - start).total_seconds() // block_seconds)),
+            )
+            if abs(trade_price - price) <= tick / 2.0:
+                same_price[index] += shares
+            elif (side == "BUY" and trade_price < price) or (
+                side == "SELL" and trade_price > price
+            ):
+                strictly_through += 1
+        observed_seconds = block_seconds * completed_blocks
+        # A one-sided normal approximation intentionally collapses sparse
+        # through-flow to zero.  The point MLE is never treated as a lower
+        # confidence bound.
+        through_lcb_count = max(
+            0.0,
+            strictly_through - self.config.one_sided_z * math.sqrt(strictly_through),
+        )
+        return QueueFlowEvidence(
+            same_price_volume_blocks=tuple(same_price),
+            block_seconds=block_seconds,
+            strictly_through_rate_per_second=(
+                through_lcb_count / observed_seconds if observed_seconds > 0 else 0.0
+            ),
+            minimum_blocks=minimum_blocks,
+        )
+
+    def _order_value_inputs(
+        self,
+        *,
+        token_id: str,
+        side: str,
+        price: float,
+        remaining_size: float,
+        queue_ahead: float,
+        book: OrderBook,
+        statistics: MakerMarketStatistics,
+        now: datetime,
+        connection_epoch: str = "",
+        inventory_risk_delta_usdc: float = 0.0,
+        capital_cost_usdc_per_second: float = 0.0,
+    ) -> OrderValueInputs:
+        queue = max(0.0, float(queue_ahead))
+        queue_interval = (
+            QueueEstimate(queue, queue)
+            if self.config.mode is ExecutionMode.SHADOW
+            else QueueEstimate(0.0, queue)
+        )
+        # BUY value includes the future cost of unwinding acquired inventory.
+        # SELL is the unwind itself and must not pay that cost a second time.
+        exit_cost = (
+            max(0.0, float(statistics.exit_half_spread_cents or 0.0)) / 100.0
+            if side == "BUY" else 0.0
+        )
+        markout_rows = self._markout_rows(
+            token_id, maker_side=side, horizon=60, candidate_price=price,
+        )
+        # Markout is already a side-normalized *relative* move from the fill.
+        # Historical absolute probability levels are not portable fair values;
+        # adding historical_fill-candidate would create fictitious mean
+        # reversion, especially across tokens.
+        adjusted_markouts = [signed for signed, _historical_price in markout_rows]
+        markout_mean = (
+            sum(adjusted_markouts) / len(adjusted_markouts)
+            if adjusted_markouts else 0.0
+        )
+        if len(adjusted_markouts) >= 2:
+            sample_variance = sum(
+                (value - markout_mean) ** 2 for value in adjusted_markouts
+            ) / (len(adjusted_markouts) - 1)
+            markout_stderr = math.sqrt(sample_variance / len(adjusted_markouts))
+        else:
+            markout_stderr = 0.0
+        return OrderValueInputs(
+            price=price,
+            remaining_shares=remaining_size,
+            queue=queue_interval,
+            horizon_seconds=float(_MARKET_TRADE_WINDOW_SECONDS),
+            gross_edge_per_share=-exit_cost,
+            markout_mean_per_share=markout_mean,
+            markout_stderr_per_share=markout_stderr,
+            markout_sample_count=len(adjusted_markouts),
+            inventory_risk_delta_usdc=inventory_risk_delta_usdc,
+            capital_cost_usdc_per_second=capital_cost_usdc_per_second,
+            flow=self._queue_flow_evidence(
+                token_id, side=side, price=price, tick=book.tick_size, now=now,
+                connection_epoch=connection_epoch,
+            ),
+            minimum_markout_samples=self._economics.policy.min_ev_samples,
+            one_sided_z=self.config.one_sided_z,
+        )
+
+    def _reconcile_quote_intents(
+        self,
+        *,
+        market: TargetMarket,
+        token_id: str,
+        intents: Sequence[QuoteIntent],
+        book: OrderBook,
+        statistics: MakerMarketStatistics,
+        health: BookHealth,
+        now: datetime,
+        risk_delta_by_side: Mapping[str, float] | None = None,
+        capital_cost_usdc_per_second: float = 0.0,
+    ) -> tuple[set[str], dict[str, str], int, int, list[dict[str, Any]]]:
+        """Apply the single queue-aware lifecycle authority for one token."""
+
+        by_side = {intent.side: intent for intent in intents}
+        side_risk = dict(risk_delta_by_side or {})
+        kept: set[str] = set()
+        add: dict[str, str] = {}
+        canceled = errors = 0
+        diagnostics: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for order in self._active_orders(token_id):
+            side = str(order["side"])
+            intent = by_side.get(side)
+            try:
+                order_metadata = json.loads(str(order.get("metadata_json") or "{}"))
+            except (TypeError, json.JSONDecodeError):
+                order_metadata = {}
+            pinned_watermark = str(order_metadata.get("quote_intent_watermark") or "unavailable")
+            current_watermark = stable_id("maker_quote_watermark", {
+                "token_id": token_id,
+                "connection_epoch": health.connection_epoch,
+                "data_quality_version": self.config.maker_evidence_version,
+            })
+            if (
+                self.config.mode is ExecutionMode.SHADOW
+                and pinned_watermark != current_watermark
+            ):
+                ok = self._cancel_one(order, reason="token market feed gap")
+                canceled += int(ok)
+                errors += int(not ok)
+                seen.add(side)
+                diagnostics.append({
+                    "order_id": str(order["order_id"]),
+                    "side": side,
+                    "action": LifecycleAction.CANCEL.value,
+                    "reason": "token market feed gap",
+                })
+                continue
+            if intent is None:
+                pinned_revision = str(order_metadata.get("quote_intent_revision_id") or "")
+                if pinned_revision:
+                    intent = self.control_store.quote_intent(pinned_revision)
+            remaining = max(0.0, float(order["size"]) - float(order["filled_size"]))
+            if remaining <= 0:
+                continue
+            candidate_values = None
+            if intent is not None:
+                candidate_values = self._order_value_inputs(
+                    token_id=token_id,
+                    side=side,
+                    price=(
+                        intent.price_range.maximum
+                        if side == "BUY" else intent.price_range.minimum
+                    ),
+                    remaining_size=intent.target_remaining_size,
+                    queue_ahead=self._queue_at_price(
+                        book,
+                        side,
+                        intent.price_range.maximum if side == "BUY" else intent.price_range.minimum,
+                    ),
+                    book=book,
+                    statistics=statistics,
+                    now=now,
+                    connection_epoch=health.connection_epoch,
+                    inventory_risk_delta_usdc=float(side_risk.get(side, 0.0)),
+                    capital_cost_usdc_per_second=capital_cost_usdc_per_second,
+                )
+            keep_values = self._order_value_inputs(
+                token_id=token_id,
+                side=side,
+                price=float(order["price"]),
+                remaining_size=remaining,
+                queue_ahead=float(order["queue_ahead"]),
+                book=book,
+                statistics=statistics,
+                now=now,
+                connection_epoch=health.connection_epoch,
+                inventory_risk_delta_usdc=float(side_risk.get(side, 0.0)),
+                capital_cost_usdc_per_second=capital_cost_usdc_per_second,
+            )
+            if (
+                intent is not None
+                and intent.purpose is QuotePurpose.RESEARCH_ENTRY
+                and parse_utc(str(order["created_at"]))
+                <= now - timedelta(seconds=12 * 60)
+            ):
+                blocks = keep_values.flow.same_price_volume_blocks
+                positive_rates = [value / keep_values.flow.block_seconds for value in blocks if value > 0]
+                conservative_rate = min(positive_rates) if len(blocks) >= 12 and positive_rates else 0.0
+                reach_seconds = (
+                    float(order["queue_ahead"]) / conservative_rate
+                    if conservative_rate > 0 else math.inf
+                )
+                lease_expired = (
+                    parse_utc(str(order["created_at"]))
+                    <= now - timedelta(seconds=_MARKET_TRADE_WINDOW_SECONDS)
+                    or (
+                        len(blocks) >= 12
+                        and reach_seconds > _MARKET_TRADE_WINDOW_SECONDS
+                    )
+                )
+                if lease_expired:
+                    ok = self._cancel_one(
+                        order,
+                        reason="research exploration lease expired",
+                        cancellation_details={
+                            "research_suppression": {
+                                "side": side,
+                                "price": float(order["price"]),
+                                "queue_ahead_shares": float(order["queue_ahead"]),
+                                "same_price_rate_per_second": conservative_rate,
+                            },
+                        },
+                    )
+                    canceled += int(ok)
+                    errors += int(not ok)
+                    seen.add(side)
+                    diagnostics.append({
+                        "order_id": str(order["order_id"]),
+                        "side": side,
+                        "action": LifecycleAction.CANCEL.value,
+                        "reason": "research exploration lease expired",
+                        "queue_reach_seconds": (
+                            reach_seconds if math.isfinite(reach_seconds) else None
+                        ),
+                    })
+                    continue
+            working_watermark = (
+                intent.watermark_identity
+                if self.config.mode is ExecutionMode.LIVE and intent is not None
+                else pinned_watermark
+            )
+            working = WorkingMakerOrder(
+                market_id=str(order["market_id"]),
+                event_id=(intent.event_id if intent is not None else market.event_id or market.market_id),
+                token_id=token_id,
+                complement_token_id=str(order["complement_token_id"]),
+                side=side,
+                price=float(order["price"]),
+                remaining_size=remaining,
+                strategy_version=str(order["strategy_version"]),
+                evidence_version=str(order.get("data_quality_version") or ""),
+                watermark_identity=working_watermark,
+            )
+            signal_key = (token_id, side)
+            candidate_identity = stable_id("maker_replacement_candidate", {
+                "intent_id": intent.intent_id if intent is not None else "",
+                "price": candidate_values.price if candidate_values is not None else None,
+                "size": (
+                    candidate_values.remaining_shares
+                    if candidate_values is not None else None
+                ),
+            })
+            result = MakerOrderController.decide(OrderControllerInput(
+                observed_at=now,
+                health=HealthState.HEALTHY,
+                intent=intent,
+                working_order=working,
+                keep_value_inputs=keep_values,
+                replacement_value_inputs=candidate_values,
+                venue_state_known=str(order["status"]) != "ACK_UNKNOWN",
+                condition_risk_permitted=bool(intent and intent.condition_risk_permitted),
+                portfolio_risk_permitted=bool(intent and intent.portfolio_risk_permitted),
+                replacement_signal_confirmed=(
+                    self._replacement_signals.get(signal_key) == candidate_identity
+                ),
+                # Queue loss is already represented by keep UCB versus a fresh
+                # replacement LCB.  No second fabricated one-tick penalty is
+                # charged until measured dispatch-latency evidence exists.
+                replacement_cost_usdc=0.0,
+                research_allowed=self.config.mode is ExecutionMode.SHADOW,
+            ))
+            if (
+                result.values.comparison is not None
+                and result.values.comparison.replacement_dominates
+            ):
+                self._replacement_signals[signal_key] = candidate_identity
+            else:
+                self._replacement_signals.pop(signal_key, None)
+            seen.add(side)
+            diagnostics.append({
+                "order_id": str(order["order_id"]),
+                "side": side,
+                "action": result.lifecycle.action.value,
+                "reason": result.lifecycle.reason.value,
+                "keep_value_lcb_usdc": result.lifecycle.keep_value_lcb,
+                "replacement_advantage_lcb_usdc": result.lifecycle.replacement_advantage_lcb,
+                "intent_revision_id": result.intent_revision_id,
+            })
+            if result.lifecycle.action in {LifecycleAction.KEEP, LifecycleAction.FREEZE}:
+                kept.add(side)
+                signature = (
+                    result.lifecycle.action.value,
+                    result.lifecycle.reason.value,
+                )
+                if self.control_store.latest_decision_signature(str(order["order_id"])) != signature:
+                    intent_revision_id = None
+                    if intent is not None:
+                        intent_revision_id = self.control_store.record_quote_intent(
+                            mode=self.config.mode,
+                            intent=intent,
+                            metadata={"source": "maker_worker", "purpose": "control_transition"},
+                        )
+                    self.control_store.record_decision(
+                        mode=self.config.mode,
+                        strategy_version=self.config.maker_strategy_version,
+                        evidence_version=self.config.maker_evidence_version,
+                        state=result.lifecycle_state,
+                        decision=result.lifecycle,
+                        observed_at=now,
+                        intent_revision_id=intent_revision_id,
+                        order_id=str(order["order_id"]),
+                        details={"controller": "maker-order-controller-v1", "transition_only": True},
+                    )
+                continue
+            if result.lifecycle.action is LifecycleAction.RECONCILE_UNKNOWN:
+                kept.add(side)
+                errors += 1
+                continue
+            if result.lifecycle.action is LifecycleAction.ADD:
+                # A residual below the venue-executable minimum cannot occupy
+                # the lane forever.  Cancel it; the next cycle may add one full
+                # executable order without pyramiding exposure.
+                ok = self._cancel_one(
+                    order, reason="risk: residual size below executable minimum",
+                )
+                canceled += int(ok)
+                errors += int(not ok)
+                continue
+            result_reason = result.lifecycle.reason.value
+            intent_revision_id = None
+            if intent is not None:
+                intent_revision_id = self.control_store.record_quote_intent(
+                    mode=self.config.mode,
+                    intent=intent,
+                    metadata={"source": "maker_worker", "purpose": "execution_decision"},
+                )
+            decision_id = self.control_store.record_decision(
+                mode=self.config.mode,
+                strategy_version=self.config.maker_strategy_version,
+                evidence_version=self.config.maker_evidence_version,
+                state=result.lifecycle_state,
+                decision=result.lifecycle,
+                observed_at=now,
+                intent_revision_id=intent_revision_id,
+                order_id=str(order["order_id"]),
+                details={"controller": "maker-order-controller-v1"},
+            )
+            command_id = self.control_store.create_command(
+                decision_id=decision_id,
+                command_type=ExecutionCommandType.CANCEL,
+                idempotency_key=f"{decision_id}:cancel",
+                order_id=str(order["order_id"]),
+                payload={"reason": result.lifecycle.reason.value},
+                now=now,
+            )
+            ok = self._cancel_one(
+                order,
+                reason=(
+                    "token market feed gap"
+                    if (
+                        self.config.mode is ExecutionMode.SHADOW
+                        and intent is not None
+                        and pinned_watermark != intent.watermark_identity
+                    )
+                    else result_reason
+                ),
+                command_id=command_id,
+            )
+            canceled += int(ok)
+            errors += int(not ok)
+
+        for side, intent in by_side.items():
+            if side in seen:
+                continue
+            candidate_price = (
+                intent.price_range.maximum if side == "BUY" else intent.price_range.minimum
+            )
+            candidate_values = self._order_value_inputs(
+                token_id=token_id,
+                side=side,
+                price=candidate_price,
+                remaining_size=intent.target_remaining_size,
+                queue_ahead=self._queue_at_price(book, side, candidate_price),
+                book=book,
+                statistics=statistics,
+                now=now,
+                connection_epoch=health.connection_epoch,
+                inventory_risk_delta_usdc=float(side_risk.get(side, 0.0)),
+                capital_cost_usdc_per_second=capital_cost_usdc_per_second,
+            )
+            if (
+                intent.purpose is QuotePurpose.RESEARCH_ENTRY
+                and not self._research_reentry_allowed(
+                    token_id,
+                    side=side,
+                    price=candidate_price,
+                    tick=book.tick_size,
+                    queue_ahead=candidate_values.queue.upper_shares,
+                    flow=candidate_values.flow,
+                )
+            ):
+                diagnostics.append({
+                    "side": side,
+                    "action": LifecycleAction.FREEZE.value,
+                    "reason": "research exploration suppressed until material improvement",
+                })
+                continue
+            live_add_allowed = True
+            if self.config.mode is ExecutionMode.LIVE:
+                live_add_allowed = self.gate.evaluate(
+                    candidate_price * intent.target_remaining_size,
+                ).allowed
+            result = MakerOrderController.decide(OrderControllerInput(
+                observed_at=now,
+                health=HealthState.HEALTHY,
+                intent=intent,
+                working_order=None,
+                replacement_value_inputs=candidate_values,
+                condition_risk_permitted=intent.condition_risk_permitted,
+                portfolio_risk_permitted=intent.portfolio_risk_permitted,
+                research_allowed=self.config.mode is ExecutionMode.SHADOW,
+                add_allowed=live_add_allowed,
+            ))
+            diagnostics.append({
+                "side": side,
+                "action": result.lifecycle.action.value,
+                "reason": result.lifecycle.reason.value,
+                "replacement_value_lcb_usdc": result.lifecycle.replacement_value_lcb,
+                "intent_revision_id": result.intent_revision_id,
+            })
+            if result.lifecycle.action is LifecycleAction.ADD:
+                intent_revision_id = self.control_store.record_quote_intent(
+                    mode=self.config.mode,
+                    intent=intent,
+                    metadata={"source": "maker_worker", "purpose": "execution_decision"},
+                )
+                decision_id = self.control_store.record_decision(
+                    mode=self.config.mode,
+                    strategy_version=self.config.maker_strategy_version,
+                    evidence_version=self.config.maker_evidence_version,
+                    state=result.lifecycle_state,
+                    decision=result.lifecycle,
+                    observed_at=now,
+                    intent_revision_id=intent_revision_id,
+                    details={"controller": "maker-order-controller-v1"},
+                )
+                # The immutable SUBMIT command is created only after a prepared
+                # maker_order exists, inside _submit.  Returning the decision
+                # id keeps the command/order relationship exact and prevents a
+                # PENDING command from blocking itself at the Live gate.
+                add[side] = decision_id
+        return kept, add, canceled, errors, diagnostics
+
     def _cancel_orders(self, token_id: str, *, reason: str = "requote requested") -> tuple[int, int]:
         canceled = errors = 0
-        for order in self.store.active_orders(token_id):
+        for order in self._active_orders(token_id):
             ok = self._cancel_one(order, reason=reason)
             canceled += int(ok)
             errors += int(not ok)
         return canceled, errors
 
-    def _cancel_one(self, order: Mapping[str, Any], *, reason: str = "requote requested") -> bool:
+    def _cancel_one(
+        self,
+        order: Mapping[str, Any],
+        *,
+        reason: str = "requote requested",
+        command_id: str = "",
+        cancellation_details: Mapping[str, Any] | None = None,
+    ) -> bool:
+        if not command_id:
+            normalized = reason.lower()
+            state = OrderLifecycleState(
+                health=(
+                    HealthState.UNRECOVERABLE
+                    if "feed gap" in normalized else HealthState.HEALTHY
+                ),
+                has_working_order=True,
+                venue_state_known=str(order["status"]) != "ACK_UNKNOWN",
+                intent=None,
+                order_price=float(order["price"]),
+                remaining_size=max(
+                    1e-12,
+                    float(order["size"]) - float(order["filled_size"]),
+                ),
+                emergency_stop=(
+                    "kill switch" in normalized
+                    or "shutdown" in normalized
+                    or "catalog" in normalized
+                ),
+                strategy_compatible="version changed" not in normalized,
+                evidence_compatible="version changed" not in normalized,
+                risk_limit_breached=any(
+                    marker in normalized
+                    for marker in ("exposure", "risk", "valuation unavailable")
+                ),
+            )
+            decision = decide_order_lifecycle(state)
+            order_mode = ExecutionMode(str(order["mode"]))
+            decision_id = self.control_store.record_decision(
+                mode=order_mode,
+                strategy_version=str(order["strategy_version"]),
+                evidence_version=str(
+                    order.get("data_quality_version") or "legacy-unversioned"
+                ),
+                state=state,
+                decision=decision,
+                observed_at=utc_now(),
+                order_id=str(order["order_id"]),
+                details={"requested_reason": reason, "controller": "hard-safety-adapter-v1"},
+            )
+            command_type = (
+                ExecutionCommandType.RECONCILE
+                if decision.action is LifecycleAction.RECONCILE_UNKNOWN
+                else ExecutionCommandType.CANCEL
+            )
+            command_id = self.control_store.create_command(
+                decision_id=decision_id,
+                command_type=command_type,
+                idempotency_key=f"{decision_id}:{command_type.value.lower()}",
+                order_id=str(order["order_id"]),
+                payload={"reason": reason, "token_id": str(order["token_id"])},
+            )
         try:
-            self.store.transition(str(order["order_id"]), "CANCEL_PENDING", reason)
-            response = self.venue.cancel_order(str(order["exchange_order_id"] or order["client_order_id"]))
+            if command_id:
+                self.control_store.transition_command(
+                    command_id, ExecutionCommandStatus.DISPATCHING,
+                )
+            self.store.transition(
+                str(order["order_id"]), "CANCEL_PENDING", reason,
+                details=dict(cancellation_details or {}),
+            )
+            exchange_order_id = str(order.get("exchange_order_id") or "")
+            if not exchange_order_id:
+                raise RuntimeError(
+                    "exact cancel requires exchange_order_id; client id cannot prove venue absence"
+                )
+            target_order_id = exchange_order_id
+            response = self.venue.cancel_order(target_order_id)
+            if not self._cancel_is_confirmed(
+                response=response,
+                target_order_id=target_order_id,
+                token_id=str(order["token_id"]),
+            ):
+                raise RuntimeError("venue did not confirm cancel and order remains open")
             self.store.transition(
                 str(order["order_id"]), "CANCELED", reason, details=dict(response)
             )
+            if command_id:
+                self.control_store.transition_command(
+                    command_id, ExecutionCommandStatus.ACKED, response=dict(response),
+                )
             return True
         except Exception as exc:
+            if command_id:
+                try:
+                    self.control_store.transition_command(
+                        command_id, ExecutionCommandStatus.UNKNOWN, error=str(exc),
+                    )
+                except Exception:
+                    pass
             try:
                 self.store.transition(str(order["order_id"]), "ACK_UNKNOWN", "cancel outcome unknown", error=str(exc))
             except Exception:
                 pass
             return False
-
-    def _reconcile_existing_quotes(
-        self,
-        token_id: str,
-        desired: Sequence[tuple[str, float, float]],
-        tick: float,
-    ) -> tuple[set[str], int, int]:
-        kept: set[str] = set()
-        canceled = errors = 0
-        by_side = {side: (price, size) for side, price, size in desired if size > 0}
-        for order in self.store.active_orders(token_id):
-            side = str(order["side"])
-            target = by_side.get(side)
-            unchanged = (
-                target is not None
-                and str(order["status"]) in {"RESTING", "PARTIAL"}
-                and self._order_evidence_matches(order)
-                and abs(float(order["price"]) - target[0]) <= tick / 2
-                and abs(float(order["size"]) - target[1]) <= max(0.01, target[1] * 0.001)
-            )
-            if unchanged and side not in kept:
-                kept.add(side)
-                continue
-            ok = self._cancel_one(order)
-            canceled += int(ok)
-            errors += int(not ok)
-        return kept, canceled, errors
 
     def _order_evidence_matches(self, order: Mapping[str, Any]) -> bool:
         if str(order["strategy_version"]) != self.config.maker_strategy_version:
@@ -1011,7 +2271,7 @@ class MarketMakerWorker:
 
     def _cancel_stale_strategy_orders(self) -> tuple[int, int]:
         canceled = errors = 0
-        for order in self.store.active_orders():
+        for order in self._active_orders():
             if self._order_evidence_matches(order):
                 continue
             ok = self._cancel_one(order, reason="strategy or data-quality version changed")
@@ -1021,7 +2281,7 @@ class MarketMakerWorker:
 
     def _cancel_orphan_orders(self, allowed_tokens: set[str]) -> tuple[int, int]:
         canceled = errors = 0
-        for order in self.store.active_orders():
+        for order in self._active_orders():
             if str(order["token_id"]) in allowed_tokens:
                 continue
             one, failed = self._cancel_orders(str(order["token_id"]))
@@ -1050,7 +2310,7 @@ class MarketMakerWorker:
             else max(0.0, float(max_order_risk))
         )
         orders = sorted(
-            self.store.active_orders(),
+            self._active_orders(),
             key=lambda row: (priority.get(str(row["token_id"]), len(priority)), str(row["side"])),
         )
         kept_risk = 0.0
@@ -1076,6 +2336,7 @@ class MarketMakerWorker:
         book: OrderBook,
         *,
         diagnostics: Mapping[str, Any] | None = None,
+        decision_id: str = "",
     ) -> tuple[bool, str]:
         notional = price * size
         arm_id = ""
@@ -1095,9 +2356,30 @@ class MarketMakerWorker:
             if not decision.allowed:
                 return False, decision.reason
             arm_id = decision.arm_id
-        client_order_id = stable_id(
-            "maker_client", {"market": market.market_id, "token": token_id, "side": side, "price": price, "cycle": iso_utc(utc_now())}
-        )
+        diagnostics_payload = dict(diagnostics or {})
+        conn = self.db.connect_read_only()
+        try:
+            generation = int(conn.execute(
+                """SELECT COUNT(*) FROM maker_order
+                     WHERE strategy_version=? AND data_quality_version=?
+                       AND market_id=? AND token_id=? AND side=?""",
+                (
+                    self.config.maker_strategy_version,
+                    self.config.maker_evidence_version,
+                    market.market_id,
+                    token_id,
+                    side,
+                ),
+            ).fetchone()[0]) + 1
+        finally:
+            conn.close()
+        client_order_id = stable_id("maker_client", {
+            "market": market.market_id,
+            "token": token_id,
+            "side": side,
+            "intent_revision_id": diagnostics_payload.get("quote_intent_revision_id", ""),
+            "generation": generation,
+        })
         order_id = self.store.create_order(
             client_order_id=client_order_id, mode=self.config.mode,
             strategy_version=self.config.maker_strategy_version,
@@ -1109,12 +2391,48 @@ class MarketMakerWorker:
                 "post_only": True,
                 "arm_id": arm_id,
                 "evidence_version": self.config.maker_evidence_version,
-                "quote_diagnostics": dict(diagnostics or {}),
+                "event_id": market.event_id or market.market_id,
+                "quote_intent_id": diagnostics_payload.get("quote_intent_id", ""),
+                "quote_intent_revision_id": diagnostics_payload.get("quote_intent_revision_id", ""),
+                "quote_intent_watermark": diagnostics_payload.get("quote_intent_watermark", ""),
+                "quote_diagnostics": diagnostics_payload,
             },
         )
+        command_id = ""
+        if decision_id:
+            try:
+                command_id = self.control_store.create_command(
+                    decision_id=decision_id,
+                    command_type=ExecutionCommandType.SUBMIT,
+                    idempotency_key=f"{decision_id}:submit:{order_id}",
+                    order_id=order_id,
+                    payload={
+                        "market_id": market.market_id,
+                        "token_id": token_id,
+                        "side": side,
+                        "price": price,
+                        "size": size,
+                        "client_order_id": client_order_id,
+                        "intent_revision_id": diagnostics_payload.get(
+                            "quote_intent_revision_id", "",
+                        ),
+                    },
+                )
+            except Exception as exc:
+                self.store.transition(
+                    order_id, "REJECTED", "execution outbox preparation failed", error=str(exc),
+                )
+                return False, str(exc)
+        reservation_id = ""
+        dispatched = False
         try:
             if arm_id:
-                self.gate.consume(arm_id, notional)
+                reservation_id = self.gate.reserve(arm_id, order_id, notional)
+            if command_id:
+                self.control_store.transition_command(
+                    command_id, ExecutionCommandStatus.DISPATCHING,
+                )
+            dispatched = True
             response = self.venue.submit_limit(
                 token_id=token_id, side=side, price=price, size=size,
                 post_only=True, attempt_id=client_order_id,
@@ -1123,38 +2441,78 @@ class MarketMakerWorker:
             raw = str(response.get("status") or "").upper()
             if raw in {"LIVE", "RESTING"} and exchange_id:
                 self.store.transition(order_id, "RESTING", "venue accepted post-only order", exchange_order_id=exchange_id, details=dict(response))
+                if reservation_id:
+                    self.gate.finalize_reservation(reservation_id)
+                if command_id:
+                    self.control_store.transition_command(
+                        command_id, ExecutionCommandStatus.ACKED, response=dict(response),
+                    )
                 return True, "ok"
+            if reservation_id:
+                self.gate.release_reservation(
+                    reservation_id=reservation_id,
+                    reason="venue rejected prepared maker order",
+                )
             self.store.transition(order_id, "REJECTED", "venue rejected order", error=str(response), details=dict(response))
+            if command_id:
+                self.control_store.transition_command(
+                    command_id, ExecutionCommandStatus.ACKED, response=dict(response),
+                )
             return False, str(response.get("errorMsg") or raw or "rejected")
         except Exception as exc:
-            self.store.transition(order_id, "ACK_UNKNOWN", "submission outcome unknown", error=str(exc))
-            try:
-                self.venue.cancel_all(token_id)
-            except Exception:
-                pass
+            current_order = next((
+                row for row in self._active_orders(token_id)
+                if str(row["order_id"]) == order_id
+            ), None)
+            if current_order is not None:
+                target_status = "ACK_UNKNOWN" if dispatched else "REJECTED"
+                self.store.transition(
+                    order_id,
+                    target_status,
+                    "submission outcome unknown" if dispatched else "submission pre-dispatch failed",
+                    error=str(exc),
+                )
+            if command_id:
+                try:
+                    command = self.control_store.command(command_id)
+                    if command is not None and str(command["status"]) not in {
+                        ExecutionCommandStatus.ACKED.value,
+                        ExecutionCommandStatus.FAILED.value,
+                    }:
+                        self.control_store.transition_command(
+                            command_id,
+                            (
+                                ExecutionCommandStatus.UNKNOWN
+                                if dispatched else ExecutionCommandStatus.FAILED
+                            ),
+                            error=str(exc),
+                        )
+                except Exception:
+                    pass
+            if reservation_id and not dispatched:
+                try:
+                    self.gate.release_reservation(
+                        reservation_id=reservation_id,
+                        reason="submission failed before venue dispatch",
+                    )
+                except Exception:
+                    LOGGER.exception("failed to release undispatched Live arm reservation")
             return False, str(exc)
 
     def _kill_switch(self, reason: str) -> None:
-        orders = self.store.active_orders()
-        try:
-            response = self.venue.cancel_all()
-        except Exception as exc:
-            for order in orders:
-                try:
-                    self.store.transition(
-                        str(order["order_id"]), "ACK_UNKNOWN", reason,
-                        error=f"cancel-all failed: {exc}",
-                    )
-                except Exception:
-                    pass
-            raise
+        orders = self._active_orders()
+        failures: list[str] = []
         for order in orders:
             try:
-                self.store.transition(
-                    str(order["order_id"]), "CANCELED", reason, details=dict(response),
-                )
-            except Exception:
-                pass
+                if not self._cancel_one(order, reason=f"kill switch: {reason}"):
+                    failures.append(str(order["order_id"]))
+            except Exception as exc:
+                LOGGER.exception("partition-scoped kill-switch cancel failed")
+                failures.append(f"{order['order_id']}:{exc}")
+        if failures:
+            raise RuntimeError(
+                "kill switch left unresolved partition orders: " + ",".join(failures)
+            )
 
     def _record_evidence_state(
         self,
@@ -1199,7 +2557,20 @@ class MarketMakerWorker:
 
     def run_once(self) -> MakerCycleResult:
         now = utc_now()
+        command_details, command_blocked = self._reconcile_unresolved_execution_commands()
+        if command_blocked:
+            self._record_evidence_state(
+                "execution_reconciliation_blocked",
+                complete=False,
+                details={"commands": command_details},
+                now=now,
+            )
+            return MakerCycleResult(
+                iso_utc(now), 0, 0, 0, len(self._active_orders()),
+                1, 0.0, command_details, gate_status="blocked",
+            )
         lifecycle_details, lifecycle_blocked = self._project_market_lifecycle(now)
+        lifecycle_details = command_details + lifecycle_details
         if lifecycle_blocked:
             try:
                 self._kill_switch("market lifecycle evidence conflict")
@@ -1212,7 +2583,7 @@ class MarketMakerWorker:
                 now=now,
             )
             return MakerCycleResult(
-                iso_utc(now), 0, 0, 0, len(self.store.active_orders()),
+                iso_utc(now), 0, 0, 0, len(self._active_orders()),
                 1, 0.0, lifecycle_details, gate_status="blocked",
             )
         version_canceled, version_errors = self._cancel_stale_strategy_orders()
@@ -1220,7 +2591,7 @@ class MarketMakerWorker:
         tokens = [token for market in targets for token in market.token_ids]
         if not targets:
             canceled, errors = version_canceled, version_errors
-            for token in {str(row["token_id"]) for row in self.store.active_orders()}:
+            for token in {str(row["token_id"]) for row in self._active_orders()}:
                 one, failed = self._cancel_orders(token)
                 canceled += one
                 errors += failed
@@ -1229,7 +2600,7 @@ class MarketMakerWorker:
                 details={"reason": "market catalog missing or no eligible markets"}, now=now,
             )
             return MakerCycleResult(
-                iso_utc(now), 0, 0, canceled, len(self.store.active_orders()),
+                iso_utc(now), 0, 0, canceled, len(self._active_orders()),
                 errors + 1, 0.0,
                 lifecycle_details + [{"reason": "market catalog missing or no eligible markets; all known orders canceled"}],
                 gate_status="blocked",
@@ -1243,7 +2614,7 @@ class MarketMakerWorker:
                 details={"catalog_markets": len(targets)}, now=now,
             )
             return MakerCycleResult(
-                iso_utc(now), len(tokens), 0, canceled, len(self.store.active_orders()),
+                iso_utc(now), len(tokens), 0, canceled, len(self._active_orders()),
                 failed + 1, 0.0,
                 lifecycle_details + [{"reason": f"catalog markets {len(targets)} < required {self.config.maker_min_markets}; all orders canceled"}],
                 gate_status="blocked",
@@ -1258,8 +2629,11 @@ class MarketMakerWorker:
         self._project_fill_markouts(now)
 
         token_health = self._token_feed_health(tokens)
+        gap_canceled, gap_errors = self._sweep_shadow_gap_orders(token_health)
         ready_targets: list[TargetMarket] = []
         affected_tokens: set[str] = set()
+        suspect_tokens: set[str] = set()
+        unrecoverable_tokens: set[str] = set()
         health_details: list[dict[str, Any]] = list(lifecycle_details)
         for market in targets:
             unhealthy = [token_health[token] for token in market.token_ids if not token_health[token].ready]
@@ -1270,6 +2644,17 @@ class MarketMakerWorker:
             # unsafe, stop and cancel both sides of that market, not unrelated
             # markets sharing neither token nor shard.
             affected_tokens.update(market.token_ids)
+            market_health_states = [
+                self._health_state(health, now=now) for health in unhealthy
+            ]
+            if any(state is HealthState.UNRECOVERABLE for state in market_health_states):
+                # A binary condition is one risk unit.  Losing either outcome
+                # feed invalidates both quote lanes; never leave a healthy
+                # complement exposed as an unprotected half-condition.
+                unrecoverable_tokens.update(market.token_ids)
+                suspect_tokens.difference_update(market.token_ids)
+            else:
+                suspect_tokens.update(market.token_ids)
             health_details.append({
                 "market_id": market.market_id,
                 "reason": "market feed not ready",
@@ -1280,37 +2665,51 @@ class MarketMakerWorker:
                         "connection_epoch": health.connection_epoch,
                         "snapshot_at": health.snapshot_at,
                         "gap_open": health.gap_open,
+                        "lifecycle_health": self._health_state(health, now=now).value,
                         "rest_reconcile": self._rest_failure_reason.get(health.token_id, ""),
                     }
                     for health in unhealthy
                 ],
             })
 
-        canceled, failed = version_canceled, version_errors
-        for token_id in sorted(affected_tokens):
+        canceled = version_canceled + gap_canceled
+        failed = version_errors + gap_errors
+        for token_id in sorted(unrecoverable_tokens):
             one, errors = self._cancel_orders(token_id, reason="token market feed gap")
             canceled += one
             failed += errors
         if not ready_targets:
-            orphan_canceled, orphan_failed = self._cancel_orphan_orders(set())
-            canceled += orphan_canceled
-            failed += orphan_failed
             self._record_evidence_state(
                 "feed_blocked", complete=False,
-                details={"affected_tokens": sorted(affected_tokens)}, now=now,
+                details={
+                    "affected_tokens": sorted(affected_tokens),
+                    "frozen_tokens": sorted(suspect_tokens),
+                    "canceled_tokens": sorted(unrecoverable_tokens),
+                }, now=now,
             )
             return MakerCycleResult(
-                iso_utc(now), len(tokens), 0, canceled, len(self.store.active_orders()),
+                iso_utc(now), len(tokens), 0, canceled, len(self._active_orders()),
                 failed + 1, 0.0,
                 health_details or [{"reason": "no market has a current token snapshot and healthy feed"}],
-                fills_recorded=fills, gate_status="blocked",
+                fills_recorded=fills,
+                gate_status="degraded" if suspect_tokens else "blocked",
             )
         feed_ready_targets = [
             market for market in ready_targets
             if all(self._book_eligible(self.book_manager.book(token)) for token in market.token_ids)
         ]
         quote_plans: dict[tuple[str, str], dict[str, Any]] = {}
-        ranked_targets: list[tuple[int, float, str, TargetMarket]] = []
+        # Existing queue positions are incumbents, not disposable by-products
+        # of a score sort.  Inventory remains first priority; among otherwise
+        # eligible markets an incumbent keeps its slot until its own economics
+        # or safety mandate fails.  This prevents harmless rank jitter from
+        # continuously donating queue priority to the venue.
+        incumbent_market_ids = {
+            str(order["market_id"])
+            for order in self._active_orders()
+            if self._order_evidence_matches(order)
+        }
+        ranked_targets: list[tuple[int, float, int, str, TargetMarket]] = []
         for market in feed_ready_targets:
             token_scores = []
             token_evidence: list[dict[str, Any]] = []
@@ -1368,6 +2767,7 @@ class MarketMakerWorker:
                 })
             if token_scores and (
                 has_inventory
+                or market.market_id in incumbent_market_ids
                 or any(
                     self._buy_score_allowed(
                         quote_plans[(market.market_id, token)]["economics"],
@@ -1377,9 +2777,23 @@ class MarketMakerWorker:
                     if (market.market_id, token) in quote_plans
                 )
             ):
-                ranked_targets.append(
-                    (0 if has_inventory else 1, -max(token_scores), market.market_id, market),
-                )
+                incumbent_bonus = 0.0
+                if market.market_id in incumbent_market_ids:
+                    incumbent_bonus = max(
+                        (
+                            100.0 * float(plan["book"].tick_size)
+                            / max(0.01, float(plan["book"].mid_price()))
+                        )
+                        for (candidate_market, _token), plan in quote_plans.items()
+                        if candidate_market == market.market_id
+                    )
+                ranked_targets.append((
+                    0 if has_inventory else 1,
+                    -(max(token_scores) + incumbent_bonus),
+                    0 if market.market_id in incumbent_market_ids else 1,
+                    market.market_id,
+                    market,
+                ))
             elif token_scores:
                 health_details.append({
                     "market_id": market.market_id,
@@ -1387,11 +2801,30 @@ class MarketMakerWorker:
                     "scores": [round(value, 3) for value in token_scores],
                     "token_evidence": token_evidence,
                 })
-        ranked_targets.sort(key=lambda row: row[:3])
-        targets = [row[3] for row in ranked_targets[: self.config.maker_max_markets]]
-        eligible_tokens = {token for market in targets for token in market.token_ids}
+        ranked_targets.sort(key=lambda row: row[:4])
+        targets = [row[4] for row in ranked_targets[: self.config.maker_max_markets]]
+        selected_market_ids = {market.market_id for market in targets}
+        excluded_positive_ev = [
+            float(plan["economics"].expected_net_ev_lcb_usdc)
+            for (market_id, _token), plan in quote_plans.items()
+            if market_id not in selected_market_ids
+            and plan["economics"].expected_net_ev_lcb_usdc is not None
+            and float(plan["economics"].expected_net_ev_lcb_usdc) > 0
+        ]
+        # Capital opportunity cost is endogenous: the best positive LCB that
+        # could not receive a market slot, amortized over this value horizon.
+        # No challenger means no fabricated capital charge.
+        capital_opportunity_cost_rate = (
+            max(excluded_positive_ev) / _MARKET_TRADE_WINDOW_SECONDS
+            if excluded_positive_ev else 0.0
+        )
+        eligible_tokens = {
+            token for market in targets for token in market.token_ids
+        } | suspect_tokens
         if not targets:
-            orphan_canceled, orphan_failed = self._cancel_orphan_orders(set())
+            # Healthy markets with no deployable mandate are canceled, while
+            # temporarily suspect orders remain frozen pending reconciliation.
+            orphan_canceled, orphan_failed = self._cancel_orphan_orders(suspect_tokens)
             canceled += orphan_canceled
             failed += orphan_failed
             valuation_bids = {
@@ -1422,7 +2855,7 @@ class MarketMakerWorker:
                 valuation_bids, terminal_prices=terminal_prices, now=now,
             )
             return MakerCycleResult(
-                iso_utc(now), len(tokens), 0, canceled, len(self.store.active_orders()),
+                iso_utc(now), len(tokens), 0, canceled, len(self._active_orders()),
                 failed, 0.0,
                 health_details + [{"reason": "no market currently has deployable positive-economics evidence"}],
                 fills_recorded=fills,
@@ -1629,6 +3062,15 @@ class MarketMakerWorker:
                     "portfolio_limit_usdc": self.config.maker_max_portfolio_worst_loss_usdc,
                 })
             portfolio_worst_case_loss += condition_plan.risk_after.worst_case_loss_usdc
+            condition_risk_delta = (
+                condition_plan.risk_after.worst_case_loss_usdc
+                - condition_plan.risk_before.worst_case_loss_usdc
+            )
+            buy_notional_total = sum(
+                intent.price * intent.size
+                for intent in condition_plan.intents
+                if intent.side == "BUY"
+            )
             intents_by_token: dict[str, list[Any]] = {token: [] for token in market.token_ids}
             for intent in condition_plan.intents:
                 intents_by_token[intent.token_id].append(intent)
@@ -1648,23 +3090,88 @@ class MarketMakerWorker:
                     (intent.side, intent.price, intent.size)
                     for intent in intents_by_token[token_id]
                 ]
-                kept, old_canceled, old_errors = self._reconcile_existing_quotes(
-                    token_id, desired, book.tick_size
+                quote_intents = [
+                    self._quote_intent(
+                        market=market,
+                        token_id=token_id,
+                        complement=complement,
+                        side=intent.side,
+                        price=intent.price,
+                        size=intent.size,
+                        purpose=intent.purpose,
+                        expected_ev_lcb=economics.expected_net_ev_lcb_usdc,
+                        production_evidence_complete=(
+                            self._forward_evidence_complete(economics, statistics)
+                            and bool(economics.expected_value_eligible)
+                            and int(statistics.markout_sample_count or 0)
+                            >= self._economics.policy.min_ev_samples
+                        ),
+                        phase=condition_plan.phase,
+                        condition_risk_permitted=(
+                            condition_plan.risk_after.worst_case_loss_usdc
+                            <= condition_planner.max_condition_loss_usdc + 1e-9
+                        ),
+                        portfolio_risk_permitted=(
+                            portfolio_worst_case_loss
+                            <= self.config.maker_max_portfolio_worst_loss_usdc + 1e-9
+                        ),
+                        health=token_health[token_id],
+                        book=book,
+                        inventory_shares=inventory.shares,
+                        now=now,
+                    )
+                    for intent in intents_by_token[token_id]
+                ]
+                quote_intent_by_side = {intent.side: intent for intent in quote_intents}
+                risk_delta_by_side: dict[str, float] = {}
+                token_buy_notional = sum(
+                    intent.price * intent.size
+                    for intent in intents_by_token[token_id]
+                    if intent.side == "BUY"
+                )
+                if token_buy_notional > 0 and buy_notional_total > 0:
+                    risk_delta_by_side["BUY"] = (
+                        condition_risk_delta * token_buy_notional / buy_notional_total
+                    )
+                token_sell_size = sum(
+                    intent.size
+                    for intent in intents_by_token[token_id]
+                    if intent.side == "SELL"
+                )
+                if token_sell_size > 0 and inventory.shares > 1e-12:
+                    risk_delta_by_side["SELL"] = -min(
+                        inventory.cost_basis_usdc,
+                        inventory.cost_basis_usdc / inventory.shares * token_sell_size,
+                    )
+                kept, add_sides, old_canceled, old_errors, lifecycle_decisions = (
+                    self._reconcile_quote_intents(
+                        market=market,
+                        token_id=token_id,
+                        intents=quote_intents,
+                        book=book,
+                        statistics=statistics,
+                        health=token_health[token_id],
+                        now=now,
+                        risk_delta_by_side=risk_delta_by_side,
+                        capital_cost_usdc_per_second=capital_opportunity_cost_rate,
+                    )
                 )
                 canceled += old_canceled
                 errors += old_errors
                 for side, price, size in desired:
                     if size <= 0:
                         continue
-                    if side in kept:
+                    if side in kept or side not in add_sides:
                         continue
                     incremental_risk = price * size if side == "BUY" else 0.0
                     if inventory_total + committed_notional + incremental_risk > self.config.maker_max_total_exposure_usdc:
                         continue
                     best_bid = book.best_bid()
                     best_ask = book.best_ask()
+                    active_intent = quote_intent_by_side[side]
                     ok, reason = self._submit(
                         market, token_id, complement, side, price, size, book,
+                        decision_id=add_sides[side],
                         diagnostics={
                             "best_bid": best_bid.price if best_bid else None,
                             "best_ask": best_ask.price if best_ask else None,
@@ -1673,6 +3180,11 @@ class MarketMakerWorker:
                                 abs(book.mid_price() - price) / book.tick_size, 6,
                             ),
                             "queue_ahead_shares": self._queue_at_price(book, side, price),
+                            "book_depth_usdc": min(
+                                book.depth_usdc("BUY"), book.depth_usdc("SELL"),
+                            ),
+                            "category": market.category or "unknown",
+                            "sports_market_type": market.sports_market_type or "",
                             "arrival_rate_per_minute": statistics.trade_arrival_rate_per_minute,
                             "maker_markout_1s": statistics.maker_markout_1s,
                             "maker_markout_10s": statistics.maker_markout_10s,
@@ -1686,6 +3198,13 @@ class MarketMakerWorker:
                             "expected_value_eligible": economics.expected_value_eligible,
                             "market_phase": condition_plan.phase.value,
                             "condition_worst_case_loss_usdc": condition_plan.risk_after.worst_case_loss_usdc,
+                            "quote_intent_id": active_intent.intent_id,
+                            "quote_intent_revision_id": active_intent.revision_id,
+                            "quote_intent_purpose": active_intent.purpose.value,
+                            "quote_intent_price_range": dict(
+                                active_intent.price_range.identity_payload()
+                            ),
+                            "quote_intent_watermark": active_intent.watermark_identity,
                         },
                     )
                     submitted += int(ok)
@@ -1734,8 +3253,9 @@ class MarketMakerWorker:
                     ),
                     "condition_loss_limit_usdc": condition_planner.max_condition_loss_usdc,
                     "order_purposes": [intent.purpose for intent in intents_by_token[token_id]],
+                    "order_lifecycle_decisions": lifecycle_decisions,
                 })
-        resting = len(self.store.active_orders())
+        resting = len(self._active_orders())
         gate_status = "degraded" if degraded else "shadow"
         if self.config.mode is ExecutionMode.LIVE:
             live_reason = self.gate.evaluate(self.config.maker_order_size_usdc).reason
@@ -1755,7 +3275,7 @@ class MarketMakerWorker:
             )
             return MakerCycleResult(
                 iso_utc(now), len(tokens), submitted, canceled,
-                len(self.store.active_orders()), errors, inventory_total,
+                len(self._active_orders()), errors, inventory_total,
                 details[:19] + [{"reason": str(exc)}], fills, "degraded", {},
             )
         lifetime_metrics = self._safe_lifetime_metrics(
@@ -1772,6 +3292,12 @@ class MarketMakerWorker:
             "strategy_version": self.config.maker_strategy_version,
             "data_quality_version": self.config.maker_data_quality_version,
             "evidence_version": self.config.maker_evidence_version,
+            "evidence_generation": self.config.maker_evidence_generation,
+            "research_enabled": self.config.maker_research_enabled,
+            "markout_model_evidence_version": (
+                self.config.maker_markout_model_evidence_version
+            ),
+            "markout_model_artifact_id": self.config.maker_markout_model_artifact_id,
             "evidence_profile": self.config.maker_evidence_profile,
             "mode": self.config.mode.value, "tokens_evaluated": result.tokens_evaluated,
             "orders_submitted": result.orders_submitted, "orders_canceled": result.orders_canceled,

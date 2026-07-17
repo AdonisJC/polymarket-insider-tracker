@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
-  <title>Polymarket · Maker v4 控制台</title>
+  <title>Polymarket · Maker v5 控制台</title>
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
       <div class="brand-mark" aria-hidden="true">P</div>
       <div>
         <strong>Polymarket</strong>
-        <span>Maker v4 控制台</span>
+        <span>Maker v5 控制台</span>
       </div>
     </div>
 
@@ -69,7 +69,7 @@
     <section id="page-cockpit" class="page">
       <div class="hero-panel">
         <div class="hero-copy">
-          <span class="hero-kicker">Maker Admission v4</span>
+          <span class="hero-kicker">Maker Admission v5</span>
           <h2 id="admission-headline">正在读取正式准入状态</h2>
           <p id="admission-subtitle">旧 v3 证据不会计入本页。所有数值均绑定当前 strategy/evidence identity。</p>
           <div class="hero-meta">
@@ -85,12 +85,12 @@
       <div id="core-progress-grid" class="progress-grid"></div>
 
       <div class="metric-grid six">
-        <article class="metric-card"><span>总 MTM PnL</span><strong id="metric-total-pnl">—</strong><small>v4 当前证据</small></article>
+        <article class="metric-card"><span>总 MTM PnL</span><strong id="metric-total-pnl">—</strong><small>v5 当前证据</small></article>
         <article class="metric-card"><span>已实现 PnL</span><strong id="metric-realized">—</strong><small>不含旧版本</small></article>
         <article class="metric-card"><span>未实现 PnL</span><strong id="metric-unrealized">—</strong><small>按可执行估值</small></article>
         <article class="metric-card"><span>现金占用</span><strong id="metric-reserved">—</strong><small>RESTING BUY 预留</small></article>
         <article class="metric-card"><span>活跃订单</span><strong id="metric-orders">—</strong><small id="metric-order-sides">—</small></article>
-        <article class="metric-card"><span>当前库存</span><strong id="metric-inventory">—</strong><small>v4 精确库存</small></article>
+        <article class="metric-card"><span>当前库存</span><strong id="metric-inventory">—</strong><small>v5 精确库存</small></article>
       </div>
 
       <div class="two-column wide-left">
@@ -113,7 +113,7 @@
     <section id="page-evidence" class="page hidden">
       <div class="section-intro"><div><span class="eyebrow">EXECUTION QUALITY</span><h2>Fill、Markout 与 Episode</h2></div><p>Markout 来自实际模拟成交，不使用“可能成交”的报价替代。</p></div>
       <div class="metric-grid four">
-        <article class="metric-card"><span>v4 Fill</span><strong id="ev-fill-count">—</strong><small id="ev-fill-sides">—</small></article>
+        <article class="metric-card"><span>v5 Fill</span><strong id="ev-fill-count">—</strong><small id="ev-fill-sides">—</small></article>
         <article class="metric-card"><span>60秒覆盖率</span><strong id="ev-coverage">—</strong><small>目标 ≥ 99%</small></article>
         <article class="metric-card"><span>60秒健康率</span><strong id="ev-complete">—</strong><small>目标 ≥ 90%</small></article>
         <article class="metric-card"><span>60秒删失率</span><strong id="ev-censored">—</strong><small>目标 ≤ 1%</small></article>
@@ -129,6 +129,15 @@
           <p class="callout">正式统计冻结最早50个关闭事件；失败后不会靠后续赢家反复重试。</p>
         </article>
       </div>
+      <article class="panel">
+        <div class="panel-heading"><div><span class="panel-kicker">ORDER CONTROL</span><h3>v5 生命周期与命令闭环</h3></div></div>
+        <div class="metric-grid four embedded">
+          <div class="metric-card"><span>未决命令</span><strong id="control-unresolved">—</strong><small>必须保持为 0</small></div>
+          <div class="metric-card"><span>已确认命令</span><strong id="control-acked">—</strong><small>Venue 已明确响应</small></div>
+          <div class="metric-card"><span>撤换决策</span><strong id="control-replacements">—</strong><small>仅允许已确认价值优势</small></div>
+          <div class="metric-card"><span>控制面决策</span><strong id="control-decisions">—</strong><small>仅持久化有副作用决策</small></div>
+        </div>
+      </article>
       <article class="panel">
         <div class="panel-heading"><div><span class="panel-kicker">RECENT FILLS</span><h3>最近成交</h3></div></div>
         <div class="table-wrap"><table><thead><tr><th>时间</th><th>市场</th><th>结果</th><th>方向</th><th>价格</th><th>份额</th><th>费用</th></tr></thead><tbody id="fill-body"></tbody></table></div>

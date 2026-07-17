@@ -12,7 +12,8 @@ Endpoints:
   GET /api/positions       → root positions (open + redeemable)
   GET /api/ledger          → recent ledger batches + lines
   GET /api/maker           → maker worker status (from JSON state file)
-  GET /api/maker-v4        → read-only v4 evidence, risk and admission projection
+  GET /api/maker-v5        → current queue-aware evidence, control, risk and admission
+  GET /api/maker-v4        → compatibility alias for existing dashboard clients
   GET /api/audit           → latest audit results (from JSON state file)
   GET /api/services        → systemd service status (polymarket-trading-core-*)
   GET /api/signals         → signal_decision summary
@@ -31,7 +32,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from .maker_dashboard import MakerV4DashboardService, connect_read_only
+from .maker_dashboard import MakerDashboardService, connect_read_only
 
 DASHBOARD_DIR = Path(__file__).resolve().parent.parent.parent / "dashboard"
 DEFAULT_DB = os.getenv("POLYMARKET_CORE_DB", "data/trading-core/trading-core-v2.sqlite3")
@@ -71,7 +72,7 @@ class TradingCoreAPI:
         self.maker_state = maker_state
         self.audit_state = audit_state
         self.account_truth = account_truth
-        self.maker_v4_service = MakerV4DashboardService(db_path, maker_state)
+        self.maker_v4_service = MakerDashboardService(db_path, maker_state)
 
     def overview(self) -> dict:
         conn = _connect_ro(self.db_path)
@@ -350,6 +351,9 @@ class TradingCoreAPI:
     def maker_v4(self) -> dict:
         return self.maker_v4_service.snapshot()
 
+    def maker_v5(self) -> dict:
+        return self.maker_v4_service.snapshot()
+
     def all(self) -> dict:
         return {
             "overview": self.overview(),
@@ -362,6 +366,7 @@ class TradingCoreAPI:
             "services": self.services(),
             "maker": self.maker(),
             "maker_v4": self.maker_v4(),
+            "maker_v5": self.maker_v5(),
         }
 
 
@@ -406,6 +411,7 @@ def make_handler(api: TradingCoreAPI) -> type[BaseHTTPRequestHandler]:
                 "/api/services": lambda: api.services(),
                 "/api/maker": lambda: api.maker(),
                 "/api/maker-v4": lambda: api.maker_v4(),
+                "/api/maker-v5": lambda: api.maker_v5(),
                 "/api/all": lambda: api.all(),
                 "/healthz": lambda: {"status": "ok", "time": time.time()},
             }

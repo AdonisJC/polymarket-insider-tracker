@@ -800,6 +800,216 @@ MIGRATIONS: tuple[str, ...] = (
     BEFORE DELETE ON maker_reward_receipt
     BEGIN SELECT RAISE(ABORT, 'maker reward receipts are immutable'); END;
     """,
+    """
+    CREATE TABLE IF NOT EXISTS maker_quote_intent (
+        revision_id TEXT PRIMARY KEY,
+        intent_id TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+        strategy_version TEXT NOT NULL,
+        evidence_version TEXT NOT NULL,
+        market_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        token_id TEXT NOT NULL,
+        complement_token_id TEXT NOT NULL,
+        side TEXT NOT NULL CHECK(side IN ('BUY','SELL')),
+        purpose TEXT NOT NULL CHECK(purpose IN (
+            'ENTRY','RESEARCH_ENTRY','RISK_REDUCING_BUY','EXIT'
+        )),
+        minimum_price REAL NOT NULL CHECK(minimum_price > 0 AND minimum_price < 1),
+        maximum_price REAL NOT NULL CHECK(maximum_price > 0 AND maximum_price < 1),
+        tick_size REAL NOT NULL CHECK(tick_size > 0 AND tick_size < 1),
+        minimum_remaining_size REAL NOT NULL CHECK(minimum_remaining_size >= 0),
+        target_remaining_size REAL NOT NULL CHECK(target_remaining_size > 0),
+        maximum_remaining_size REAL NOT NULL CHECK(maximum_remaining_size > 0),
+        expected_net_ev_lcb_usdc REAL NOT NULL,
+        market_phase TEXT NOT NULL,
+        watermark_identity TEXT NOT NULL,
+        issued_at TEXT NOT NULL,
+        valid_until TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        CHECK(minimum_price <= maximum_price),
+        CHECK(minimum_remaining_size <= target_remaining_size),
+        CHECK(target_remaining_size <= maximum_remaining_size),
+        CHECK(valid_until > issued_at),
+        UNIQUE(intent_id,revision_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_quote_intent_lane
+        ON maker_quote_intent(
+            mode,strategy_version,evidence_version,intent_id,issued_at
+        );
+    CREATE INDEX IF NOT EXISTS idx_maker_quote_intent_token_validity
+        ON maker_quote_intent(mode,token_id,side,valid_until);
+
+    CREATE TABLE IF NOT EXISTS maker_order_decision (
+        decision_id TEXT PRIMARY KEY,
+        intent_revision_id TEXT REFERENCES maker_quote_intent(revision_id),
+        order_id TEXT REFERENCES maker_order(order_id),
+        mode TEXT NOT NULL CHECK(mode IN ('shadow','live')),
+        strategy_version TEXT NOT NULL,
+        evidence_version TEXT NOT NULL,
+        action TEXT NOT NULL CHECK(action IN (
+            'keep','freeze','add','cancel','cancel_then_replace','reconcile_unknown'
+        )),
+        reason TEXT NOT NULL,
+        state_hash TEXT NOT NULL,
+        price_within_intent INTEGER CHECK(price_within_intent IN (0,1)),
+        size_within_intent INTEGER CHECK(size_within_intent IN (0,1)),
+        keep_value_lcb REAL,
+        replacement_value_lcb REAL,
+        replacement_advantage_lcb REAL,
+        observed_at TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_order_decision_intent_time
+        ON maker_order_decision(intent_revision_id,observed_at,decision_id);
+    CREATE INDEX IF NOT EXISTS idx_maker_order_decision_order_time
+        ON maker_order_decision(order_id,observed_at,decision_id);
+    CREATE INDEX IF NOT EXISTS idx_maker_order_decision_evidence
+        ON maker_order_decision(
+            mode,strategy_version,evidence_version,observed_at,action
+        );
+
+    CREATE TABLE IF NOT EXISTS maker_execution_command (
+        command_id TEXT PRIMARY KEY,
+        decision_id TEXT NOT NULL REFERENCES maker_order_decision(decision_id),
+        order_id TEXT REFERENCES maker_order(order_id),
+        command_type TEXT NOT NULL CHECK(command_type IN (
+            'SUBMIT','CANCEL','CANCEL_ALL','RECONCILE'
+        )),
+        idempotency_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK(status IN (
+            'PENDING','DISPATCHING','ACKED','UNKNOWN','FAILED'
+        )),
+        attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_error TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        response_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_execution_command_unresolved
+        ON maker_execution_command(status,created_at,command_id);
+    CREATE INDEX IF NOT EXISTS idx_maker_execution_command_decision
+        ON maker_execution_command(decision_id,created_at,command_id);
+
+    CREATE TRIGGER IF NOT EXISTS trg_maker_quote_intent_no_update
+    BEFORE UPDATE ON maker_quote_intent
+    BEGIN SELECT RAISE(ABORT, 'maker quote intents are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_quote_intent_no_delete
+    BEFORE DELETE ON maker_quote_intent
+    BEGIN SELECT RAISE(ABORT, 'maker quote intents are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_order_decision_no_update
+    BEFORE UPDATE ON maker_order_decision
+    BEGIN SELECT RAISE(ABORT, 'maker order decisions are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_order_decision_no_delete
+    BEFORE DELETE ON maker_order_decision
+    BEGIN SELECT RAISE(ABORT, 'maker order decisions are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_execution_command_no_delete
+    BEFORE DELETE ON maker_execution_command
+    BEGIN SELECT RAISE(ABORT, 'maker execution commands cannot be deleted'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_execution_command_identity_immutable
+    BEFORE UPDATE OF
+        command_id,decision_id,order_id,command_type,idempotency_key,created_at,payload_json
+    ON maker_execution_command
+    BEGIN SELECT RAISE(ABORT, 'maker execution command identity is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_execution_command_terminal_immutable
+    BEFORE UPDATE ON maker_execution_command
+    WHEN OLD.status IN ('ACKED','FAILED')
+    BEGIN SELECT RAISE(ABORT, 'terminal maker execution commands are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_execution_command_attempt_sequence
+    BEFORE UPDATE OF attempt_count ON maker_execution_command
+    WHEN NOT (
+        NEW.attempt_count = OLD.attempt_count
+        OR (
+            OLD.status IN ('PENDING','UNKNOWN')
+            AND NEW.status='DISPATCHING'
+            AND NEW.attempt_count = OLD.attempt_count + 1
+        )
+    )
+    BEGIN SELECT RAISE(ABORT, 'invalid maker execution attempt sequence'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_execution_command_status
+    BEFORE UPDATE OF status ON maker_execution_command
+    WHEN NOT (
+        NEW.status = OLD.status
+        OR (OLD.status='PENDING' AND NEW.status IN ('DISPATCHING','FAILED'))
+        OR (OLD.status='DISPATCHING' AND NEW.status IN ('ACKED','UNKNOWN','FAILED'))
+        OR (OLD.status='UNKNOWN' AND NEW.status IN ('DISPATCHING','ACKED','FAILED'))
+    )
+    BEGIN SELECT RAISE(ABORT, 'invalid maker execution command transition'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_execution_command_failure_reason
+    BEFORE UPDATE ON maker_execution_command
+    WHEN NEW.status IN ('UNKNOWN','FAILED') AND length(trim(NEW.last_error))=0
+    BEGIN SELECT RAISE(ABORT, 'unknown or failed maker command requires a reason'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_execution_command_time_monotonic
+    BEFORE UPDATE ON maker_execution_command
+    WHEN NEW.updated_at < OLD.updated_at
+    BEGIN SELECT RAISE(ABORT, 'maker execution command time cannot move backwards'); END;
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS maker_live_arm_reservation (
+        reservation_id TEXT PRIMARY KEY,
+        arm_id TEXT NOT NULL REFERENCES live_arm(arm_id),
+        order_id TEXT NOT NULL UNIQUE REFERENCES maker_order(order_id),
+        amount_usdc REAL NOT NULL CHECK(amount_usdc > 0),
+        status TEXT NOT NULL CHECK(status IN ('RESERVED','CONSUMED','RELEASED')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_live_arm_reservation_status
+        ON maker_live_arm_reservation(status,arm_id,created_at);
+    CREATE TRIGGER IF NOT EXISTS trg_maker_live_arm_reservation_identity
+    BEFORE UPDATE OF reservation_id,arm_id,order_id,amount_usdc,created_at
+    ON maker_live_arm_reservation
+    BEGIN SELECT RAISE(ABORT, 'live arm reservation identity is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_live_arm_reservation_status
+    BEFORE UPDATE OF status ON maker_live_arm_reservation
+    WHEN NOT (
+        NEW.status=OLD.status
+        OR (OLD.status='RESERVED' AND NEW.status IN ('CONSUMED','RELEASED'))
+    )
+    BEGIN SELECT RAISE(ABORT, 'invalid live arm reservation transition'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_live_arm_reservation_terminal
+    BEFORE UPDATE ON maker_live_arm_reservation
+    WHEN OLD.status IN ('CONSUMED','RELEASED')
+    BEGIN SELECT RAISE(ABORT, 'terminal live arm reservation is immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_live_arm_reservation_no_delete
+    BEFORE DELETE ON maker_live_arm_reservation
+    BEGIN SELECT RAISE(ABORT, 'live arm reservations cannot be deleted'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_submit_command_requires_order
+    BEFORE INSERT ON maker_execution_command
+    WHEN NEW.command_type='SUBMIT' AND NEW.order_id IS NULL
+    BEGIN SELECT RAISE(ABORT, 'SUBMIT command requires a prepared order'); END;
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS maker_markout_model_artifact (
+        artifact_id TEXT PRIMARY KEY,
+        source_mode TEXT NOT NULL CHECK(source_mode='shadow'),
+        strategy_version TEXT NOT NULL,
+        data_quality_version TEXT NOT NULL,
+        trained_from TEXT NOT NULL,
+        trained_through TEXT NOT NULL,
+        sample_count INTEGER NOT NULL CHECK(sample_count > 0),
+        sample_ids_json TEXT NOT NULL,
+        sample_payload_json TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL CHECK(length(content_sha256)=64),
+        model_schema TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        CHECK(trained_through >= trained_from)
+    );
+    CREATE INDEX IF NOT EXISTS idx_maker_markout_model_source
+        ON maker_markout_model_artifact(
+            source_mode,strategy_version,data_quality_version,trained_through
+        );
+    CREATE TRIGGER IF NOT EXISTS trg_maker_markout_model_artifact_no_update
+    BEFORE UPDATE ON maker_markout_model_artifact
+    BEGIN SELECT RAISE(ABORT, 'maker markout model artifacts are immutable'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_maker_markout_model_artifact_no_delete
+    BEFORE DELETE ON maker_markout_model_artifact
+    BEGIN SELECT RAISE(ABORT, 'maker markout model artifacts are immutable'); END;
+    """,
 )
 
 

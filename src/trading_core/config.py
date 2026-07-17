@@ -77,8 +77,12 @@ class CoreConfig:
     maker_max_portfolio_worst_loss_usdc: float = 40.0
     maker_min_complete_set_edge: float = 0.01
     maker_min_closed_events: int = 50
-    maker_strategy_version: str = "maker-condition-v4"
-    maker_data_quality_version: str = "maker-feed-v4"
+    maker_strategy_version: str = "maker-condition-v5"
+    maker_data_quality_version: str = "maker-feed-v5"
+    maker_evidence_generation: str = "research-1"
+    maker_markout_model_source_version: str = ""
+    maker_markout_model_artifact_id: str = ""
+    maker_research_enabled: bool = True
     maker_market_catalog_path: str = "data/runtime/active-markets.json"
     maker_book_stale_seconds: int = 90
     maker_event_poll_seconds: float = 1.0
@@ -106,9 +110,22 @@ class CoreConfig:
 
         selection = MarketSelectionPolicy()
         return {
-            "profile_schema": 8,
+            "profile_schema": 10,
             "strategy_version": self.maker_strategy_version,
             "data_quality_base": self.maker_data_quality_version,
+            # A generation is a preregistered evaluation cohort.  It changes
+            # the evidence partition without pretending that the trading
+            # policy changed.
+            "evidence_generation": self.maker_evidence_generation,
+            "research_enabled": self.maker_research_enabled,
+            "markout_model_source": (
+                self.maker_markout_model_source_version.strip()
+                or "current-generation"
+            ),
+            "markout_model_artifact_id": (
+                self.maker_markout_model_artifact_id.strip() or "rolling-research"
+            ),
+            "markout_transfer": "side-price-decile-hierarchical-v1",
             "require_ws": self.maker_require_ws,
             "fill_model": "trade-through-queue-v2-atomic-application",
             "clob_persistence": "canonical-economic-facts-plus-materialized-book-state-v1",
@@ -120,7 +137,13 @@ class CoreConfig:
             "candidate_selection": "reward-volume-liquidity-plus-bounded-rotation-v1",
             "candidate_exploration_fraction": self.maker_exploration_fraction,
             "candidate_rotation_bucket_hours": 6,
-            "quote_placement": "condition-joint-plan-visible-touch-v1",
+            "quote_placement": "condition-joint-plan-queue-aware-intent-v2",
+            "quote_intent": "immutable-price-size-risk-envelope-v1",
+            "order_lifecycle": "single-authority-keep-freeze-cancel-replace-v1",
+            "order_value": "queue-flow-markout-inventory-lcb-v1",
+            "replacement_policy": "replacement-lcb-minus-keep-ucb-and-switch-cost-v1",
+            "execution_command": "transactional-outbox-reconcile-unknown-v1",
+            "feed_health_policy": "healthy-suspect-unrecoverable-v1",
             "market_selection_policy": {
                 "minimum_score": selection.minimum_score,
                 "arrival_reference_per_minute": selection.arrival_reference_per_minute,
@@ -162,7 +185,10 @@ class CoreConfig:
             "max_spread": self.maker_max_spread,
             "order_size_usdc": self.maker_order_size_usdc,
             "max_inventory_usdc": self.maker_max_inventory_usdc,
-            "requote_seconds": self.maker_requote_interval_seconds,
+            # This is a control-loop cadence in v5.  It is deliberately not a
+            # resting-order expiry: queue-preserving lifecycle decisions own
+            # cancellation and replacement.
+            "control_loop_seconds": self.maker_requote_interval_seconds,
             "book_stale_seconds": self.maker_book_stale_seconds,
             "min_book_depth_usdc": self.maker_min_book_depth_usdc,
             "max_total_exposure_usdc": self.maker_max_total_exposure_usdc,
@@ -181,6 +207,17 @@ class CoreConfig:
     def maker_evidence_version(self) -> str:
         digest = stable_id("maker_evidence_profile", self.maker_evidence_profile).rsplit("_", 1)[-1]
         return f"{self.maker_data_quality_version}:{digest[:16]}"
+
+    @property
+    def maker_markout_model_evidence_version(self) -> str:
+        """Frozen training cohort used by the queue-value model.
+
+        During research this defaults to the current cohort.  A clean
+        production cohort must explicitly pin the completed research cohort;
+        its fills and PnL then remain independent while the model is read-only.
+        """
+        source = self.maker_markout_model_source_version.strip()
+        return source or self.maker_evidence_version
 
     @classmethod
     def from_env(cls) -> "CoreConfig":
@@ -234,8 +271,18 @@ class CoreConfig:
             maker_max_portfolio_worst_loss_usdc=_float("POLYMARKET_CORE_MAKER_MAX_PORTFOLIO_WORST_LOSS_USDC", 40.0),
             maker_min_complete_set_edge=_float("POLYMARKET_CORE_MAKER_MIN_COMPLETE_SET_EDGE", 0.01),
             maker_min_closed_events=_int("POLYMARKET_CORE_MAKER_MIN_CLOSED_EVENTS", 50),
-            maker_strategy_version=os.getenv("POLYMARKET_CORE_MAKER_STRATEGY_VERSION", "maker-condition-v4"),
-            maker_data_quality_version=os.getenv("POLYMARKET_CORE_MAKER_DATA_QUALITY_VERSION", "maker-feed-v4"),
+            maker_strategy_version=os.getenv("POLYMARKET_CORE_MAKER_STRATEGY_VERSION", "maker-condition-v5"),
+            maker_data_quality_version=os.getenv("POLYMARKET_CORE_MAKER_DATA_QUALITY_VERSION", "maker-feed-v5"),
+            maker_evidence_generation=os.getenv(
+                "POLYMARKET_CORE_MAKER_EVIDENCE_GENERATION", "research-1",
+            ),
+            maker_markout_model_source_version=os.getenv(
+                "POLYMARKET_CORE_MAKER_MARKOUT_MODEL_SOURCE_VERSION", "",
+            ),
+            maker_markout_model_artifact_id=os.getenv(
+                "POLYMARKET_CORE_MAKER_MARKOUT_MODEL_ARTIFACT_ID", "",
+            ),
+            maker_research_enabled=_bool("POLYMARKET_CORE_MAKER_RESEARCH_ENABLED", True),
             maker_market_catalog_path=os.getenv(
                 "POLYMARKET_CORE_MARKET_CATALOG", "data/runtime/active-markets.json"
             ),
@@ -255,6 +302,16 @@ class CoreConfig:
         return config
 
     def validate(self) -> None:
+        if not self.maker_evidence_generation.strip():
+            raise ContractError("maker_evidence_generation must not be empty")
+        if not self.maker_research_enabled and not (
+            self.maker_markout_model_source_version.strip()
+            and self.maker_markout_model_artifact_id.strip()
+        ):
+            raise ContractError(
+                "a research-disabled cohort must pin both the markout model "
+                "source evidence version and immutable artifact id"
+            )
         percentages = {
             "max_single_risk_pct": self.max_single_risk_pct,
             "max_event_risk_pct": self.max_event_risk_pct,

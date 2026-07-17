@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from unittest.mock import patch
 from trading_core.book_builder import LiveOrderBookManager, OrderBook, BookLevel
 from trading_core.market_maker import MarketMakerStrategy, estimate_sigma
 from trading_core.config import CoreConfig
-from trading_core.contracts import CanonicalEvent, ExecutionMode, stable_id, utc_now
+from trading_core.contracts import CanonicalEvent, ContractError, ExecutionMode, iso_utc, stable_id, utc_now
 from trading_core.database import TradingCoreDB
 from trading_core.event_store import EventStore
 from trading_core.maker_store import IncompleteMakerValuationError, MakerStore
@@ -23,6 +24,10 @@ from trading_core.maker_worker import MarketMakerWorker, TargetMarket
 from trading_core.maker_gate import MakerLiveGate
 from trading_core.maker_user_stream import MakerUserStream
 from trading_core.maker_admission import MakerAdmissionService
+from trading_core.maker_order_control_store import MakerOrderControlStore
+from trading_core.maker_market_phase import MarketPhase
+from trading_core.maker_quote_intent import PriceTickRange, QuoteIntent, QuotePurpose
+from trading_core.maker_order_lifecycle import HealthState
 from trading_core.venues import ShadowVenue
 
 
@@ -294,12 +299,18 @@ class TestMakerDurability(unittest.TestCase):
                 ["yes"], max_order_risk=10.0,
             )
             self.assertEqual((kept_risk, canceled, errors), (0.0, 1, 0))
-            active = store.active_orders("yes")
+            active = store.active_orders(
+                "yes", mode=ExecutionMode.SHADOW,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+            )
             self.assertEqual([row["side"] for row in active], ["SELL"])
 
     def test_buy_markout_uses_only_actual_fill_projection_evidence(self):
         worker = object.__new__(MarketMakerWorker)
-        worker._fill_markout_cache = {"yes": {1: [.02], 60: [-.01, .03]}}
+        worker._fill_markout_cache = {
+            "yes": {"BUY": {1: [(.02, .4)], 60: [(-.01, .4), (.03, .4)]}},
+        }
         one, ten, sixty = worker._maker_markouts("yes", maker_side="BUY")
         self.assertAlmostEqual(one, .02)
         self.assertIsNone(ten)
@@ -312,7 +323,7 @@ class TestMakerDurability(unittest.TestCase):
         for index in range(100):
             worker._remember_trade(SimpleNamespace(
                 token_id="yes", price=.4, economic_side="SELL",
-                notional_usdc=1.0,
+                shares=2.5, notional_usdc=1.0,
                 available_at=start + timedelta(milliseconds=500 * index),
             ))
         self.assertEqual(len(worker._trade_history["yes"]), 100)
@@ -320,6 +331,52 @@ class TestMakerDurability(unittest.TestCase):
             (worker._trade_history["yes"][-1][3] - worker._trade_history["yes"][0][3]).total_seconds(),
             60,
         )
+
+    def test_trade_history_records_shares_not_notional(self):
+        worker = object.__new__(MarketMakerWorker)
+        worker._trade_history = {}
+        now = utc_now()
+        worker._remember_trade(SimpleNamespace(
+            token_id="yes", price=.4, economic_side="SELL",
+            shares=10.0, notional_usdc=4.0, available_at=now,
+        ))
+        self.assertEqual(worker._trade_history["yes"][0][2], 10.0)
+
+    def test_queue_flow_requires_a_full_current_connection_window(self):
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = CoreConfig()
+        now = utc_now()
+        worker._trade_history = {
+            "yes": [(.39, "SELL", 10.0, now - timedelta(seconds=30))],
+        }
+        sparse = worker._queue_flow_evidence(
+            "yes", side="BUY", price=.40, tick=.01, now=now,
+            connection_epoch=iso_utc(now - timedelta(minutes=5)),
+        )
+        self.assertEqual(len(sparse.same_price_volume_blocks), 5)
+        self.assertFalse(sparse.empirical_evidence_complete)
+        self.assertEqual(sparse.strictly_through_rate_per_second, 0.0)
+        complete = worker._queue_flow_evidence(
+            "yes", side="BUY", price=.40, tick=.01, now=now,
+            connection_epoch=iso_utc(now - timedelta(minutes=13)),
+        )
+        self.assertEqual(len(complete.same_price_volume_blocks), 12)
+        self.assertTrue(complete.empirical_evidence_complete)
+
+    def test_live_feed_loss_is_immediately_unrecoverable_without_redundant_source(self):
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = replace(CoreConfig(), mode=ExecutionMode.LIVE)
+        worker.book_manager = LiveOrderBookManager()
+        now = utc_now()
+        worker.book_manager.apply_event(_make_snapshot_event(
+            "yes", [{"price": ".45", "size": "10"}],
+            [{"price": ".55", "size": "10"}], ts=now,
+        ))
+        state = worker._health_state(SimpleNamespace(
+            ready=False, token_id="yes", last_update_at=iso_utc(now),
+            snapshot_at=iso_utc(now),
+        ), now=now)
+        self.assertEqual(state, HealthState.UNRECOVERABLE)
 
     def test_unchanged_mid_is_retained_once_per_second_for_markouts(self):
         worker = object.__new__(MarketMakerWorker)
@@ -494,7 +551,135 @@ class TestMakerDurability(unittest.TestCase):
             replace(base, maker_shadow_queue_fraction=0.5).maker_evidence_version,
         )
 
-    def test_evidence_profile_change_cancels_same_strategy_order(self):
+    def test_clean_generation_reads_frozen_research_model_without_sharing_evidence(self):
+        research = CoreConfig()
+        production = replace(
+            research,
+            maker_evidence_generation="production-1",
+            maker_markout_model_source_version=research.maker_evidence_version,
+            maker_markout_model_artifact_id="artifact-frozen-1",
+            maker_research_enabled=False,
+        )
+        production.validate()
+        self.assertNotEqual(
+            research.maker_evidence_version, production.maker_evidence_version,
+        )
+        self.assertEqual(
+            production.maker_markout_model_evidence_version,
+            research.maker_evidence_version,
+        )
+
+        calls = []
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = production
+        worker.store = SimpleNamespace(load_markout_model_artifact=lambda artifact_id: (
+            calls.append(artifact_id) or {
+                "source_mode": "shadow",
+                "strategy_version": production.maker_strategy_version,
+                "data_quality_version": research.maker_evidence_version,
+                "model_schema": "side-price-decile-hierarchical-v1",
+            },
+            [],
+        ))
+        worker._refresh_fill_markout_cache(utc_now() - timedelta(days=28))
+        self.assertEqual(calls, ["artifact-frozen-1"])
+
+    def test_research_disabled_generation_requires_a_pinned_model(self):
+        with self.assertRaises(ContractError):
+            replace(CoreConfig(), maker_research_enabled=False).validate()
+
+    def test_research_disabled_shadow_does_not_authorize_cold_start_buy(self):
+        research = CoreConfig()
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = replace(
+            research,
+            maker_evidence_generation="production-1",
+            maker_markout_model_source_version=research.maker_evidence_version,
+            maker_markout_model_artifact_id="artifact-frozen-1",
+            maker_research_enabled=False,
+        )
+        economics = SimpleNamespace(
+            economically_eligible=True,
+            expected_value_eligible=False,
+            evidence_ratio=1.0,
+            missing_fields=("markout_60s",),
+            score=100.0,
+        )
+        statistics = SimpleNamespace(trade_arrival_rate_per_minute=1.0)
+        self.assertFalse(worker._buy_score_allowed(economics, statistics))
+
+    def test_frozen_stratum_supports_an_unseen_token_in_shadow_and_live(self):
+        research = CoreConfig()
+        for mode in (ExecutionMode.SHADOW, ExecutionMode.LIVE):
+            worker = object.__new__(MarketMakerWorker)
+            worker.config = replace(
+                research,
+                mode=mode,
+                maker_evidence_generation="production-1",
+                maker_markout_model_source_version=research.maker_evidence_version,
+                maker_markout_model_artifact_id="artifact-frozen-1",
+                maker_research_enabled=False,
+            )
+            worker._fill_markout_cache = {}
+            worker._fill_markout_strata = {
+                ("price", "BUY", 4): {60: [(-.01, .49)] * 30},
+            }
+            rows = worker._markout_rows(
+                "new-token", maker_side="BUY", horizon=60, candidate_price=.47,
+            )
+            self.assertEqual(len(rows), 30)
+            evidence, sample_count, stderr = worker._maker_markout_evidence(
+                "new-token", maker_side="BUY", candidate_price=.40,
+            )
+            # A historical fill at .49 followed by a -.01 relative markout
+            # cannot become a fictitious +.08 edge merely because another
+            # token currently quotes at .40.
+            self.assertAlmostEqual(evidence[2], -.01)
+            self.assertEqual(sample_count, 30)
+            self.assertAlmostEqual(stderr, 0.0)
+
+    def test_markout_model_artifact_pins_exact_immutable_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "artifact.sqlite3")
+            db.migrate()
+            config = CoreConfig()
+            store = MakerStore(db)
+            now = utc_now()
+            order_id = store.create_order(
+                client_order_id="artifact-order", mode=ExecutionMode.SHADOW,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.45, size=100, queue_ahead=0,
+            )
+            for index in range(30):
+                occurred = now - timedelta(hours=1, seconds=60 - index)
+                fill_id = store.record_fill(
+                    order_id, fill_size=1, fill_price=.45,
+                    occurred_at=occurred, source_event_id=f"artifact-fill-{index}",
+                )
+                self.assertIsNotNone(fill_id)
+                store.record_fill_markout(
+                    str(fill_id), horizon_seconds=60,
+                    observed_at=occurred + timedelta(seconds=60),
+                    reference_mid=.46, feed_complete=True,
+                    projector_version="actual-fill-markout-v1",
+                )
+            manifest = store.freeze_markout_model_artifact(
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+                trained_from=now - timedelta(hours=2), trained_through=now,
+            )
+            loaded, rows = store.load_markout_model_artifact(manifest["artifact_id"])
+            self.assertEqual((loaded["sample_count"], len(rows)), (30, 30))
+            with self.assertRaises(sqlite3.IntegrityError):
+                with db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE maker_markout_model_artifact SET sample_count=1 WHERE artifact_id=?",
+                        (manifest["artifact_id"],),
+                    )
+
+    def test_execution_partition_does_not_cancel_another_evidence_generation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             db = TradingCoreDB(root / "maker.sqlite3")
@@ -515,8 +700,8 @@ class TestMakerDurability(unittest.TestCase):
                 state_file=root / "state.json",
             )
             canceled, errors = worker._cancel_stale_strategy_orders()
-            self.assertEqual((canceled, errors), (1, 0))
-            self.assertEqual(store.active_orders(), [])
+            self.assertEqual((canceled, errors), (0, 0))
+            self.assertEqual(len(store.active_orders()), 1)
 
     def _two_market_worker(self, root: Path, db: TradingCoreDB, now: datetime):
         tokens = ("yes-1", "no-1", "yes-2", "no-2")
@@ -702,10 +887,12 @@ class TestMakerDurability(unittest.TestCase):
             db = TradingCoreDB(root / "maker.sqlite3")
             db.migrate()
             now = utc_now()
+            config = replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False)
             store = MakerStore(db)
             order_id = store.create_order(
                 client_order_id="restart-order", mode=ExecutionMode.SHADOW,
-                strategy_version=CoreConfig().maker_strategy_version,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
                 market_id="m1", token_id="yes", complement_token_id="no",
                 side="BUY", price=.45, size=2, queue_ahead=0,
                 now=now - timedelta(seconds=15),
@@ -736,7 +923,7 @@ class TestMakerDurability(unittest.TestCase):
                 _make_delta_event("yes", "BUY", .46, 25, ts=now - timedelta(seconds=1)),
             ])
             worker = MarketMakerWorker(
-                replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False),
+                config,
                 ShadowVenue(), db=db, state_file=root / "state.json",
             )
             store.set_cursor(worker._worker_name, 0)
@@ -753,10 +940,12 @@ class TestMakerDurability(unittest.TestCase):
             db = TradingCoreDB(root / "maker.sqlite3")
             db.migrate()
             now = utc_now()
+            config = replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False)
             store = MakerStore(db)
             order_id = store.create_order(
                 client_order_id="race-order", mode=ExecutionMode.SHADOW,
-                strategy_version=CoreConfig().maker_strategy_version,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
                 market_id="m1", token_id="yes", complement_token_id="no",
                 side="BUY", price=.45, size=2, queue_ahead=0,
                 now=now - timedelta(seconds=5),
@@ -768,7 +957,7 @@ class TestMakerDurability(unittest.TestCase):
                 [{"price": ".55", "size": "100"}], ts=now - timedelta(seconds=2),
             ))
             worker = MarketMakerWorker(
-                replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False),
+                config,
                 ShadowVenue(), db=db, state_file=root / "state.json",
             )
             worker._hydrate_recent_events({"yes"})
@@ -858,12 +1047,86 @@ class TestMakerDurability(unittest.TestCase):
                 conn.close()
             self.assertEqual(row[0], 0)
 
+    def test_research_orders_are_explicitly_excluded_from_production_admission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "maker.sqlite3")
+            db.migrate()
+            config = replace(CoreConfig(), core_db_path=str(db.path))
+            now = utc_now()
+            intent = QuoteIntent(
+                market_id="m1", event_id="e1", token_id="yes",
+                complement_token_id="no", side="BUY",
+                purpose=QuotePurpose.RESEARCH_ENTRY,
+                price_range=PriceTickRange(.44, .45, .01),
+                minimum_remaining_size=1, target_remaining_size=10,
+                maximum_remaining_size=10, expected_net_ev_lcb_usdc=0,
+                condition_risk_permitted=True, portfolio_risk_permitted=True,
+                market_phase=MarketPhase.NORMAL,
+                issued_at=now, valid_until=now + timedelta(minutes=5),
+                strategy_version=config.maker_strategy_version,
+                evidence_version=config.maker_evidence_version,
+                watermark_identity="watermark",
+            )
+            revision = MakerOrderControlStore(db).record_quote_intent(
+                mode=ExecutionMode.SHADOW, intent=intent,
+            )
+            MakerStore(db).create_order(
+                client_order_id="research-order", mode=ExecutionMode.SHADOW,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.45, size=10, queue_ahead=0,
+                metadata={"quote_intent_revision_id": revision},
+            )
+            report = MakerAdmissionService(db, config).run()
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["research_order_count"], 1)
+
     def test_live_gate_fails_closed_without_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:
             db = TradingCoreDB(Path(directory) / "maker.sqlite3")
             db.migrate()
             decision = MakerLiveGate(db, "maker-test", environment={}).evaluate(5)
             self.assertFalse(decision.allowed)
+
+    def test_live_arm_reservation_releases_undispatched_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "maker.sqlite3")
+            db.migrate()
+            now = utc_now()
+            order = MakerStore(db).create_order(
+                client_order_id="live-prepared", mode=ExecutionMode.LIVE,
+                strategy_version="maker-test", data_quality_version="feed-test",
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.5, size=10, queue_ahead=0,
+            )
+            with db.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO live_arm(
+                           arm_id,issued_at,expires_at,max_total_usdc,max_order_usdc,
+                           consumed_usdc,operator_hash,reason
+                       ) VALUES('arm',?,?,?,?,0,'operator','test')""",
+                    (iso_utc(now), iso_utc(now + timedelta(hours=1)), 10.0, 5.0),
+                )
+            gate = MakerLiveGate(db, "maker-test")
+            reservation = gate.reserve("arm", order, 5.0, now)
+            conn = db.connect_read_only()
+            try:
+                self.assertEqual(conn.execute(
+                    "SELECT consumed_usdc FROM live_arm WHERE arm_id='arm'"
+                ).fetchone()[0], 5.0)
+            finally:
+                conn.close()
+            self.assertTrue(gate.release_reservation(
+                reservation_id=reservation, reason="not dispatched", now=now,
+            ))
+            conn = db.connect_read_only()
+            try:
+                self.assertEqual(conn.execute(
+                    "SELECT consumed_usdc FROM live_arm WHERE arm_id='arm'"
+                ).fetchone()[0], 0.0)
+            finally:
+                conn.close()
 
     def test_confirmed_user_fill_updates_live_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -984,6 +1247,37 @@ class TestMakerDurability(unittest.TestCase):
             self.assertEqual(stable.orders_submitted, 0)
             self.assertEqual(stable.orders_canceled, 0)
             self.assertEqual(stable.resting_count, 2)
+            conn = db.connect_read_only()
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM maker_quote_intent").fetchone()[0],
+                    4,
+                )
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM maker_order_decision").fetchone()[0],
+                    4,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM maker_execution_command WHERE status='ACKED'"
+                    ).fetchone()[0],
+                    2,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM maker_execution_command WHERE order_id IS NOT NULL"
+                    ).fetchone()[0],
+                    2,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        """SELECT COUNT(*) FROM maker_execution_command
+                             WHERE status IN ('PENDING','DISPATCHING','UNKNOWN')"""
+                    ).fetchone()[0],
+                    0,
+                )
+            finally:
+                conn.close()
             observed = utc_now() + timedelta(milliseconds=10)
             EventStore(db).append(CanonicalEvent(
                 event_id="trade-event-1", source="clob_market_ws", source_id="trade-source-1",
@@ -1003,6 +1297,7 @@ class TestMakerDurability(unittest.TestCase):
             db.migrate()
             store = MakerStore(db)
             created = utc_now()
+            config = replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False)
             order = store.create_order(
                 client_order_id="gap-order", mode=ExecutionMode.SHADOW,
                 strategy_version="maker-as-v3", market_id="m1",
@@ -1018,7 +1313,6 @@ class TestMakerDurability(unittest.TestCase):
                 economic_side="SELL", shares=100, notional_usdc=40, price=.40,
                 normalizer_version="test", quality="complete", payload={},
             )
-            config = replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False)
             worker = MarketMakerWorker(config, ShadowVenue(), db=db)
             self.assertEqual(
                 worker._apply_shadow_trade(
@@ -1034,14 +1328,15 @@ class TestMakerDurability(unittest.TestCase):
             db.migrate()
             store = MakerStore(db)
             created = utc_now()
+            config = replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False)
             order = store.create_order(
                 client_order_id="queued-order", mode=ExecutionMode.SHADOW,
-                strategy_version="maker-as-v3", data_quality_version="evidence-v2",
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
                 market_id="m1", token_id="yes", complement_token_id="no",
                 side="BUY", price=.45, size=10, queue_ahead=5, now=created,
             )
             store.transition(order, "RESTING", "accepted", exchange_order_id="shadow", now=created)
-            config = replace(CoreConfig(), core_db_path=str(db.path), maker_require_ws=False)
             worker = MarketMakerWorker(config, ShadowVenue(), db=db)
             try:
                 first_at = created + timedelta(seconds=1)
@@ -1115,7 +1410,7 @@ class TestMakerDurability(unittest.TestCase):
             self.assertEqual(report["fill_count"], 100)
             self.assertFalse(any("maker-as-v2" in str(value) for value in report.values()))
 
-    def test_one_shard_gap_cancels_only_its_market_pair(self):
+    def test_one_shard_gap_freezes_only_its_market_pair_while_book_is_trustworthy(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             db = TradingCoreDB(root / "maker.sqlite3")
@@ -1136,10 +1431,105 @@ class TestMakerDurability(unittest.TestCase):
             with patch.object(worker, "_buy_score_allowed", return_value=True):
                 result = worker.run_once()
             active = MakerStore(db).active_orders()
-            self.assertEqual({row["market_id"] for row in active}, {"m2"})
-            self.assertEqual(result.orders_canceled, 2)
+            self.assertEqual({row["market_id"] for row in active}, {"m1", "m2"})
+            self.assertEqual(result.orders_canceled, 0)
             self.assertEqual(result.orders_submitted, 0)
             self.assertEqual(result.gate_status, "degraded")
+            with patch.object(worker, "_buy_score_allowed", return_value=True), patch.object(
+                worker, "_health_state", return_value=HealthState.UNRECOVERABLE,
+            ):
+                expired = worker.run_once()
+            self.assertEqual(expired.orders_canceled, 2)
+            self.assertEqual(
+                {row["market_id"] for row in MakerStore(db).active_orders()},
+                {"m2"},
+            )
+
+    def test_ambiguous_cancel_response_never_marks_order_canceled(self):
+        class AmbiguousVenue(ShadowVenue):
+            def cancel_order(self, order_id):
+                return {"not_canceled": {order_id: "still open"}}
+
+            def get_open_orders(self, token_id=None):
+                return [{"id": "venue-order"}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "maker.sqlite3")
+            db.migrate()
+            config = replace(CoreConfig(), core_db_path=str(db.path))
+            store = MakerStore(db)
+            order_id = store.create_order(
+                client_order_id="ambiguous-cancel", mode=ExecutionMode.SHADOW,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.45, size=10, queue_ahead=0,
+            )
+            store.transition(
+                order_id, "RESTING", "accepted", exchange_order_id="venue-order",
+            )
+            worker = MarketMakerWorker(config, AmbiguousVenue(), db=db)
+            self.assertFalse(worker._cancel_one(store.active_orders()[0]))
+            conn = db.connect_read_only()
+            try:
+                self.assertEqual(conn.execute(
+                    "SELECT status FROM maker_order WHERE order_id=?", (order_id,),
+                ).fetchone()[0], "ACK_UNKNOWN")
+                self.assertEqual(conn.execute(
+                    "SELECT status FROM maker_execution_command"
+                ).fetchone()[0], "UNKNOWN")
+            finally:
+                conn.close()
+
+    def test_ack_unknown_without_exchange_id_cannot_use_client_id_absence(self):
+        class NeverCalledVenue(ShadowVenue):
+            def cancel_order(self, order_id):
+                raise AssertionError("client id must not be sent as a venue order id")
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "maker.sqlite3")
+            db.migrate()
+            config = replace(CoreConfig(), core_db_path=str(db.path))
+            store = MakerStore(db)
+            order_id = store.create_order(
+                client_order_id="unknown-client-only", mode=ExecutionMode.SHADOW,
+                strategy_version=config.maker_strategy_version,
+                data_quality_version=config.maker_evidence_version,
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.45, size=10, queue_ahead=0,
+            )
+            store.transition(order_id, "ACK_UNKNOWN", "submit response lost")
+            worker = MarketMakerWorker(config, NeverCalledVenue(), db=db)
+            self.assertFalse(worker._cancel_one(store.active_orders()[0]))
+            conn = db.connect_read_only()
+            try:
+                self.assertEqual(conn.execute(
+                    "SELECT status FROM maker_order WHERE order_id=?", (order_id,),
+                ).fetchone()[0], "ACK_UNKNOWN")
+            finally:
+                conn.close()
+
+    def test_live_startup_hands_off_stale_generation_orders_exactly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "maker.sqlite3")
+            db.migrate()
+            config = replace(
+                CoreConfig(), core_db_path=str(db.path), mode=ExecutionMode.LIVE,
+            )
+            store = MakerStore(db)
+            order_id = store.create_order(
+                client_order_id="old-live", mode=ExecutionMode.LIVE,
+                strategy_version="old-strategy", data_quality_version="old-feed",
+                market_id="m1", token_id="yes", complement_token_id="no",
+                side="BUY", price=.45, size=10, queue_ahead=0,
+            )
+            store.transition(
+                order_id, "RESTING", "accepted", exchange_order_id="venue-old",
+            )
+            worker = MarketMakerWorker(config, ShadowVenue(), db=db)
+            details, blocked = worker._handoff_stale_live_generations()
+            self.assertFalse(blocked, details)
+            self.assertEqual(store.active_orders(), [])
 
     def test_reconnect_waits_for_current_epoch_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1160,7 +1550,10 @@ class TestMakerDurability(unittest.TestCase):
             )
             with patch.object(worker, "_buy_score_allowed", return_value=True):
                 waiting = worker.run_once()
-            self.assertEqual({row["market_id"] for row in MakerStore(db).active_orders()}, {"m2"})
+            self.assertEqual(
+                {row["market_id"] for row in MakerStore(db).active_orders()},
+                {"m1", "m2"},
+            )
             self.assertEqual(waiting.orders_submitted, 0)
 
             snapshot_at = reconnect_at + timedelta(milliseconds=10)
@@ -1175,6 +1568,7 @@ class TestMakerDurability(unittest.TestCase):
             with patch.object(worker, "_buy_score_allowed", return_value=True):
                 resumed = worker.run_once()
             self.assertEqual(resumed.orders_submitted, 2)
+            self.assertEqual(resumed.orders_canceled, 2)
             self.assertEqual(
                 {row["market_id"] for row in MakerStore(db).active_orders()},
                 {"m1", "m2"},

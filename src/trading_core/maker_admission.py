@@ -97,6 +97,15 @@ class MakerAdmissionService:
                     (self.config.maker_strategy_version, self.config.maker_evidence_version),
                 ).fetchall()
             }
+            research_order_count = int(conn.execute(
+                """SELECT COUNT(*)
+                     FROM maker_order o
+                     JOIN maker_quote_intent i
+                       ON i.revision_id=json_extract(o.metadata_json,'$.quote_intent_revision_id')
+                    WHERE o.mode='shadow' AND o.strategy_version=?
+                      AND o.data_quality_version=? AND i.purpose='RESEARCH_ENTRY'""",
+                (self.config.maker_strategy_version, self.config.maker_evidence_version),
+            ).fetchone()[0])
         finally:
             conn.close()
         registry = {
@@ -159,6 +168,7 @@ class MakerAdmissionService:
                 "evidence_profile": self.config.maker_evidence_profile,
                 "gap_censored_order_count": gap_count,
                 "gap_censored_order_ratio": gap_count / max(1, total_order_count),
+                "research_order_count": research_order_count,
                 "mature_fill_markout_count": mature_markout_count,
                 "markout_60s_complete_ratio": markout_complete_ratio,
                 "reasons": ["no shadow maker metrics"],
@@ -247,6 +257,10 @@ class MakerAdmissionService:
         complete_exposure_days = complete_exposure_seconds / 86400.0
         gap_censored_ratio = gap_count / max(1, total_order_count)
         reasons = []
+        if research_order_count:
+            reasons.append(
+                "research cohort is not production-admissible; freeze the model and start a clean evidence generation"
+            )
         if days < self.config.maker_min_admission_days:
             reasons.append(f"shadow days {days:.1f} < {self.config.maker_min_admission_days}")
         if fill_count < self.config.maker_min_admission_fills:
@@ -298,6 +312,7 @@ class MakerAdmissionService:
             "complete_evidence_days": len(complete_days),
             "complete_evidence_exposure_days": complete_exposure_days,
             "gap_censored_order_count": gap_count,
+            "research_order_count": research_order_count,
             "gap_censored_order_ratio": gap_censored_ratio,
             "mature_fill_markout_count": mature_markout_count,
             "markout_60s_projected_count": len(projected_markouts),
@@ -355,7 +370,7 @@ class MakerAdmissionService:
                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     admission_id, self.config.maker_strategy_version,
-                    f"maker-forward-event-v4:{self.config.maker_evidence_version}", "shadow",
+                    f"maker-forward-event-v5:{self.config.maker_evidence_version}", "shadow",
                     iso_utc(start), iso_utc(end), int(count), int(bool(passed)), stable_json(report),
                     iso_utc(now), iso_utc(now + timedelta(hours=24)),
                 ),

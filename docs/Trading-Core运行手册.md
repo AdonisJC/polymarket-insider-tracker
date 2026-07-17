@@ -161,7 +161,7 @@ python scripts/trading_core.py resolve-break \
 
 Shadow 阶段不要执行。即使签发 arm，live gate 仍会复核 admission、数据水位、Account Truth、orphan、ACK_UNKNOWN 和 reconciliation。
 
-`maker-admission` 的退出码 `2` 表示证据不足而被正常拒绝。v4 的默认最低条件为 28 天、500 Fill、至少 50 个已闭合独立 event、净 MTM PnL > 0、单侧 95% 日 PnL 下界 > 0、event block-bootstrap 单侧 95% 均值下界 > 0、移除最大赢家后仍盈利，以及最大回撤不超过 25 USDC。正式 event 检验固定在预先声明的首批 50 个样本，防止反复查看直到偶然通过。Live 还要求 `maker-user-stream` 新鲜、官方 geoblock 允许开仓，并且只使用认证频道的 `CONFIRMED` Fill。
+`maker-admission` 的退出码 `2` 表示证据不足而被正常拒绝。v5 的默认最低条件为 28 天、500 Fill、至少 50 个已闭合独立 event、净 MTM PnL > 0、单侧 95% 日 PnL 下界 > 0、event block-bootstrap 单侧 95% 均值下界 > 0、移除最大赢家后仍盈利，以及最大回撤不超过 25 USDC。正式 event 检验固定在预先声明的首批 50 个样本，防止反复查看直到偶然通过。任何 `RESEARCH_ENTRY` 都会令当前 evidence generation 不具备 production admission 资格；模型冻结后必须开启干净的新证据代际。停止 Maker 并等待最后一个 300 秒投影窗口后执行 `scripts/run_trading_core.sh freeze-maker-markout-model`，将命令输出的研究期完整 `data_quality_version` 与 `artifact_id` 分别固定到 `POLYMARKET_CORE_MAKER_MARKOUT_MODEL_SOURCE_VERSION` 和 `POLYMARKET_CORE_MAKER_MARKOUT_MODEL_ARTIFACT_ID`，同时设置 `POLYMARKET_CORE_MAKER_RESEARCH_ENABLED=0`。缺任一固定身份都会在启动配置校验时失败。Live 还要求 `maker-user-stream` 新鲜、官方 geoblock 允许开仓，并且只使用认证频道的 `CONFIRMED` Fill。
 
 ### `maker-reconcile-lifecycle`
 

@@ -12,7 +12,7 @@ import sys
 
 from .audit import SystemAuditor, report_dict
 from .config import CoreConfig
-from .contracts import ExecutionMode, iso_utc, stable_id, utc_now
+from .contracts import ExecutionMode, iso_utc, parse_utc, stable_id, utc_now
 from .database import TradingCoreDB
 
 
@@ -436,6 +436,31 @@ def command_maker_admission(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 2
 
 
+def command_freeze_maker_markout_model(args: argparse.Namespace) -> int:
+    """Create an immutable Shadow training artifact for a clean cohort."""
+    from .maker_store import MakerStore
+
+    config = CoreConfig.from_env()
+    if config.mode is not ExecutionMode.SHADOW:
+        raise ValueError("maker markout models can only be frozen from Shadow evidence")
+    trained_through = (
+        parse_utc(args.trained_through)
+        if args.trained_through else utc_now() - timedelta(minutes=10)
+    )
+    trained_from = (
+        parse_utc(args.trained_from)
+        if args.trained_from else trained_through - timedelta(days=28)
+    )
+    artifact = MakerStore(_database(args.db)).freeze_markout_model_artifact(
+        strategy_version=config.maker_strategy_version,
+        data_quality_version=config.maker_evidence_version,
+        trained_from=trained_from,
+        trained_through=trained_through,
+    )
+    print(json.dumps(artifact, indent=2, ensure_ascii=False))
+    return 0
+
+
 def command_reconcile_market_resolutions(args: argparse.Namespace) -> int:
     """Backfill missed terminal facts, project them, and settle Shadow inventory."""
 
@@ -720,6 +745,13 @@ def parser() -> argparse.ArgumentParser:
         "maker-admission", help="publish a fail-closed maker shadow admission report"
     )
     maker_admission.set_defaults(func=command_maker_admission)
+    freeze_markout = subcommands.add_parser(
+        "freeze-maker-markout-model",
+        help="freeze an immutable Shadow markout sample artifact",
+    )
+    freeze_markout.add_argument("--trained-from")
+    freeze_markout.add_argument("--trained-through")
+    freeze_markout.set_defaults(func=command_freeze_maker_markout_model)
     maker_lifecycle = subcommands.add_parser(
         "maker-reconcile-lifecycle",
         help="project terminal payouts and idempotently settle Shadow Maker inventory",

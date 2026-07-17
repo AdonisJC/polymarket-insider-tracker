@@ -8,7 +8,7 @@ Shadow Fill 采用 `trade-through-queue-v2-atomic-application`：同价成交先
 
 零库存报价采用 `inventory-aware-visible-touch-v1`：BUY 加入真实 `best_bid`，而不是把 ask 成交价误当作买一或挂在买一下一档。这样 Shadow 只利用真实同价/穿价 SELL 流量并完整扣除可见队列前置量；不会用“假设自己的不可见订单能吸引新流量”伪造成交。获得库存后，A-S 库存偏移可以降低继续买入意愿，SELL 只使用已确认库存并加入 `best_ask`。不得以 Shadow 订单对市场不可见为由绕过 Admission 直接 tiny-live。
 
-现行策略与数据代际是 `maker-condition-v4 / maker-feed-v4:<evidence_profile 指纹>`。系统把结构化市场阶段、condition 联合规划、所有挂单部分成交子场景、真实 Fill markout、可执行 bid 估值、队列假设、报价参数、风险上限和市场筛选阈值全部纳入指纹。Maker 订单、Fill、库存、指标和 Admission 必须完全匹配；v3 及更早结果保留为历史审计，但从零开始的新 v4 准入不能继承它们。
+现行策略与数据代际是 `maker-condition-v5 / maker-feed-v5:<evidence_profile 指纹>`。系统把结构化市场阶段、condition 联合规划、队列感知 Intent、订单价值、生命周期控制、真实 Fill markout、可执行 bid 估值、风险上限、市场筛选阈值、证据 generation、Research 开关和冻结模型源全部纳入指纹。Maker 订单、Fill、库存、指标和 Admission 必须完全匹配；v4 及更早结果保留为历史审计，但从零开始的新 v5 准入不能继承它们。
 
 ## 数据闭环
 
@@ -44,6 +44,7 @@ Shadow Fill 采用 `trade-through-queue-v2-atomic-application`：同价成交先
 综合经济分只用于排序与 Shadow 研究。每个报价同时记录基于同方向成交到达率、可见队列、60 秒 Maker markout、样本标准误和退出半价差计算的净 EV 与单侧下界。
 
 - Shadow 可在完整前向证据下进行有限研究，不把研究成交当作盈利保证。
+- Research 期与正式验证期是两个不可混合的 evidence generation。正式期关闭 Research，并按研究期完整 `evidence_version` 与不可变 artifact ID 只读冻结 Markout 模型；artifact 固定 Shadow 来源、绝对训练区间、精确样本 ID 和内容哈希，正式 Shadow/tiny-live 共用，正式订单、Fill、PnL 与回撤从零累计。
 - Live 新增 BUY 除全部全局生产门外，还要求至少 30 个可用 markout 样本且单侧净 EV 下界 `> 0`。
 - 库存减少型 SELL 不因 BUY 的 EV 门而被阻止。
 - 未经真实到账证明的流动性奖励不得被当成确定收益。
@@ -55,7 +56,7 @@ Shadow Fill 采用 `trade-through-queue-v2-atomic-application`：同价成交先
 - `POLYMARKET_CORE_MODE=live`
 - `POLYMARKET_CORE_LIVE_ENABLED=1`
 - `POLYMARKET_CORE_MAKER_LIVE_READY=1`
-- 最近 24 小时内存在 `maker-condition-v4 / maker-feed-v4:<evidence_profile 指纹>` 的完全匹配型 Shadow Admission
+- 最近 24 小时内存在 `maker-condition-v5 / maker-feed-v5:<evidence_profile 指纹>` 的完全匹配型 Shadow Admission
 - 运行时 SQLite 含 WAL-reset 并发缺陷修复（3.51.3+，或官方修复回移 3.50.7 / 3.44.6）
 - Shadow 至少达到配置的天数与 Fill 数
 - 至少 50 个已经闭合的独立 event；正式事件检验固定使用预先声明的首批 50 个，不允许每来一个赢家就重复试到通过
@@ -80,6 +81,8 @@ Shadow Fill 采用 `trade-through-queue-v2-atomic-application`：同价成交先
 export POLYMARKET_CORE_MODE=shadow
 export POLYMARKET_CORE_LIVE_ENABLED=0
 export POLYMARKET_CORE_MAKER_LIVE_READY=0
+export POLYMARKET_CORE_MAKER_EVIDENCE_GENERATION=research-1
+export POLYMARKET_CORE_MAKER_RESEARCH_ENABLED=1
 scripts/run_trading_core.sh refresh-universe
 scripts/run_trading_core.sh market-make-once
 scripts/run_trading_core.sh maker-reconcile-lifecycle

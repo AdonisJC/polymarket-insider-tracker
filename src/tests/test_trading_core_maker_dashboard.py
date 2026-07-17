@@ -143,7 +143,7 @@ class MakerV4DashboardTests(unittest.TestCase):
                        admission_id,model_version,feature_version,mode,period_start,
                        period_end,root_position_count,passed,report_json,created_at,expires_at
                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                ("admission-1", STRATEGY, f"maker-forward-event-v4:{EVIDENCE}", "shadow",
+                ("admission-1", STRATEGY, f"maker-forward-event-v5:{EVIDENCE}", "shadow",
                  iso(NOW - timedelta(days=2)), iso(NOW), 1, 0, json.dumps(report),
                  iso(NOW), iso(NOW + timedelta(days=1))),
             )
@@ -191,7 +191,7 @@ class MakerV4DashboardStaticTests(unittest.TestCase):
         parser.feed(html)
         referenced = set(re.findall(r'\$\("([A-Za-z0-9_-]+)"\)', script))
         self.assertEqual(sorted(referenced - parser.ids), [])
-        self.assertIn('fetchJSON("/api/maker-v4")', script)
+        self.assertIn('fetchJSON("/api/maker-v5")', script)
         self.assertNotIn('fetchJSON("/api/all")', script)
 
     def test_frontend_assets_are_clean_utf8_without_historical_mojibake(self):

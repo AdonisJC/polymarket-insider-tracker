@@ -53,7 +53,12 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
 | `client_builder.py` | py-clob-client 认证客户端构建 |
 | `accounting.py` | 不可变双重记账（hash 链 + 密封触发器） |
 | `dashboard_api.py` | Dashboard API server（只读暴露受限端点） |
-| `maker_dashboard.py` | maker-condition-v4 精确证据分区、准入、风险与订单观测投影 |
+| `maker_dashboard.py` | 当前 Maker 精确证据分区、准入、控制、风险与订单观测投影 |
+| `maker_quote_intent.py` | v5 不可变报价授权：价格/数量包络、阶段、风险与证据身份 |
+| `maker_order_value.py` | 队列、成交流、Markout 与撤换价值置信下界 |
+| `maker_order_controller.py` | 唯一订单生命周期决策边界 |
+| `maker_order_control_store.py` | Intent/Decision/Command 事务 Outbox 与重启对账依据 |
+| `maker_lifecycle_replay.py` | v4 精确目标与 v5 持久 Intent 的保守离线对照回放 |
 | `config.py` | 全系统配置（做市参数 + 风控参数） |
 
 ## 核心安全边界
@@ -122,7 +127,7 @@ python -m trading_core.dashboard_api
 # 默认仅监听 127.0.0.1:8787；生产主机通过 POLYMARKET_DASHBOARD_HOST 绑定 Tailscale IPv4
 ```
 
-v4 控制台每 10 秒并行读取 `/api/maker-v4`、`/api/services`、`/api/watermarks` 和
+v5 控制台每 10 秒并行读取 `/api/maker-v5`、`/api/services`、`/api/watermarks` 和
 `/api/account`，展示前向准入、Fill markout、独立 event episode、终局风险、活跃订单和
 系统健康。后端以 SQLite URI `mode=ro` 和 `PRAGMA query_only=ON` 打开数据库，并使用 5 秒
 只读缓存；它不会运行 Admission、写入证据、触发报价或改变交易状态。
@@ -139,7 +144,9 @@ v4 控制台每 10 秒并行读取 `/api/maker-v4`、`/api/services`、`/api/wat
 
 `resolution-reconcile-r27` 消除终局生命周期的单点依赖：每两分钟从 Shadow/Live 的非零 Maker 库存反查持久 market/token 身份，再查询官方 CLOB market 状态。只有 `closed=true`、停止接单、关闭 order book，且两个 Token 的 payout 严格为 `0/1` 或官方确认的 `0.5/0.5` 时，才追加一个幂等 `MARKET_RESOLVED` 事实。随后复用既有投影和 Shadow 结算；Live 仍只取得终态估值，不自动伪造赎回现金。该版本不放宽经济性门、不改变报价参数，也不重置 Admission 证据。
 
-`maker-condition-v4` 把盈利与风险判断提升到完整 condition/event：结构化 `gameStartTime` 优先于宽松的市场结束时间，赛前依次进入 reduce-only/exit-only；YES/NO 由同一个 planner 联合规划，并对所有 BUY 部分成交子集计算终局最坏损失。真实 Fill 的 1/10/60/300 秒 markout 单独落不可变账本，库存用可执行 bid 或确认 payout 估值，奖励只认真实到账。Admission 除 28 天/500 Fill 外，还要求至少 50 个已闭合独立 event、事件级 block-bootstrap 下界为正且去掉最大赢家后仍盈利。v4 使用全新 evidence profile，历史 v3 盈利不能继承。
+`maker-condition-v5` 在 v4 的 condition/event 风险平面之上加入持久 QuoteIntent、队列价值和订单生命周期控制。订单不因目标轻微漂移而机械撤换；只有硬安全失败、授权过期、价格/可执行余量越界，或具有完整证据且扣除切换成本后替换占优时才改变队列。公开流量按 shares 计量并要求当前连接 epoch 内完整覆盖；Markout 使用 28 天、按 BUY/SELL 和候选价格校正的真实 Fill 样本。Research 订单只负责 Shadow 冷启动，不能满足生产 Admission。v4 及更早证据只保留审计。
+
+`maker-condition-v5` 在上述 condition/event 风险与证据闭环上新增队列感知控制：策略输出允许继续工作的 `QuoteIntent`，订单控制器统一决定 KEEP/FREEZE/CANCEL/REPLACE，短暂断流冻结而非立即毁掉队列，市场 incumbent 不因排序抖动被清空；只有完整证据证明替换价值下界为正或硬安全失效才允许撤换。产生副作用的 Intent、Decision 和 Venue Command 进入 schema 12 事务 Outbox，重启必须先对账未知结果。v5 是独立证据代际，详见 [队列感知控制与投产验收](docs/MAKER_V5_QUEUE_AWARE_CONTROL.md)。
 
 Live arm 只是一把短时操作钥匙，不会绕过准入门。首次 Live 之前还必须启动 `maker-user-stream`，并显式设置 `POLYMARKET_CORE_MAKER_LIVE_READY=1`：
 
@@ -163,7 +170,7 @@ python scripts/trading_core.py revoke-live
 
 ```text
 src/trading_core/   做市交易内核（策略、账本、执行、审计、API）
-src/tests/          测试套件（213 tests）
+src/tests/          测试套件（292 tests）
 dashboard/          前端静态资源（index.html / app.js / style.css）
 scripts/            运维入口（run_trading_core.sh / trading_core.py）
 ops/systemd/        systemd 服务模板

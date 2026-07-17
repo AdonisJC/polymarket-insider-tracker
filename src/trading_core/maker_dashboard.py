@@ -1,4 +1,4 @@
-"""Read-only Maker v4 observability projection for the dashboard.
+"""Read-only Maker observability projection for the current evidence generation.
 
 The dashboard is deliberately downstream of the trading state machine.  It
 never runs admission, mutates evidence, or attempts to repair data.  A short
@@ -71,8 +71,13 @@ def _json_object(value: Any) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
-class MakerV4DashboardService:
-    """Build a bounded, evidence-partitioned Maker v4 dashboard snapshot."""
+class MakerDashboardService:
+    """Build a bounded, evidence-partitioned Maker dashboard snapshot.
+
+    The class name remains as a compatibility boundary for existing imports;
+    the identity comes exclusively from the worker state and currently serves
+    maker-condition-v5.
+    """
 
     def __init__(self, db_path: str, maker_state: str, *, cache_seconds: float = 5.0):
         self.db_path = db_path
@@ -98,7 +103,7 @@ class MakerV4DashboardService:
     def _build(self) -> dict[str, Any]:
         started = time.perf_counter()
         state = _read_json(self.maker_state) or {}
-        strategy = str(state.get("strategy_version") or "maker-condition-v4")
+        strategy = str(state.get("strategy_version") or "maker-condition-v5")
         evidence = str(state.get("evidence_version") or "")
         mode = str(state.get("mode") or "shadow")
         identity = (mode, strategy, evidence)
@@ -117,6 +122,9 @@ class MakerV4DashboardService:
             required = {
                 "maker_order", "maker_fill", "maker_metric_snapshot",
                 "maker_fill_markout", "maker_inventory_versioned", "admission_run",
+                "maker_quote_intent", "maker_order_decision", "maker_execution_command",
+                "maker_live_arm_reservation",
+                "maker_markout_model_artifact",
             }
             missing = sorted(required - tables)
             if missing:
@@ -134,6 +142,7 @@ class MakerV4DashboardService:
             risk = self._risk(state, metrics)
             health = self._health(state)
             fills = self._fills(conn, identity)
+            control = self._control(conn, identity)
             funnel = {
                 "evaluated_tokens": int(state.get("tokens_evaluated") or 0),
                 "planned_tokens": health["planned_token_count"],
@@ -149,6 +158,14 @@ class MakerV4DashboardService:
                     "mode": mode,
                     "strategy_version": strategy,
                     "evidence_version": evidence,
+                    "evidence_generation": state.get("evidence_generation"),
+                    "research_enabled": state.get("research_enabled"),
+                    "markout_model_evidence_version": state.get(
+                        "markout_model_evidence_version"
+                    ),
+                    "markout_model_artifact_id": state.get(
+                        "markout_model_artifact_id"
+                    ),
                 },
                 "worker": {
                     "running": bool(state.get("running")),
@@ -167,6 +184,7 @@ class MakerV4DashboardService:
                 "markouts": markouts,
                 "episodes": episodes,
                 "admission": admission,
+                "control": control,
             }
         except sqlite3.Error as exc:
             return self._unavailable(state, f"dashboard query failed: {exc}", started)
@@ -296,6 +314,49 @@ class MakerV4DashboardService:
         result = dict(counts) if counts else {}
         result["recent"] = [dict(row) for row in rows]
         return result
+
+    @staticmethod
+    def _control(
+        conn: sqlite3.Connection, identity: tuple[str, str, str],
+    ) -> dict[str, Any]:
+        counts = conn.execute(
+            """SELECT action,COUNT(*) count
+                 FROM maker_order_decision
+                WHERE mode=? AND strategy_version=? AND evidence_version=?
+             GROUP BY action ORDER BY action""",
+            identity,
+        ).fetchall()
+        commands = conn.execute(
+            """SELECT status,COUNT(*) count
+                 FROM maker_execution_command c
+                 JOIN maker_order_decision d ON d.decision_id=c.decision_id
+                WHERE d.mode=? AND d.strategy_version=? AND d.evidence_version=?
+             GROUP BY status ORDER BY status""",
+            identity,
+        ).fetchall()
+        recent = conn.execute(
+            """SELECT d.decision_id,d.order_id,d.action,d.reason,d.observed_at,
+                      d.keep_value_lcb,d.replacement_value_lcb,
+                      d.replacement_advantage_lcb,c.command_type,c.status command_status
+                 FROM maker_order_decision d
+            LEFT JOIN maker_execution_command c ON c.decision_id=d.decision_id
+                WHERE d.mode=? AND d.strategy_version=? AND d.evidence_version=?
+             ORDER BY d.observed_at DESC,d.decision_id DESC LIMIT 30""",
+            identity,
+        ).fetchall()
+        command_counts = {str(row["status"]): int(row["count"]) for row in commands}
+        unresolved = sum(
+            command_counts.get(status, 0)
+            for status in ("PENDING", "DISPATCHING", "UNKNOWN")
+        )
+        return {
+            "decision_counts": {
+                str(row["action"]): int(row["count"]) for row in counts
+            },
+            "command_counts": command_counts,
+            "unresolved_command_count": unresolved,
+            "recent": [dict(row) for row in recent],
+        }
 
     @staticmethod
     def _markouts(
@@ -524,7 +585,7 @@ class MakerV4DashboardService:
         episodes: dict[str, Any],
     ) -> dict[str, Any]:
         mode, strategy, evidence = identity
-        feature = f"maker-forward-event-v4:{evidence}"
+        feature = f"maker-forward-event-v5:{evidence}"
         row = conn.execute(
             """SELECT passed,period_start,period_end,report_json,created_at,expires_at
                  FROM admission_run
@@ -564,18 +625,18 @@ class MakerV4DashboardService:
             "gap_censored_order_ratio": _float(report.get("gap_censored_order_ratio")),
         }
         gates = [
-            MakerV4DashboardService._gate("evidence_days", "完整证据暴露", current["complete_evidence_exposure_days"], thresholds["days"], ">="),
-            MakerV4DashboardService._gate("fills", "有效成交", current["fills"], thresholds["fills"], ">="),
-            MakerV4DashboardService._gate("closed_events", "独立关闭事件", current["closed_events"], thresholds["closed_events"], ">="),
-            MakerV4DashboardService._gate("markout_coverage", "60秒 Markout 覆盖", current["markout_coverage"], thresholds["markout_coverage"], ">="),
-            MakerV4DashboardService._gate("markout_complete", "60秒健康 Markout", current["markout_complete"], thresholds["markout_complete"], ">="),
-            MakerV4DashboardService._gate("markout_censored", "60秒删失率", current["markout_censored"], thresholds["max_censored"], "<="),
-            MakerV4DashboardService._gate("gap_censored", "订单数据缺口率", current["gap_censored_order_ratio"], thresholds["max_censored"], "<="),
-            MakerV4DashboardService._gate("pnl", "净 MTM PnL", current["total_pnl_usdc"], 0.0, ">"),
-            MakerV4DashboardService._gate("daily_lcb", "日收益 95% 下界", current["daily_pnl_lcb95_usdc"], 0.0, ">"),
-            MakerV4DashboardService._gate("event_lcb", "事件收益 95% 下界", current["event_mean_lcb95_usdc"], 0.0, ">"),
-            MakerV4DashboardService._gate("leave_best_out", "删除最大赢家后 PnL", current["leave_best_out_pnl_usdc"], 0.0, ">"),
-            MakerV4DashboardService._gate("drawdown", "最大回撤", current["max_drawdown_usdc"], thresholds["max_drawdown_usdc"], "<="),
+            MakerDashboardService._gate("evidence_days", "完整证据暴露", current["complete_evidence_exposure_days"], thresholds["days"], ">="),
+            MakerDashboardService._gate("fills", "有效成交", current["fills"], thresholds["fills"], ">="),
+            MakerDashboardService._gate("closed_events", "独立关闭事件", current["closed_events"], thresholds["closed_events"], ">="),
+            MakerDashboardService._gate("markout_coverage", "60秒 Markout 覆盖", current["markout_coverage"], thresholds["markout_coverage"], ">="),
+            MakerDashboardService._gate("markout_complete", "60秒健康 Markout", current["markout_complete"], thresholds["markout_complete"], ">="),
+            MakerDashboardService._gate("markout_censored", "60秒删失率", current["markout_censored"], thresholds["max_censored"], "<="),
+            MakerDashboardService._gate("gap_censored", "订单数据缺口率", current["gap_censored_order_ratio"], thresholds["max_censored"], "<="),
+            MakerDashboardService._gate("pnl", "净 MTM PnL", current["total_pnl_usdc"], 0.0, ">"),
+            MakerDashboardService._gate("daily_lcb", "日收益 95% 下界", current["daily_pnl_lcb95_usdc"], 0.0, ">"),
+            MakerDashboardService._gate("event_lcb", "事件收益 95% 下界", current["event_mean_lcb95_usdc"], 0.0, ">"),
+            MakerDashboardService._gate("leave_best_out", "删除最大赢家后 PnL", current["leave_best_out_pnl_usdc"], 0.0, ">"),
+            MakerDashboardService._gate("drawdown", "最大回撤", current["max_drawdown_usdc"], thresholds["max_drawdown_usdc"], "<="),
         ]
         return {
             "passed": bool(row["passed"]) if row else False,
@@ -586,7 +647,7 @@ class MakerV4DashboardService:
             "thresholds": thresholds,
             "current": current,
             "gates": gates,
-            "reasons": list(report.get("reasons") or ["尚无正式 v4 Admission 快照"]),
+            "reasons": list(report.get("reasons") or ["尚无正式 v5 Admission 快照"]),
             "formal_event_endpoint": report.get("formal_event_endpoint", thresholds["closed_events"]),
         }
 
@@ -612,3 +673,8 @@ class MakerV4DashboardService:
             "operator": operator, "passed": passed,
             "progress": min(1.0, max(0.0, progress)),
         }
+
+
+# Backward-compatible import name for external scripts deployed with the v4
+# dashboard.  It is an alias, not a second implementation.
+MakerV4DashboardService = MakerDashboardService

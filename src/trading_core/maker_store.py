@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 import math
 from typing import Any, Mapping
@@ -115,10 +116,35 @@ class MakerStore:
             )
             self._event(conn, order_id, current, status, now, reason, details or {})
 
-    def active_orders(self, token_id: str | None = None) -> list[dict[str, Any]]:
+    def active_orders(
+        self,
+        token_id: str | None = None,
+        *,
+        mode: ExecutionMode | None = None,
+        strategy_version: str | None = None,
+        data_quality_version: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return working orders, optionally confined to one execution partition.
+
+        A worker must always supply all three partition fields.  The optional
+        form remains available to read-only reporting code that intentionally
+        spans generations; execution code never uses it.
+        """
+
+        supplied = (
+            mode is not None,
+            strategy_version is not None,
+            data_quality_version is not None,
+        )
+        if any(supplied) and not all(supplied):
+            raise ValueError("active-order execution partition must be complete")
         marks = ",".join("?" for _ in ACTIVE_ORDER_STATUSES)
         sql = f"SELECT * FROM maker_order WHERE status IN ({marks})"
         params: list[Any] = list(ACTIVE_ORDER_STATUSES)
+        if all(supplied):
+            assert mode is not None and strategy_version is not None and data_quality_version is not None
+            sql += " AND mode=? AND strategy_version=? AND data_quality_version=?"
+            params.extend((mode.value, str(strategy_version), str(data_quality_version)))
         if token_id:
             sql += " AND token_id=?"
             params.append(token_id)
@@ -366,6 +392,186 @@ class MakerStore:
             ).fetchall()]
         finally:
             conn.close()
+
+    @staticmethod
+    def _markout_artifact_content(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "markout_id": str(row["markout_id"]),
+                "fill_id": str(row["fill_id"]),
+                "token_id": str(row["token_id"]),
+                "side": str(row["side"]),
+                "horizon_seconds": int(row["horizon_seconds"]),
+                "fill_price": float(row["fill_price"]),
+                "reference_mid": float(row["reference_mid"]),
+                "signed_markout": float(row["signed_markout"]),
+                "observed_at": str(row["observed_at"]),
+                "projector_version": str(row["projector_version"]),
+                "category": str(row.get("category") or "unknown"),
+                "market_phase": str(row.get("market_phase") or "unknown"),
+                "spread_cents": float(row.get("spread_cents") or 0.0),
+                "queue_ahead_shares": float(row.get("queue_ahead_shares") or 0.0),
+                "book_depth_usdc": float(row.get("book_depth_usdc") or 0.0),
+            }
+            for row in sorted(rows, key=lambda item: str(item["markout_id"]))
+        ]
+
+    @classmethod
+    def _markout_artifact_hash(cls, rows: list[dict[str, Any]]) -> str:
+        payload = stable_json(cls._markout_artifact_content(rows)).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def freeze_markout_model_artifact(
+        self,
+        *,
+        strategy_version: str,
+        data_quality_version: str,
+        trained_from: datetime,
+        trained_through: datetime,
+        created_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Pin an immutable Shadow markout sample set for later evaluation.
+
+        The manifest stores exact markout IDs as well as a hash of every
+        economically relevant value.  Rows inserted later inside the same
+        wall-clock interval therefore cannot change an existing artifact.
+        """
+        if trained_through < trained_from:
+            raise ValueError("markout model trained_through precedes trained_from")
+        conn = self.db.connect_read_only()
+        try:
+            rows = [dict(row) for row in conn.execute(
+                """SELECT m.*,o.queue_ahead,o.metadata_json AS order_metadata_json
+                     FROM maker_fill_markout m
+                     JOIN maker_fill f ON f.fill_id=m.fill_id
+                     JOIN maker_order o ON o.order_id=f.order_id
+                    WHERE m.mode='shadow' AND m.strategy_version=?
+                      AND m.data_quality_version=? AND m.feed_complete=1
+                      AND m.signed_markout IS NOT NULL
+                      AND m.observed_at>=? AND m.observed_at<=?
+                    ORDER BY m.markout_id""",
+                (
+                    str(strategy_version), str(data_quality_version),
+                    iso_utc(trained_from), iso_utc(trained_through),
+                ),
+            ).fetchall()]
+        finally:
+            conn.close()
+        if not rows:
+            raise ValueError("markout model artifact has no complete samples")
+        for row in rows:
+            try:
+                metadata = json.loads(str(row.pop("order_metadata_json") or "{}"))
+                diagnostics = metadata.get("quote_diagnostics") or {}
+            except (TypeError, json.JSONDecodeError):
+                diagnostics = {}
+            best_bid = diagnostics.get("best_bid")
+            best_ask = diagnostics.get("best_ask")
+            spread = (
+                max(0.0, float(best_ask) - float(best_bid)) * 100.0
+                if best_bid is not None and best_ask is not None else 0.0
+            )
+            row["category"] = str(diagnostics.get("category") or "unknown")
+            row["market_phase"] = str(diagnostics.get("market_phase") or "unknown")
+            row["spread_cents"] = spread
+            row["queue_ahead_shares"] = max(
+                0.0, float(diagnostics.get("queue_ahead_shares") or row.get("queue_ahead") or 0.0),
+            )
+            row["book_depth_usdc"] = max(
+                0.0, float(diagnostics.get("book_depth_usdc") or 0.0),
+            )
+        sample_ids = [str(row["markout_id"]) for row in rows]
+        sample_payload = self._markout_artifact_content(rows)
+        content_hash = hashlib.sha256(stable_json(sample_payload).encode("utf-8")).hexdigest()
+        artifact_id = stable_id("maker_markout_model_artifact", {
+            "source_mode": "shadow",
+            "strategy_version": str(strategy_version),
+            "data_quality_version": str(data_quality_version),
+            "trained_from": iso_utc(trained_from),
+            "trained_through": iso_utc(trained_through),
+            "sample_ids": sample_ids,
+            "content_sha256": content_hash,
+            "model_schema": "side-price-decile-hierarchical-v1",
+        })
+        created = created_at or utc_now()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO maker_markout_model_artifact(
+                       artifact_id,source_mode,strategy_version,data_quality_version,
+                       trained_from,trained_through,sample_count,sample_ids_json,
+                       sample_payload_json,content_sha256,model_schema,created_at,metadata_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    artifact_id, "shadow", str(strategy_version),
+                    str(data_quality_version), iso_utc(trained_from),
+                    iso_utc(trained_through), len(sample_ids), stable_json(sample_ids),
+                    stable_json(sample_payload), content_hash,
+                    "side-price-decile-hierarchical-v1",
+                    iso_utc(created), stable_json({"horizons": [1, 10, 60, 300]}),
+                ),
+            )
+        return self.load_markout_model_artifact(artifact_id)[0]
+
+    def load_markout_model_artifact(
+        self,
+        artifact_id: str,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        conn = self.db.connect_read_only()
+        try:
+            manifest_row = conn.execute(
+                "SELECT * FROM maker_markout_model_artifact WHERE artifact_id=?",
+                (str(artifact_id),),
+            ).fetchone()
+            if manifest_row is None:
+                raise KeyError(f"unknown markout model artifact: {artifact_id}")
+            manifest = dict(manifest_row)
+            try:
+                sample_ids = json.loads(str(manifest["sample_ids_json"]))
+                sample_payload = json.loads(str(manifest["sample_payload_json"]))
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("markout model artifact sample manifest is invalid") from exc
+            if not isinstance(sample_ids, list) or any(
+                not isinstance(value, str) or not value for value in sample_ids
+            ):
+                raise RuntimeError("markout model artifact sample IDs are invalid")
+            if not isinstance(sample_payload, list) or len(sample_payload) != len(sample_ids):
+                raise RuntimeError("markout model artifact sample payload is invalid")
+            rows = [dict(row) for row in conn.execute(
+                """SELECT m.* FROM maker_fill_markout m
+                     JOIN json_each(?) sample ON sample.value=m.markout_id
+                     ORDER BY m.markout_id""",
+                (stable_json(sample_ids),),
+            ).fetchall()]
+        finally:
+            conn.close()
+        if len(rows) != int(manifest["sample_count"]) or len(rows) != len(sample_ids):
+            raise RuntimeError("markout model artifact sample set is incomplete")
+        if any(
+            str(row["mode"]) != str(manifest["source_mode"])
+            or str(row["strategy_version"]) != str(manifest["strategy_version"])
+            or str(row["data_quality_version"]) != str(manifest["data_quality_version"])
+            for row in rows
+        ):
+            raise RuntimeError("markout model artifact source identity mismatch")
+        payload_by_id = {
+            str(item.get("markout_id")): item
+            for item in sample_payload if isinstance(item, dict)
+        }
+        if set(payload_by_id) != set(sample_ids):
+            raise RuntimeError("markout model artifact payload identity mismatch")
+        enriched_rows = []
+        for row in rows:
+            payload = payload_by_id[str(row["markout_id"])]
+            enriched = dict(row)
+            for field in (
+                "category", "market_phase", "spread_cents",
+                "queue_ahead_shares", "book_depth_usdc",
+            ):
+                enriched[field] = payload[field]
+            enriched_rows.append(enriched)
+        if self._markout_artifact_hash(enriched_rows) != str(manifest["content_sha256"]):
+            raise RuntimeError("markout model artifact content hash mismatch")
+        return manifest, enriched_rows
 
     def record_reward_receipt(
         self,

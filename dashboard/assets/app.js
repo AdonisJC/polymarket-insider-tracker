@@ -79,12 +79,12 @@ async function refresh(manual = false) {
   button.classList.add("loading");
   try {
     const [maker, services, watermarks, account] = await Promise.all([
-      fetchJSON("/api/maker-v4"),
+      fetchJSON("/api/maker-v5"),
       fetchJSON("/api/services"),
       fetchJSON("/api/watermarks"),
       fetchJSON("/api/account"),
     ]);
-    if (!maker.available) throw new Error(maker.reason || "Maker v4 数据暂不可用");
+    if (!maker.available) throw new Error(maker.reason || "Maker v5 数据暂不可用");
     $("error-banner").classList.add("hidden");
     renderMaker(maker);
     renderSystem(maker, services, watermarks, account);
@@ -354,6 +354,15 @@ function renderHealth(health) {
 }
 
 function renderSystem(maker, services, watermarks, account) {
+  const control = maker.control || {};
+  const decisionCounts = control.decision_counts || {};
+  const commandCounts = control.command_counts || {};
+  const decisionTotal = Object.values(decisionCounts).reduce((sum, value) => sum + Number(value || 0), 0);
+  setText("control-unresolved", number(control.unresolved_command_count || 0));
+  setTone("control-unresolved", Number(control.unresolved_command_count || 0) === 0 ? 1 : -1);
+  setText("control-acked", number(commandCounts.ACKED || 0));
+  setText("control-replacements", number(decisionCounts.cancel_then_replace || 0));
+  setText("control-decisions", number(decisionTotal));
   const serviceRows = Object.entries(services.services || {}).filter(([name]) => [
     "polymarket-trading-core-maker.service",
     "polymarket-trading-core-clob.service",
