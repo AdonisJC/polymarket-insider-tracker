@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 import json
 import logging
 import math
@@ -2328,16 +2329,34 @@ class MarketMakerWorker:
     def _submit(
         self,
         market: TargetMarket,
-        token_id: str,
-        complement: str,
-        side: str,
-        price: float,
-        size: float,
+        intent: QuoteIntent,
         book: OrderBook,
         *,
         diagnostics: Mapping[str, Any] | None = None,
         decision_id: str = "",
     ) -> tuple[bool, str]:
+        # QuoteIntent is the sole execution authority.  Derive every economic
+        # primitive from this exact immutable revision before any order,
+        # outbox, reservation, or venue side effect can occur.
+        token_id = intent.token_id
+        complement = intent.complement_token_id
+        side = intent.side
+        price = intent.placement_price
+        size = intent.placement_size
+        if market.market_id != intent.market_id:
+            return False, "quote intent market identity mismatch"
+        if token_id not in market.token_ids or complement not in market.token_ids:
+            return False, "quote intent token identity mismatch"
+        if not intent.price_range.contains(price):
+            return False, "quote intent placement price is invalid"
+        if not (
+            intent.minimum_remaining_size
+            <= size
+            <= intent.maximum_remaining_size
+        ):
+            return False, "quote intent placement size is invalid"
+        if Decimal(str(book.tick_size)) != Decimal(str(intent.price_range.tick_size)):
+            return False, "quote intent and order book tick sizes differ"
         notional = price * size
         arm_id = ""
         if self.config.mode is ExecutionMode.LIVE:
@@ -3086,10 +3105,6 @@ class MarketMakerWorker:
                 statistics = plan["statistics"]
                 executable = executability_by_token[token_id]
                 complement = next(token for token in market.token_ids if token != token_id)
-                desired = [
-                    (intent.side, intent.price, intent.size)
-                    for intent in intents_by_token[token_id]
-                ]
                 quote_intents = [
                     self._quote_intent(
                         market=market,
@@ -3122,7 +3137,6 @@ class MarketMakerWorker:
                     )
                     for intent in intents_by_token[token_id]
                 ]
-                quote_intent_by_side = {intent.side: intent for intent in quote_intents}
                 risk_delta_by_side: dict[str, float] = {}
                 token_buy_notional = sum(
                     intent.price * intent.size
@@ -3158,7 +3172,10 @@ class MarketMakerWorker:
                 )
                 canceled += old_canceled
                 errors += old_errors
-                for side, price, size in desired:
+                for active_intent in quote_intents:
+                    side = active_intent.side
+                    price = active_intent.placement_price
+                    size = active_intent.placement_size
                     if size <= 0:
                         continue
                     if side in kept or side not in add_sides:
@@ -3168,9 +3185,8 @@ class MarketMakerWorker:
                         continue
                     best_bid = book.best_bid()
                     best_ask = book.best_ask()
-                    active_intent = quote_intent_by_side[side]
                     ok, reason = self._submit(
-                        market, token_id, complement, side, price, size, book,
+                        market, active_intent, book,
                         decision_id=add_sides[side],
                         diagnostics={
                             "best_bid": best_bid.price if best_bid else None,

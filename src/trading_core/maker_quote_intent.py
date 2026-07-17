@@ -208,6 +208,29 @@ class QuoteIntent:
         return self.condition_risk_permitted and self.portfolio_risk_permitted
 
     @property
+    def placement_price(self) -> float:
+        """Return the one canonical price authorized for a fresh order.
+
+        The rest of ``price_range`` is a keep envelope for an incumbent.  A
+        fresh BUY is placed at its highest authorized tick and a fresh SELL at
+        its lowest authorized tick.  Keeping this derivation on the immutable
+        intent prevents strategy-plan floats from becoming a second execution
+        authority.
+        """
+
+        return (
+            self.price_range.maximum
+            if self.side == "BUY"
+            else self.price_range.minimum
+        )
+
+    @property
+    def placement_size(self) -> float:
+        """Return the canonical remaining size authorized for a fresh order."""
+
+        return self.target_remaining_size
+
+    @property
     def intent_id(self) -> str:
         return stable_id("maker_quote_intent", self.intent_identity_payload())
 

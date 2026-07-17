@@ -136,6 +136,21 @@ class QuoteIntentTests(unittest.TestCase):
         )
         self.assertNotEqual(original.intent_id, exit_intent.intent_id)
 
+    def test_fresh_order_placement_is_derived_from_the_intent(self) -> None:
+        buy = make_intent(price_range=PriceTickRange(0.56, 0.57, 0.01))
+        sell = make_intent(
+            side="SELL",
+            purpose=QuotePurpose.EXIT,
+            market_phase=MarketPhase.REDUCE_ONLY,
+            expected_net_ev_lcb_usdc=-0.01,
+            price_range=PriceTickRange(0.40, 0.41, 0.01),
+        )
+        self.assertEqual(buy.placement_price, 0.57)
+        self.assertEqual(sell.placement_price, 0.40)
+        self.assertEqual(buy.placement_size, buy.target_remaining_size)
+        self.assertTrue(buy.price_range.contains(buy.placement_price))
+        self.assertTrue(sell.price_range.contains(sell.placement_price))
+
     def test_rejects_unsafe_entry_or_invalid_sizes(self) -> None:
         invalid = (
             {"side": "SELL"},

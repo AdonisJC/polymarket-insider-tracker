@@ -143,6 +143,19 @@ class MarketMakerStrategy:
         bid_price = min(bid_price, best_ask.price - tick)
         ask_price = max(ask_price, best_bid.price + tick)
 
+        # Touch joining and post-only clipping above consume venue floats and
+        # may overwrite the first quantization.  Re-quantize once at the
+        # strategy boundary so economics, condition risk, QuoteIntent and the
+        # venue all see the same discrete prices.
+        bid_price = round(
+            math.floor(bid_price / tick + 1e-9) * tick,
+            tick_decimals,
+        )
+        ask_price = round(
+            math.ceil(ask_price / tick - 1e-9) * tick,
+            tick_decimals,
+        )
+
         bid_price = max(0.01, min(0.99, bid_price))
         ask_price = max(0.01, min(0.99, ask_price))
 

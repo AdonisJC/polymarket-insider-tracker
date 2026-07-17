@@ -9,6 +9,7 @@ the exact same decision policy.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 import math
 
@@ -63,6 +64,7 @@ class QuoteIntentEnvelope:
     min_remaining_size: float
     preferred_size: float
     max_remaining_size: float
+    tick_size: float = 0.01
 
     def __post_init__(self) -> None:
         prices = (self.min_price, self.preferred_price, self.max_price)
@@ -71,7 +73,7 @@ class QuoteIntentEnvelope:
             self.preferred_size,
             self.max_remaining_size,
         )
-        if not all(math.isfinite(value) for value in prices + sizes):
+        if not all(math.isfinite(value) for value in prices + sizes + (self.tick_size,)):
             raise ValueError("quote intent values must be finite")
         if not 0 < self.min_price <= self.preferred_price <= self.max_price < 1:
             raise ValueError("invalid quote intent price envelope")
@@ -79,9 +81,26 @@ class QuoteIntentEnvelope:
             raise ValueError("invalid quote intent size envelope")
         if self.max_remaining_size <= 0:
             raise ValueError("quote intent must permit a positive size")
+        tick = Decimal(str(self.tick_size))
+        if tick <= 0 or tick >= 1:
+            raise ValueError("quote intent tick size must be within (0,1)")
+        if any(Decimal(str(value)) % tick != 0 for value in prices):
+            raise ValueError("quote intent prices must align to the tick size")
 
     def accepts_price(self, price: float) -> bool:
-        return self.min_price <= price <= self.max_price
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price):
+            return False
+        try:
+            candidate = Decimal(str(price))
+            tick = Decimal(str(self.tick_size))
+        except InvalidOperation:
+            return False
+        return (
+            Decimal(str(self.min_price))
+            <= candidate
+            <= Decimal(str(self.max_price))
+            and candidate % tick == 0
+        )
 
     def accepts_size(self, remaining_size: float) -> bool:
         return self.min_remaining_size <= remaining_size <= self.max_remaining_size

@@ -1291,6 +1291,55 @@ class TestMakerDurability(unittest.TestCase):
             self.assertGreaterEqual(second.fills_recorded, 1)
             self.assertGreater(MakerStore(db).inventory(ExecutionMode.SHADOW, "yes").shares, 0)
 
+    def test_submit_uses_only_the_quote_intent_canonical_price_and_size(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = TradingCoreDB(Path(directory) / "maker.sqlite3")
+            db.migrate()
+            config = replace(CoreConfig(), core_db_path=str(db.path))
+            worker = MarketMakerWorker(config, ShadowVenue(), db=db)
+            now = utc_now()
+            market = TargetMarket(
+                "m1", ("yes", "no"), 100000,
+                (now + timedelta(days=3)).isoformat(), 10, 0, 0,
+                event_id="event-1",
+            )
+            book = OrderBook(
+                token_id="yes",
+                bids=[BookLevel(price=.57, size=1000)],
+                asks=[BookLevel(price=.59, size=1000)],
+                tick_size=.01,
+            )
+            intent = QuoteIntent(
+                market_id="m1", event_id="event-1", token_id="yes",
+                complement_token_id="no", side="BUY", purpose=QuotePurpose.ENTRY,
+                price_range=PriceTickRange(.56, .57, .01),
+                minimum_remaining_size=8.0, target_remaining_size=8.68,
+                maximum_remaining_size=9.0, expected_net_ev_lcb_usdc=.01,
+                condition_risk_permitted=True, portfolio_risk_permitted=True,
+                market_phase=MarketPhase.NORMAL, issued_at=now,
+                valid_until=now + timedelta(minutes=5),
+                strategy_version=config.maker_strategy_version,
+                evidence_version=config.maker_evidence_version,
+                watermark_identity="watermark-1",
+            )
+            ok, reason = worker._submit(market, intent, book)
+            self.assertTrue(ok, reason)
+            order = MakerStore(db).active_orders("yes")[0]
+            self.assertEqual(float(order["price"]), .57)
+            self.assertEqual(float(order["size"]), 8.68)
+            self.assertTrue(intent.price_range.contains(float(order["price"])))
+            self.assertTrue(
+                intent.minimum_remaining_size
+                <= float(order["size"])
+                <= intent.maximum_remaining_size
+            )
+
+            mismatched_book = replace(book, tick_size=.001)
+            blocked, blocked_reason = worker._submit(market, intent, mismatched_book)
+            self.assertFalse(blocked)
+            self.assertIn("tick sizes differ", blocked_reason)
+            self.assertEqual(len(MakerStore(db).active_orders("yes")), 1)
+
     def test_shadow_order_crossing_a_feed_gap_cannot_fill_after_reconnect(self):
         with tempfile.TemporaryDirectory() as directory:
             db = TradingCoreDB(Path(directory) / "maker.sqlite3")

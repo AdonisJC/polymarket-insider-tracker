@@ -44,12 +44,20 @@ def working(**changes) -> OrderLifecycleState:
 
 class MakerOrderLifecycleTests(unittest.TestCase):
     def test_preferred_price_and_size_are_not_equality_targets(self) -> None:
-        shifted = QuoteIntentEnvelope(0.39, 0.405, 0.41, 8.0, 11.5, 12.0)
+        shifted = QuoteIntentEnvelope(
+            0.39, 0.405, 0.41, 8.0, 11.5, 12.0, tick_size=0.001,
+        )
         result = decide_order_lifecycle(working(intent=shifted, order_price=0.391, remaining_size=8.1))
         self.assertEqual(result.action, LifecycleAction.KEEP)
         self.assertEqual(result.reason, DecisionReason.INTENT_ENVELOPE_HOLDS)
         self.assertTrue(result.price_within_intent)
         self.assertTrue(result.size_within_intent)
+
+    def test_off_tick_price_inside_numeric_range_is_not_authorized(self) -> None:
+        result = decide_order_lifecycle(working(order_price=0.405))
+        self.assertEqual(result.action, LifecycleAction.CANCEL_THEN_REPLACE)
+        self.assertEqual(result.reason, DecisionReason.PRICE_OUTSIDE_INTENT)
+        self.assertFalse(result.price_within_intent)
 
     def test_confirmed_positive_incremental_advantage_replaces(self) -> None:
         result = decide_order_lifecycle(working(

@@ -213,7 +213,7 @@ def _lifecycle_envelope(
     preferred_price = (
         replacement_inputs.price
         if replacement_inputs is not None
-        else intent.price_range.minimum
+        else intent.placement_price
     )
     return QuoteIntentEnvelope(
         min_price=intent.price_range.minimum,
@@ -222,6 +222,7 @@ def _lifecycle_envelope(
         min_remaining_size=intent.minimum_remaining_size,
         preferred_size=intent.target_remaining_size,
         max_remaining_size=intent.maximum_remaining_size,
+        tick_size=intent.price_range.tick_size,
     )
 
 

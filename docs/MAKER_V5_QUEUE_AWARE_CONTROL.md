@@ -12,6 +12,19 @@ v5 把策略与执行拆成两个契约：
 4. 只有硬安全失效，或完整证据证明替换订单的价值下界高于保留订单的价值上界与切换成本之和时，才允许撤换；
 5. Intent、产生副作用的 Decision 和 Venue Command 使用不可变记录与事务 Outbox；进程重启先处理未决命令，禁止在结果不明时重复加仓。
 
+### 单一价格权威
+
+`ConditionPlan` 只提供连续策略目标，不能直接成为交易所参数。系统在创建
+`QuoteIntent` 时完成一次定向 Tick 规范化；此后 fresh-order price、size、
+queue estimate、risk notional、`maker_order`、execution outbox 和 venue request
+必须全部从同一个 Intent revision 派生。`_submit` 不接受独立的裸价格或裸数量，
+并在任何落库或 venue 副作用之前校验 market/token 身份、价格区间、合法 Tick、
+数量区间与当前盘口 Tick。一旦任一校验失败，必须 fail closed。
+
+生命周期不仅检查数值是否位于区间内，还检查价格是否落在该 Intent 的离散 Tick
+集合上。这样可以从结构上阻止“控制器授权已对齐价格、执行层却提交原始浮点价格”
+导致的周期性撤挂和队列重置。
+
 ## 2. 不变量
 
 - 现有 `maker_order / maker_fill / maker_inventory_versioned / maker_metric_snapshot` 仍是唯一订单、成交、库存和 PnL 账本；v5 不建立第二套财务账。
