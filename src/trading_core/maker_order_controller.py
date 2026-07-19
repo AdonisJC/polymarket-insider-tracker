@@ -107,6 +107,7 @@ class OrderControllerInput:
     add_allowed: bool = True
     replacement_allowed: bool = True
     research_allowed: bool = False
+    research_ticket_usdc: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.observed_at, datetime):
@@ -141,6 +142,10 @@ class OrderControllerInput:
         if not math.isfinite(cost) or cost < 0:
             raise ValueError("replacement_cost_usdc must be finite and non-negative")
         object.__setattr__(self, "replacement_cost_usdc", cost)
+        ticket = float(self.research_ticket_usdc)
+        if not math.isfinite(ticket) or ticket < 0:
+            raise ValueError("research_ticket_usdc must be finite and non-negative")
+        object.__setattr__(self, "research_ticket_usdc", ticket)
         if self.working_order is None and self.keep_value_inputs is not None:
             raise ValueError("keep value inputs require a working order")
         if self.working_order is not None and self.keep_value_inputs is not None:
@@ -335,6 +340,36 @@ def control_maker_order(state: OrderControllerInput) -> OrderControllerResult:
         and comparison.replacement_dominates
     )
 
+    # A RESEARCH_ENTRY lane exists to gather fill evidence precisely because
+    # the keep-value model has no complete markout/flow evidence yet.  Applying
+    # the same evidence-complete gate that blocks an ENTRY order would freeze
+    # every research probe at its placement price, so it could never track the
+    # market, never be traded through, and never produce the first markout
+    # sample.  That is a self-referential cold-start deadlock.  Break it with a
+    # conservative bounded-loss prior: the worst a single research ticket can
+    # lose is ``research_ticket_usdc``, and the best it can gain is the same.
+    # The lifecycle therefore no longer FREEZES on missing evidence; instead the
+    # order is KEPT while it stays inside the intent envelope, and the normal
+    # PRICE_OUTSIDE_INTENT path cancels and re-adds it as the market moves.  No
+    # positive-EV fiction is introduced, ENTRY gates are untouched, and the
+    # bound is exactly the configured research budget.
+    research_prior = (
+        (-state.research_ticket_usdc, state.research_ticket_usdc)
+        if research_authorized and state.research_ticket_usdc > 0
+        else None
+    )
+    keep_evidence_complete = bool(
+        keep_estimate is not None and keep_estimate.evidence_complete
+    )
+    if keep_evidence_complete and keep_estimate is not None:
+        keep_value_lcb = keep_estimate.net_value_lcb_usdc
+        keep_value_ucb = keep_estimate.net_value_ucb_usdc
+    elif research_prior is not None:
+        keep_value_lcb, keep_value_ucb = research_prior
+    else:
+        keep_value_lcb = None
+        keep_value_ucb = None
+
     lifecycle_intent = (
         _lifecycle_envelope(intent, state.replacement_value_inputs)
         if intent is not None and (order is None or identity_matches)
@@ -352,16 +387,8 @@ def control_maker_order(state: OrderControllerInput) -> OrderControllerResult:
         strategy_compatible=strategy_compatible,
         evidence_compatible=evidence_compatible,
         risk_limit_breached=not risk_permitted,
-        keep_value_lcb=(
-            keep_estimate.net_value_lcb_usdc
-            if keep_estimate is not None and keep_estimate.evidence_complete
-            else None
-        ),
-        keep_value_ucb=(
-            keep_estimate.net_value_ucb_usdc
-            if keep_estimate is not None and keep_estimate.evidence_complete
-            else None
-        ),
+        keep_value_lcb=keep_value_lcb,
+        keep_value_ucb=keep_value_ucb,
         replacement_value_lcb=(
             replacement_estimate.net_value_lcb_usdc
             if replacement_evidence_complete and replacement_estimate is not None

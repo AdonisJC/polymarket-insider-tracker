@@ -1993,6 +1993,7 @@ class MarketMakerWorker:
                 # charged until measured dispatch-latency evidence exists.
                 replacement_cost_usdc=0.0,
                 research_allowed=self.config.mode is ExecutionMode.SHADOW,
+                research_ticket_usdc=self.config.research_ticket_usdc,
             ))
             if (
                 result.values.comparison is not None
@@ -2143,6 +2144,7 @@ class MarketMakerWorker:
                 portfolio_risk_permitted=intent.portfolio_risk_permitted,
                 research_allowed=self.config.mode is ExecutionMode.SHADOW,
                 add_allowed=live_add_allowed,
+                research_ticket_usdc=self.config.research_ticket_usdc,
             ))
             diagnostics.append({
                 "side": side,

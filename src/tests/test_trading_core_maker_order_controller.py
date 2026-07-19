@@ -302,6 +302,138 @@ class MakerOrderControllerTests(unittest.TestCase):
         self.assertEqual(denied.lifecycle.action, LifecycleAction.FREEZE)
         self.assertEqual(allowed.lifecycle.action, LifecycleAction.ADD)
 
+    def test_research_entry_with_incomplete_keep_evidence_freezes_without_a_ticket(self):
+        # Without a configured research ticket, a RESEARCH_ENTRY lane with
+        # incomplete keep-value evidence still FREEZES on the working order,
+        # preserving the original conservative behaviour for cohorts that do
+        # not allocate an exploration budget.
+        research = _intent(
+            purpose=QuotePurpose.RESEARCH_ENTRY,
+            expected_net_ev_lcb_usdc=-0.01,
+        )
+        result = control_maker_order(_state(
+            intent=research,
+            working_order=_working(),
+            keep_value_inputs=_value(sparse=True),
+            replacement_value_inputs=_value(sparse=True, queue=35.0),
+            research_allowed=True,
+            research_ticket_usdc=0.0,
+        ))
+        self.assertEqual(result.lifecycle.action, LifecycleAction.FREEZE)
+        self.assertEqual(result.lifecycle.reason, DecisionReason.VALUATION_UNAVAILABLE)
+
+    def test_research_entry_with_incomplete_keep_evidence_keeps_via_bounded_loss_prior(self):
+        # The cold-start deadlock breaker: a RESEARCH_ENTRY lane with a
+        # configured research ticket no longer FREEZES on missing keep-value
+        # evidence.  The order is KEPT inside the intent envelope using a
+        # symmetric bounded-loss prior of +/-research_ticket_usdc, so it can
+        # keep resting at a live price and be traded through to seed markout.
+        research = _intent(
+            purpose=QuotePurpose.RESEARCH_ENTRY,
+            expected_net_ev_lcb_usdc=-0.01,
+        )
+        ticket = 5.0
+        result = control_maker_order(_state(
+            intent=research,
+            working_order=_working(),
+            keep_value_inputs=_value(sparse=True),
+            replacement_value_inputs=_value(sparse=True, queue=35.0),
+            research_allowed=True,
+            research_ticket_usdc=ticket,
+        ))
+        self.assertEqual(result.lifecycle.action, LifecycleAction.KEEP)
+        self.assertEqual(result.lifecycle.reason, DecisionReason.INTENT_ENVELOPE_HOLDS)
+        self.assertAlmostEqual(result.lifecycle.keep_value_lcb, -ticket)
+        self.assertAlmostEqual(result.lifecycle_state.keep_value_ucb, ticket)
+
+    def test_research_entry_bounded_prior_does_not_mask_hard_safety(self):
+        # The conservative prior unlocks valuation but never overrides the
+        # hard-safety branch.  An emergency stop still cancels the research order.
+        research = _intent(
+            purpose=QuotePurpose.RESEARCH_ENTRY,
+            expected_net_ev_lcb_usdc=-0.01,
+        )
+        result = control_maker_order(_state(
+            intent=research,
+            working_order=_working(),
+            keep_value_inputs=_value(sparse=True),
+            replacement_value_inputs=_value(sparse=True, queue=35.0),
+            research_allowed=True,
+            research_ticket_usdc=5.0,
+            emergency_stop=True,
+        ))
+        self.assertEqual(result.lifecycle.action, LifecycleAction.CANCEL)
+        self.assertEqual(result.lifecycle.reason, DecisionReason.EMERGENCY_STOP)
+
+    def test_research_entry_bounded_prior_lets_price_drift_requote_via_cancel(self):
+        # When the market drifts so the resting price falls outside the intent
+        # envelope, the bounded-loss prior must not trap the order.  The normal
+        # PRICE_OUTSIDE_INTENT path cancels (replacement evidence is incomplete,
+        # so it cannot soft-replace), and the next cycle re-adds at the fresh
+        # touch.  This is the requote mechanism that the freeze was blocking.
+        research = _intent(
+            purpose=QuotePurpose.RESEARCH_ENTRY,
+            expected_net_ev_lcb_usdc=-0.01,
+        )
+        # Price 0.43 is outside the intent range [0.44, 0.46] but its notional
+        # 0.43 * 10 = 4.3 stays under the BUY maximum_notional_usdc of 4.5, so
+        # the only lifecycle trigger is the price envelope, not a risk breach.
+        stale = _working(price=0.43, remaining_size=10.0)
+        result = control_maker_order(_state(
+            intent=research,
+            working_order=stale,
+            keep_value_inputs=_value(price=0.43, queue=0.0, sparse=True),
+            replacement_value_inputs=_value(sparse=True, queue=35.0),
+            research_allowed=True,
+            research_ticket_usdc=5.0,
+        ))
+        self.assertEqual(result.lifecycle.action, LifecycleAction.CANCEL)
+        self.assertEqual(result.lifecycle.reason, DecisionReason.PRICE_OUTSIDE_INTENT)
+
+    def test_entry_intent_still_freezes_on_incomplete_keep_evidence(self):
+        # The conservative prior is reserved for RESEARCH_ENTRY only.  A
+        # production ENTRY lane with incomplete keep-value evidence still
+        # FREEZES, so the production gate cannot be bypassed by a ticket.
+        entry = _intent(
+            purpose=QuotePurpose.ENTRY,
+            expected_net_ev_lcb_usdc=0.02,
+        )
+        result = control_maker_order(_state(
+            intent=entry,
+            working_order=_working(),
+            keep_value_inputs=_value(sparse=True),
+            replacement_value_inputs=_value(sparse=True, queue=35.0),
+            research_allowed=True,
+            research_ticket_usdc=5.0,
+        ))
+        self.assertEqual(result.lifecycle.action, LifecycleAction.FREEZE)
+        self.assertEqual(result.lifecycle.reason, DecisionReason.VALUATION_UNAVAILABLE)
+
+    def test_research_entry_bounded_prior_exits_once_real_evidence_arrives(self):
+        # Once enough fills accumulate that keep-value evidence becomes
+        # complete, the bounded-loss prior steps aside and the real estimate
+        # governs the lifecycle.  This is what lets the system graduate from
+        # research to production: the prior is a bridge, not a permanent crutch.
+        research = _intent(
+            purpose=QuotePurpose.RESEARCH_ENTRY,
+            expected_net_ev_lcb_usdc=-0.01,
+        )
+        complete_keep = _value(queue=0.0)
+        result = control_maker_order(_state(
+            intent=research,
+            working_order=_working(),
+            keep_value_inputs=complete_keep,
+            replacement_value_inputs=_value(sparse=True, queue=35.0),
+            research_allowed=True,
+            research_ticket_usdc=5.0,
+        ))
+        self.assertEqual(result.lifecycle.action, LifecycleAction.KEEP)
+        self.assertEqual(
+            result.lifecycle.keep_value_lcb,
+            result.values.keep.net_value_lcb_usdc,
+        )
+        self.assertNotAlmostEqual(result.lifecycle.keep_value_lcb, -5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
