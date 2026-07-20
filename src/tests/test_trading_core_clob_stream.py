@@ -436,7 +436,7 @@ class TradingCoreCLOBStreamTests(unittest.TestCase):
                     stream._send_heartbeats(RecordingSocket(), connection),
                     timeout=0.1,
                 )
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 pass
 
         asyncio.run(exercise())
