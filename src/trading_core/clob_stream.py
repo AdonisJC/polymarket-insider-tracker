@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import random
+import socket
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -21,7 +23,8 @@ from .event_store import EventStore
 MARKET_CHANNEL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 LOGGER = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_SECONDS = 10.0
-HEARTBEAT_TIMEOUT_SECONDS = 20.0
+HEARTBEAT_TIMEOUT_SECONDS = 60.0
+DATA_STALENESS_TIMEOUT_SECONDS = 300.0
 WATERMARK_INTERVAL_SECONDS = 10.0
 STABLE_CONNECTION_SECONDS = 60.0
 INITIAL_BACKOFF_SECONDS = 1.0
@@ -32,6 +35,27 @@ MICROBATCH_INTERVAL_SECONDS = 0.5
 MICROBATCH_MAX_EVENTS = 1_000
 MICROBATCH_MAX_FRAMES = 500
 BOOK_STATE_LEVELS = 50
+WATCHDOG_NOTIFY_SECONDS = 300.0
+NOTIFY_SOCKET_ENV = "NOTIFY_SOCKET"
+
+
+def _sd_notify(state: str) -> None:
+    """Best-effort systemd readiness/watchdog notification via NOTIFY_SOCKET."""
+
+    raw = os.environ.get(NOTIFY_SOCKET_ENV)
+    if not raw:
+        return
+    if raw[0] == "@":
+        raw = "\0" + raw[1:]
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            sock.connect(raw)
+            sock.sendall(state.encode("utf-8"))
+        finally:
+            sock.close()
+    except OSError:
+        pass
 
 
 class PersistenceBackpressureError(RuntimeError):
@@ -185,6 +209,8 @@ class CLOBMarketStream:
         shard_size: int = 750,
         heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
         heartbeat_timeout_seconds: float = HEARTBEAT_TIMEOUT_SECONDS,
+        data_staleness_timeout_seconds: float = DATA_STALENESS_TIMEOUT_SECONDS,
+        watchdog_notify_seconds: float = WATCHDOG_NOTIFY_SECONDS,
         watermark_interval_seconds: float = WATERMARK_INTERVAL_SECONDS,
         send_timeout_seconds: float = SEND_TIMEOUT_SECONDS,
         persistence_queue_size: int = PERSISTENCE_QUEUE_SIZE,
@@ -199,6 +225,10 @@ class CLOBMarketStream:
         self.heartbeat_timeout_seconds = max(
             self.heartbeat_interval_seconds, float(heartbeat_timeout_seconds),
         )
+        self.data_staleness_timeout_seconds = max(
+            self.heartbeat_timeout_seconds, float(data_staleness_timeout_seconds),
+        )
+        self.watchdog_notify_seconds = max(1.0, float(watchdog_notify_seconds))
         self.watermark_interval_seconds = max(0.0, float(watermark_interval_seconds))
         self.send_timeout_seconds = max(0.1, float(send_timeout_seconds))
         self.persistence_queue_size = max(1, int(persistence_queue_size))
@@ -212,8 +242,9 @@ class CLOBMarketStream:
         await asyncio.wait_for(socket.send(payload), timeout=self.send_timeout_seconds)
 
     async def _send_heartbeats(self, socket: Any, connection: dict[str, Any]) -> None:
-        """Send Polymarket's text heartbeat independently of market traffic."""
+        """Send Polymarket's text heartbeat, check PONG, data staleness, and systemd watchdog."""
 
+        last_notify = time.monotonic()
         while True:
             await asyncio.sleep(self.heartbeat_interval_seconds)
             last_ping = connection.get("last_ping_at")
@@ -227,6 +258,19 @@ class CLOBMarketStream:
                     raise TimeoutError("CLOB text heartbeat PONG deadline exceeded")
             else:
                 connection["unanswered_since_monotonic"] = None
+            last_data_monotonic = connection.get("last_market_data_monotonic")
+            if (
+                last_data_monotonic is not None
+                and time.monotonic() - float(last_data_monotonic) >= self.data_staleness_timeout_seconds
+            ):
+                raise TimeoutError(
+                    "CLOB market data stale for %.0fs; reconnecting to refresh book snapshot"
+                    % (time.monotonic() - float(last_data_monotonic),)
+                )
+            now_monotonic = time.monotonic()
+            if now_monotonic - last_notify >= self.watchdog_notify_seconds:
+                _sd_notify("WATCHDOG=1")
+                last_notify = now_monotonic
             await self._send_with_deadline(socket, "PING")
             sent_at = utc_now()
             if connection.get("unanswered_since_monotonic") is None:
@@ -325,6 +369,7 @@ class CLOBMarketStream:
         tokens = self._read_token_file(token_path)
         if not tokens:
             raise ValueError("hot execution token file is empty")
+        _sd_notify("READY=1")
         initialized_at = utc_now()
         shard_count = max(1, (len(tokens) + self.shard_size - 1) // self.shard_size)
         while shard_count > 1:
@@ -579,6 +624,7 @@ class CLOBMarketStream:
                         "last_rx_at": None,
                         "last_ping_at": None,
                         "last_pong_at": None,
+                        "last_market_data_monotonic": connected_monotonic,
                         "unanswered_since_monotonic": None,
                     }
                     token_epoch_overrides = {}
@@ -851,6 +897,7 @@ class CLOBMarketStream:
                                             events.extend(normalize_market_message(message, received_at))
                                     received += 1
                                     epoch_complete = True
+                                    connection["last_market_data_monotonic"] = time.monotonic()
                                     mark_pending(
                                         received_at=received_at,
                                         event_batch=tuple(events),

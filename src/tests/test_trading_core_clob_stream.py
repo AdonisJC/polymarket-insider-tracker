@@ -1,7 +1,9 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -386,6 +388,103 @@ class TradingCoreCLOBStreamTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             asyncio.run(exercise())
 
+    def test_stale_market_data_breaks_the_connection_epoch(self):
+        class RecordingSocket:
+            async def send(self, _payload):
+                return None
+
+        async def exercise():
+            stream = CLOBMarketStream(
+                object(), heartbeat_interval_seconds=0.005,
+                heartbeat_timeout_seconds=0.005,
+                data_staleness_timeout_seconds=0.01,
+            )
+            connection = {
+                "connected_at": datetime.now(timezone.utc),
+                "last_rx_at": None, "last_ping_at": None,
+                "last_pong_at": None,
+                "last_market_data_monotonic": time.monotonic() - 1.0,
+                "unanswered_since_monotonic": None,
+            }
+            await stream._send_heartbeats(RecordingSocket(), connection)
+
+        with self.assertRaises(TimeoutError) as ctx:
+            asyncio.run(exercise())
+        self.assertIn("market data stale", str(ctx.exception).lower())
+
+    def test_fresh_market_data_does_not_break_the_connection_epoch(self):
+        class RecordingSocket:
+            async def send(self, _payload):
+                return None
+
+        async def exercise():
+            stream = CLOBMarketStream(
+                object(), heartbeat_interval_seconds=0.005,
+                heartbeat_timeout_seconds=10.0,
+                data_staleness_timeout_seconds=10.0,
+                watchdog_notify_seconds=10.0,
+            )
+            connection = {
+                "connected_at": datetime.now(timezone.utc),
+                "last_rx_at": None, "last_ping_at": None,
+                "last_pong_at": None,
+                "last_market_data_monotonic": time.monotonic(),
+                "unanswered_since_monotonic": None,
+            }
+            try:
+                await asyncio.wait_for(
+                    stream._send_heartbeats(RecordingSocket(), connection),
+                    timeout=0.1,
+                )
+            except TimeoutError:
+                pass
+
+        asyncio.run(exercise())
+
+    def test_sd_notify_sends_watchdog_when_notify_socket_is_set(self):
+        from trading_core.clob_stream import _sd_notify, NOTIFY_SOCKET_ENV
+        if not hasattr(socket, "AF_UNIX"):
+            self.skipTest("AF_UNIX not available on this platform")
+        received = []
+        original = os.environ.get(NOTIFY_SOCKET_ENV)
+        server = None
+        try:
+            tmpdir = tempfile.mkdtemp()
+            socket_path = os.path.join(tmpdir, "notify.sock")
+            os.environ[NOTIFY_SOCKET_ENV] = socket_path
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            server.bind(socket_path)
+            _sd_notify("WATCHDOG=1")
+            server.settimeout(1.0)
+            data = server.recv(1024).decode("utf-8")
+            received.append(data)
+            self.assertEqual(received[0], "WATCHDOG=1")
+        finally:
+            if server is not None:
+                server.close()
+            if original is None:
+                os.environ.pop(NOTIFY_SOCKET_ENV, None)
+            else:
+                os.environ[NOTIFY_SOCKET_ENV] = original
+
+    def test_sd_notify_is_silent_without_notify_socket(self):
+        from trading_core.clob_stream import _sd_notify, NOTIFY_SOCKET_ENV
+        original = os.environ.get(NOTIFY_SOCKET_ENV)
+        try:
+            os.environ.pop(NOTIFY_SOCKET_ENV, None)
+            _sd_notify("READY=1")
+        finally:
+            if original is not None:
+                os.environ[NOTIFY_SOCKET_ENV] = original
+
+    def test_heartbeat_timeout_default_is_60_seconds(self):
+        from trading_core.clob_stream import HEARTBEAT_TIMEOUT_SECONDS
+        self.assertEqual(HEARTBEAT_TIMEOUT_SECONDS, 60.0)
+
+    def test_data_staleness_timeout_default_is_300_seconds(self):
+        from trading_core.clob_stream import DATA_STALENESS_TIMEOUT_SECONDS
+        self.assertEqual(DATA_STALENESS_TIMEOUT_SECONDS, 300.0)
+
     def test_watermarks_are_throttled_but_failures_are_forced(self):
         class RecordingStore:
             def __init__(self):
@@ -462,6 +561,17 @@ class TradingCoreCLOBStreamTests(unittest.TestCase):
         )
         unit = unit_path.read_text(encoding="utf-8")
         self.assertNotIn("RuntimeMaxSec", unit)
+
+    def test_clob_systemd_unit_uses_notify_type_with_watchdog(self):
+        unit_path = (
+            Path(__file__).resolve().parents[2]
+            / "ops"
+            / "systemd"
+            / "polymarket-trading-core-clob.service"
+        )
+        unit = unit_path.read_text(encoding="utf-8")
+        self.assertIn("Type=notify", unit)
+        self.assertIn("WatchdogSec=", unit)
 
     def test_last_trade_is_canonical_directional_flow(self):
         now = datetime(2026, 7, 11, tzinfo=timezone.utc)

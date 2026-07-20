@@ -145,6 +145,9 @@ def command_stream(args: argparse.Namespace) -> int:
     stream = CLOBMarketStream(
         EventStore(_database(args.db), migrate=False),
         shard_size=args.shard_size,
+        heartbeat_timeout_seconds=args.heartbeat_timeout,
+        data_staleness_timeout_seconds=args.data_staleness_timeout,
+        watchdog_notify_seconds=args.watchdog_notify,
     )
     if token_file and not tokens and args.stop_after_messages is None:
         received = asyncio.run(stream.run_following_file(token_file))
@@ -654,6 +657,21 @@ def parser() -> argparse.ArgumentParser:
         "--shard-size",
         type=int,
         default=int(os.getenv("POLYMARKET_CORE_CLOB_SHARD_SIZE", "750")),
+    )
+    stream.add_argument(
+        "--heartbeat-timeout",
+        type=float,
+        default=float(os.getenv("POLYMARKET_CORE_CLOB_HEARTBEAT_TIMEOUT_SECONDS", "60")),
+    )
+    stream.add_argument(
+        "--data-staleness-timeout",
+        type=float,
+        default=float(os.getenv("POLYMARKET_CORE_CLOB_DATA_STALENESS_TIMEOUT_SECONDS", "300")),
+    )
+    stream.add_argument(
+        "--watchdog-notify",
+        type=float,
+        default=float(os.getenv("POLYMARKET_CORE_CLOB_WATCHDOG_NOTIFY_SECONDS", "300")),
     )
     stream.set_defaults(func=command_stream)
     resolve_break = subcommands.add_parser("resolve-break", help="append newer evidence resolving an account break")
