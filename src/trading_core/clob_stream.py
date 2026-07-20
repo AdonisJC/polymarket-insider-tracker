@@ -43,7 +43,7 @@ def _sd_notify(state: str) -> None:
     """Best-effort systemd readiness/watchdog notification via NOTIFY_SOCKET."""
 
     raw = os.environ.get(NOTIFY_SOCKET_ENV)
-    if not raw:
+    if not raw or not hasattr(socket, "AF_UNIX"):
         return
     if raw[0] == "@":
         raw = "\0" + raw[1:]
@@ -247,27 +247,26 @@ class CLOBMarketStream:
         last_notify = time.monotonic()
         while True:
             await asyncio.sleep(self.heartbeat_interval_seconds)
+            now_monotonic = time.monotonic()
             last_ping = connection.get("last_ping_at")
             last_pong = connection.get("last_pong_at")
             if last_ping is not None and (last_pong is None or last_pong < last_ping):
                 unanswered_since = connection.get("unanswered_since_monotonic")
                 if (
                     unanswered_since is not None
-                    and time.monotonic() - float(unanswered_since) >= self.heartbeat_timeout_seconds
+                    and now_monotonic - float(unanswered_since) >= self.heartbeat_timeout_seconds
                 ):
                     raise TimeoutError("CLOB text heartbeat PONG deadline exceeded")
             else:
                 connection["unanswered_since_monotonic"] = None
             last_data_monotonic = connection.get("last_market_data_monotonic")
-            if (
-                last_data_monotonic is not None
-                and time.monotonic() - float(last_data_monotonic) >= self.data_staleness_timeout_seconds
-            ):
-                raise TimeoutError(
-                    "CLOB market data stale for %.0fs; reconnecting to refresh book snapshot"
-                    % (time.monotonic() - float(last_data_monotonic),)
-                )
-            now_monotonic = time.monotonic()
+            if last_data_monotonic is not None:
+                data_age = now_monotonic - float(last_data_monotonic)
+                if data_age >= self.data_staleness_timeout_seconds:
+                    raise TimeoutError(
+                        "CLOB market data stale for %.0fs; reconnecting to refresh book snapshot"
+                        % (data_age,)
+                    )
             if now_monotonic - last_notify >= self.watchdog_notify_seconds:
                 _sd_notify("WATCHDOG=1")
                 last_notify = now_monotonic
