@@ -480,6 +480,80 @@ class TestMakerDurability(unittest.TestCase):
         self.assertFalse(worker._buy_score_allowed(research, stats))
         self.assertFalse(worker._buy_score_allowed(multiple_missing, stats))
 
+    def test_research_cold_start_channel_allows_zero_arrival_low_score(self):
+        stats = SimpleNamespace(trade_arrival_rate_per_minute=0.0)
+        economics = SimpleNamespace(
+            economically_eligible=False,
+            expected_value_eligible=False,
+            evidence_ratio=0.3,
+            missing_fields=("maker_markout_10s", "maker_markout_60s"),
+            score=15.0,
+        )
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = replace(CoreConfig(), mode=ExecutionMode.SHADOW)
+        self.assertTrue(worker._buy_score_allowed(economics, stats))
+
+    def test_research_cold_start_channel_requires_positive_ticket(self):
+        stats = SimpleNamespace(trade_arrival_rate_per_minute=0.0)
+        economics = SimpleNamespace(
+            economically_eligible=False,
+            expected_value_eligible=False,
+            evidence_ratio=0.3,
+            missing_fields=("maker_markout_10s", "maker_markout_60s"),
+            score=15.0,
+        )
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = replace(
+            CoreConfig(), mode=ExecutionMode.SHADOW, research_ticket_usdc=0.0,
+        )
+        self.assertFalse(worker._buy_score_allowed(economics, stats))
+
+    def test_research_cold_start_channel_excludes_live_mode(self):
+        stats = SimpleNamespace(trade_arrival_rate_per_minute=0.0)
+        economics = SimpleNamespace(
+            economically_eligible=True,
+            expected_value_eligible=True,
+            evidence_ratio=0.3,
+            missing_fields=("maker_markout_10s",),
+            score=80.0,
+        )
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = replace(CoreConfig(), mode=ExecutionMode.LIVE)
+        self.assertFalse(worker._buy_score_allowed(economics, stats))
+
+    def test_research_cold_start_channel_requires_research_enabled(self):
+        stats = SimpleNamespace(trade_arrival_rate_per_minute=0.0)
+        economics = SimpleNamespace(
+            economically_eligible=False,
+            expected_value_eligible=False,
+            evidence_ratio=0.3,
+            missing_fields=("maker_markout_10s",),
+            score=15.0,
+        )
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = replace(
+            CoreConfig(),
+            mode=ExecutionMode.SHADOW,
+            maker_research_enabled=False,
+            maker_evidence_generation="production-1",
+            maker_markout_model_source_version=CoreConfig().maker_evidence_version,
+            maker_markout_model_artifact_id="artifact-frozen-1",
+        )
+        self.assertFalse(worker._buy_score_allowed(economics, stats))
+
+    def test_research_cold_start_channel_inactive_when_evidence_complete(self):
+        stats = SimpleNamespace(trade_arrival_rate_per_minute=2.0)
+        economics = SimpleNamespace(
+            economically_eligible=True,
+            expected_value_eligible=True,
+            evidence_ratio=1.0,
+            missing_fields=("maker_markout_1s",),
+            score=60.0,
+        )
+        worker = object.__new__(MarketMakerWorker)
+        worker.config = replace(CoreConfig(), mode=ExecutionMode.SHADOW)
+        self.assertTrue(worker._buy_score_allowed(economics, stats))
+
     def test_stale_trades_do_not_keep_arrival_evidence_alive(self):
         worker = object.__new__(MarketMakerWorker)
         old = utc_now() - timedelta(minutes=31)

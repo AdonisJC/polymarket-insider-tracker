@@ -1543,7 +1543,13 @@ class MarketMakerWorker:
             )
             and economics.score >= self.config.maker_min_research_score
         )
-        return production_allowed or research_allowed
+        research_cold_start = bool(
+            self.config.mode is ExecutionMode.SHADOW
+            and self.config.maker_research_enabled
+            and self.config.research_ticket_usdc > 0
+            and economics.evidence_ratio < _MIN_FORWARD_EVIDENCE_RATIO
+        )
+        return production_allowed or research_allowed or research_cold_start
 
     @staticmethod
     def _shadow_bootstrap_evidence_complete(
