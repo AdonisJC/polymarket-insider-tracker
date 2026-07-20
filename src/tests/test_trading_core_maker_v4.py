@@ -62,7 +62,7 @@ def state(
 
 
 class TestMarketPhasePolicy(unittest.TestCase):
-    def test_game_start_is_safe_cutoff_and_in_play_is_exit_only(self):
+    def test_past_game_start_falls_back_to_end_date(self):
         policy = MarketPhasePolicy(reduce_only_seconds=86400, exit_only_seconds=3600)
         context = MarketContext(
             "market", "event", ("yes", "no"),
@@ -70,8 +70,30 @@ class TestMarketPhasePolicy(unittest.TestCase):
             game_start_time=(NOW - timedelta(seconds=1)).isoformat(),
         )
         decision = policy.evaluate(context, observed_at=NOW)
+        self.assertEqual(decision.phase, MarketPhase.NORMAL)
+        self.assertEqual(decision.cutoff_source, "end_date")
+
+    def test_past_game_start_with_past_end_date_is_exit_only(self):
+        policy = MarketPhasePolicy(reduce_only_seconds=86400, exit_only_seconds=3600)
+        context = MarketContext(
+            "market", "event", ("yes", "no"),
+            end_date=(NOW - timedelta(seconds=1)).isoformat(),
+            game_start_time=(NOW - timedelta(seconds=2)).isoformat(),
+        )
+        decision = policy.evaluate(context, observed_at=NOW)
         self.assertEqual(decision.phase, MarketPhase.EXIT_ONLY)
         self.assertEqual(decision.cutoff_source, "game_start_time")
+
+    def test_future_game_start_uses_game_start_as_cutoff(self):
+        policy = MarketPhasePolicy(reduce_only_seconds=86400, exit_only_seconds=3600)
+        context = MarketContext(
+            "market", "event", ("yes", "no"),
+            end_date=(NOW + timedelta(days=7)).isoformat(),
+            game_start_time=(NOW + timedelta(days=2)).isoformat(),
+        )
+        decision = policy.evaluate(context, observed_at=NOW)
+        self.assertEqual(decision.cutoff_source, "game_start_time")
+        self.assertEqual(decision.phase, MarketPhase.NORMAL)
 
     def test_gamma_short_utc_offset_cannot_bypass_in_play_gate(self):
         decision = MarketPhasePolicy().evaluate(
@@ -82,8 +104,8 @@ class TestMarketPhasePolicy(unittest.TestCase):
             ),
             observed_at=NOW + timedelta(hours=2),
         )
-        self.assertEqual(decision.phase, MarketPhase.EXIT_ONLY)
-        self.assertEqual(decision.cutoff_source, "game_start_time")
+        self.assertEqual(decision.cutoff_source, "end_date")
+        self.assertEqual(decision.phase, MarketPhase.NORMAL)
 
     def test_missing_structured_cutoff_fails_closed(self):
         decision = MarketPhasePolicy().evaluate(

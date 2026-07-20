@@ -77,7 +77,7 @@ class MarketPhasePolicy:
                 "high", ("official market state is closed",),
             )
 
-        cutoff, source = self._safe_cutoff(context)
+        cutoff, source = self._safe_cutoff(context, now=now)
         reasons: list[str] = []
         if not context.accepting_orders or not context.enable_order_book:
             reasons.append("venue is not accepting executable order-book orders")
@@ -92,8 +92,7 @@ class MarketPhasePolicy:
             )
 
         seconds = (cutoff - now).total_seconds()
-        scheduled = bool(self._parse_time(context.game_start_time))
-        if scheduled and seconds <= 0 and not dedicated_fair_value_healthy:
+        if source == "game_start_time" and seconds <= 0 and not dedicated_fair_value_healthy:
             reasons.append("scheduled event is in-play without a dedicated healthy fair-value source")
             return self._decision(
                 context, MarketPhase.EXIT_ONLY, cutoff, source, cohort, "high", tuple(reasons),
@@ -134,12 +133,18 @@ class MarketPhasePolicy:
             policy_version=self.policy_version,
         )
 
-    @classmethod
-    def _safe_cutoff(cls, context: MarketContext) -> tuple[datetime | None, str]:
-        game_start = cls._parse_time(context.game_start_time)
+    def _safe_cutoff(self, context: MarketContext, *, now: datetime | None = None) -> tuple[datetime | None, str]:
+        game_start = self._parse_time(context.game_start_time)
+        end = self._parse_time(context.end_date)
         if game_start is not None:
+            observed = now or datetime.now(timezone.utc)
+            if observed.tzinfo is None:
+                observed = observed.replace(tzinfo=timezone.utc)
+            if game_start > observed:
+                return game_start, "game_start_time"
+            if end is not None and end > observed:
+                return end, "end_date"
             return game_start, "game_start_time"
-        end = cls._parse_time(context.end_date)
         if end is not None:
             return end, "end_date"
         return None, ""
