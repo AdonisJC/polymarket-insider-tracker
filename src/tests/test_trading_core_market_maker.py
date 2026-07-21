@@ -155,17 +155,44 @@ class TestMarketMakerStrategy(unittest.TestCase):
         self.assertGreater(quote.bid_price, 0)
         self.assertLess(quote.bid_price, quote.ask_price)
         self.assertGreater(quote.spread, 0)
-        self.assertEqual(quote.bid_price, 0.48)
-        self.assertEqual(quote.ask_price, 0.52)
+        self.assertLess(quote.bid_price, 0.48 + 1e-9)
+        self.assertGreater(quote.ask_price, 0.52 - 1e-9)
         self.assertLessEqual(quote.bid_price * quote.bid_size, 5.0 + 1e-9)
         self.assertIn("inventory_aware_touch", quote.reason)
 
-    def test_small_long_inventory_joins_ask_but_does_not_force_bid_to_touch(self):
+    def test_small_long_inventory_uses_reservation_skewed_ask(self):
         strategy = MarketMakerStrategy(gamma=0.5, min_spread=0.02, order_size_usdc=5.0)
         book = self._make_book(0.48, 0.52)
-        quote = strategy.quote(book, inventory_shares=1.0, sigma=0.05)
-        self.assertEqual(quote.ask_price, 0.52)
-        self.assertLessEqual(quote.bid_price, 0.48)
+        quote_neutral = strategy.quote(book, inventory_shares=0.0, sigma=0.05)
+        quote_long = strategy.quote(book, inventory_shares=1.0, sigma=0.05)
+        self.assertIsNotNone(quote_neutral)
+        self.assertIsNotNone(quote_long)
+        self.assertLess(quote_long.ask_price, quote_neutral.ask_price + 1e-9)
+        self.assertLess(quote_long.bid_price, quote_neutral.bid_price + 1e-9)
+
+    def test_markout_anchors_half_spread(self):
+        strategy = MarketMakerStrategy(gamma=0.1, min_spread=0.01, max_spread=0.15, order_size_usdc=5.0)
+        book = self._make_book(0.48, 0.52)
+        quote_no_markout = strategy.quote(book, inventory_shares=0.0, sigma=0.03)
+        quote_adverse = strategy.quote(
+            book, inventory_shares=0.0, sigma=0.03,
+            markout_60s=-0.05, exit_half_spread=0.02,
+        )
+        self.assertIsNotNone(quote_no_markout)
+        self.assertIsNotNone(quote_adverse)
+        self.assertGreater(quote_adverse.spread, quote_no_markout.spread + 1e-9)
+
+    def test_positive_markout_does_not_widen_spread(self):
+        strategy = MarketMakerStrategy(gamma=0.1, min_spread=0.01, max_spread=0.15, order_size_usdc=5.0)
+        book = self._make_book(0.48, 0.52)
+        quote_baseline = strategy.quote(book, inventory_shares=0.0, sigma=0.03)
+        quote_positive = strategy.quote(
+            book, inventory_shares=0.0, sigma=0.03,
+            markout_60s=0.02, exit_half_spread=0.02,
+        )
+        self.assertIsNotNone(quote_baseline)
+        self.assertIsNotNone(quote_positive)
+        self.assertAlmostEqual(quote_positive.spread, quote_baseline.spread, places=6)
 
     def test_quote_returns_none_for_one_sided_book(self):
         strategy = MarketMakerStrategy()

@@ -87,6 +87,8 @@ class MarketMakerStrategy:
         k: float = _DEFAULT_K,
         horizon_seconds: float = 5.0,
         toxicity: float = 0.0,
+        markout_60s: float | None = None,
+        exit_half_spread: float = 0.0,
     ) -> MakerQuote | None:
         if not book.is_two_sided():
             return None
@@ -121,32 +123,21 @@ class MarketMakerStrategy:
             + (1.0 / gamma) * math.log(1.0 + gamma / arrival_sensitivity)
         )
         half_spread *= 1.0 + 2.0 * max(0.0, min(1.0, float(toxicity)))
+        if markout_60s is not None:
+            adverse_cost = max(0.0, -float(markout_60s) + float(exit_half_spread))
+            half_spread = max(half_spread, adverse_cost)
         half_spread = max(max(self.min_spread, tick * 2) / 2.0, min(self.max_spread / 2.0, half_spread))
 
         bid_price = round(math.floor((reservation - half_spread) / tick + 1e-9) * tick, tick_decimals)
         ask_price = round(math.ceil((reservation + half_spread) / tick - 1e-9) * tick, tick_decimals)
 
-        # A-S produces a continuous reservation quote, but execution happens
-        # on a discrete queue.  At zero inventory, sitting one tick behind the
-        # visible touch has strictly worse time priority and cannot validate a
-        # maker edge when seller flow only reaches best_bid.  Join the current
-        # touch while inventory is neutral.  Once inventory is long, preserve
-        # the lower risk-adding bid but join best_ask to reduce it (and mirror
-        # that rule for a synthetic short).  POST_ONLY clipping below still
-        # prevents either quote from crossing.
-        neutral_inventory = abs(inventory) <= 1e-9
-        if neutral_inventory or inventory < 0:
-            bid_price = max(bid_price, best_bid.price)
-        if neutral_inventory or inventory > 0:
-            ask_price = min(ask_price, best_ask.price)
-
         bid_price = min(bid_price, best_ask.price - tick)
         ask_price = max(ask_price, best_bid.price + tick)
 
-        # Touch joining and post-only clipping above consume venue floats and
-        # may overwrite the first quantization.  Re-quantize once at the
-        # strategy boundary so economics, condition risk, QuoteIntent and the
-        # venue all see the same discrete prices.
+        # Post-only clipping above consumes venue floats and may overwrite the
+        # first quantization.  Re-quantize once at the strategy boundary so
+        # economics, condition risk, QuoteIntent and the venue all see the same
+        # discrete prices.
         bid_price = round(
             math.floor(bid_price / tick + 1e-9) * tick,
             tick_decimals,

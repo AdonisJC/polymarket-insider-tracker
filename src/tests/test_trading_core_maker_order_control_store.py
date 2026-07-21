@@ -175,12 +175,12 @@ class MakerOrderControlStoreTests(unittest.TestCase):
         loaded = self.store.quote_intent(self.revision_id)
         self.assertIsNotNone(loaded)
         self.assertEqual(loaded.placement_price, self.intent.placement_price)
-        with self.assertRaises(ImmutableControlConflict):
-            self.store.record_quote_intent(
-                mode=ExecutionMode.SHADOW,
-                intent=self.intent,
-                metadata={"source": "different"},
-            )
+        replay_with_different_metadata = self.store.record_quote_intent(
+            mode=ExecutionMode.SHADOW,
+            intent=self.intent,
+            metadata={"source": "different"},
+        )
+        self.assertEqual(replay_with_different_metadata, self.revision_id)
         conn = self.db.connect()
         try:
             with self.assertRaises(sqlite3.IntegrityError):

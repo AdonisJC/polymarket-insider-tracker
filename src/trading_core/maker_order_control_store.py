@@ -155,21 +155,23 @@ class MakerOrderControlStore:
             iso_utc(intent.valid_until),
             payload_json,
         )
+        mandate_keys = (
+            "revision_id", "intent_id", "mode", "strategy_version",
+            "evidence_version", "market_id", "event_id", "token_id",
+            "complement_token_id", "side", "purpose", "minimum_price",
+            "maximum_price", "tick_size", "minimum_remaining_size",
+            "target_remaining_size", "maximum_remaining_size",
+            "expected_net_ev_lcb_usdc", "market_phase", "watermark_identity",
+            "issued_at", "valid_until",
+        )
+        mandate_values = values[:len(mandate_keys)]
         with self.db.transaction() as conn:
             existing = conn.execute(
                 "SELECT * FROM maker_quote_intent WHERE revision_id=?",
                 (intent.revision_id,),
             ).fetchone()
             if existing is not None:
-                if tuple(existing[key] for key in (
-                    "revision_id", "intent_id", "mode", "strategy_version",
-                    "evidence_version", "market_id", "event_id", "token_id",
-                    "complement_token_id", "side", "purpose", "minimum_price",
-                    "maximum_price", "tick_size", "minimum_remaining_size",
-                    "target_remaining_size", "maximum_remaining_size",
-                    "expected_net_ev_lcb_usdc", "market_phase", "watermark_identity",
-                    "issued_at", "valid_until", "payload_json",
-                )) != values:
+                if tuple(existing[key] for key in mandate_keys) != mandate_values:
                     raise ImmutableControlConflict("quote intent revision content changed")
                 return intent.revision_id
             conn.execute(
