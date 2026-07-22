@@ -1272,12 +1272,6 @@ class MarketMakerWorker:
             exit_half_spread_cents=max(0.0, mid - book.best_bid().price) * 100.0,
         )
 
-    def _cached_markout_60s(self, token_id: str) -> float | None:
-        rows = self._fill_markout_cache.get(token_id, {}).get("BUY", {}).get(60, [])
-        if len(rows) < self._economics.policy.min_ev_samples:
-            return None
-        return sum(signed for signed, _ in rows) / len(rows)
-
     def _cached_markout_60s_by_side(
         self, token_id: str, side: str,
     ) -> float | None:
@@ -3069,22 +3063,19 @@ class MarketMakerWorker:
                 has_inventory = has_inventory or inventory.shares > 1e-9
                 prices, toxicity, arrival_sensitivity = self._market_state(token_id)
                 sigma = estimate_sigma(prices)
-                markout_60s = self._cached_markout_60s(token_id)
                 markout_60s_buy = self._cached_markout_60s_by_side(token_id, "BUY")
                 markout_60s_sell = self._cached_markout_60s_by_side(token_id, "SELL")
-                exit_half_spread = max(0.0, book.mid_price() - book.best_bid().price) if book.best_bid() else 0.0
-                exit_half_spread_ask = max(0.0, book.best_ask().price - book.mid_price()) if book.best_ask() else 0.0
+                exit_half_spread_buy = max(0.0, book.mid_price() - book.best_bid().price) if book.best_bid() else 0.0
+                exit_half_spread_sell = max(0.0, book.best_ask().price - book.mid_price()) if book.best_ask() else 0.0
                 quote = self.strategy.quote(
                     book, inventory_shares=inventory.shares,
                     inventory_cost_usdc=inventory.cost_basis_usdc, sigma=sigma,
                     horizon_seconds=self.config.maker_requote_interval_seconds,
                     k=arrival_sensitivity, toxicity=toxicity,
-                    markout_60s=markout_60s,
-                    exit_half_spread=exit_half_spread,
                     markout_60s_buy=markout_60s_buy,
                     markout_60s_sell=markout_60s_sell,
-                    exit_half_spread_buy=exit_half_spread,
-                    exit_half_spread_sell=exit_half_spread_ask,
+                    exit_half_spread_buy=exit_half_spread_buy,
+                    exit_half_spread_sell=exit_half_spread_sell,
                 )
                 if quote is None:
                     continue
