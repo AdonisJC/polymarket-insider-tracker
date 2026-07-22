@@ -194,6 +194,58 @@ class TestMarketMakerStrategy(unittest.TestCase):
         self.assertIsNotNone(quote_positive)
         self.assertAlmostEqual(quote_positive.spread, quote_baseline.spread, places=6)
 
+    def test_per_token_buy_markout_widens_bid_more_than_ask(self):
+        strategy = MarketMakerStrategy(gamma=0.1, min_spread=0.01, max_spread=0.15, order_size_usdc=5.0)
+        book = self._make_book(0.48, 0.52)
+        quote_buy_adverse = strategy.quote(
+            book, inventory_shares=0.0, sigma=0.03,
+            markout_60s_buy=-0.08, exit_half_spread_buy=0.02,
+        )
+        self.assertIsNotNone(quote_buy_adverse)
+        self.assertGreater(quote_buy_adverse.bid_half_spread, quote_buy_adverse.ask_half_spread + 1e-9)
+        self.assertGreater(quote_buy_adverse.bid_half_spread, 0.05)
+
+    def test_per_token_sell_markout_widens_ask_more_than_bid(self):
+        strategy = MarketMakerStrategy(gamma=0.1, min_spread=0.01, max_spread=0.15, order_size_usdc=5.0)
+        book = self._make_book(0.48, 0.52)
+        quote_sell_adverse = strategy.quote(
+            book, inventory_shares=0.0, sigma=0.03,
+            markout_60s_sell=-0.08, exit_half_spread_sell=0.02,
+        )
+        self.assertIsNotNone(quote_sell_adverse)
+        self.assertGreater(quote_sell_adverse.ask_half_spread, quote_sell_adverse.bid_half_spread + 1e-9)
+        self.assertGreater(quote_sell_adverse.ask_half_spread, 0.05)
+
+    def test_per_token_asymmetric_markout_produces_asymmetric_spread(self):
+        strategy = MarketMakerStrategy(gamma=0.1, min_spread=0.01, max_spread=0.15, order_size_usdc=5.0)
+        book = self._make_book(0.48, 0.52)
+        quote = strategy.quote(
+            book, inventory_shares=0.0, sigma=0.03,
+            markout_60s_buy=-0.10, exit_half_spread_buy=0.02,
+            markout_60s_sell=-0.02, exit_half_spread_sell=0.02,
+        )
+        self.assertIsNotNone(quote)
+        self.assertGreater(quote.bid_half_spread, quote.ask_half_spread + 0.02)
+
+    def test_per_token_markout_exposes_half_spread_fields(self):
+        strategy = MarketMakerStrategy(gamma=0.1, min_spread=0.01, max_spread=0.15, order_size_usdc=5.0)
+        book = self._make_book(0.48, 0.52)
+        quote = strategy.quote(book, inventory_shares=0.0, sigma=0.03)
+        self.assertIsNotNone(quote)
+        self.assertGreater(quote.bid_half_spread, 0)
+        self.assertGreater(quote.ask_half_spread, 0)
+        self.assertAlmostEqual(quote.bid_half_spread, quote.ask_half_spread, places=6)
+
+    def test_per_token_markout_legacy_compatibility(self):
+        strategy = MarketMakerStrategy(gamma=0.1, min_spread=0.01, max_spread=0.15, order_size_usdc=5.0)
+        book = self._make_book(0.48, 0.52)
+        quote_legacy = strategy.quote(
+            book, inventory_shares=0.0, sigma=0.03,
+            markout_60s=-0.05, exit_half_spread=0.02,
+        )
+        self.assertIsNotNone(quote_legacy)
+        self.assertGreater(quote_legacy.spread, 0)
+
     def test_quote_returns_none_for_one_sided_book(self):
         strategy = MarketMakerStrategy()
         book = OrderBook(token_id="abc", bids=[BookLevel(price=0.48, size=100)])
@@ -370,6 +422,23 @@ class TestMakerDurability(unittest.TestCase):
         self.assertAlmostEqual(one, .02)
         self.assertIsNone(ten)
         self.assertAlmostEqual(sixty, .01)
+
+    def test_cached_markout_60s_by_side_reads_side_specific_evidence(self):
+        worker = object.__new__(MarketMakerWorker)
+        worker._fill_markout_cache = {
+            "yes": {
+                "BUY": {60: [(-0.03, 0.50)] * 35},
+                "SELL": {60: [(-0.01, 0.50)] * 35},
+            },
+        }
+        worker._economics = SimpleNamespace(
+            policy=SimpleNamespace(min_ev_samples=30),
+        )
+        buy_markout = worker._cached_markout_60s_by_side("yes", "BUY")
+        sell_markout = worker._cached_markout_60s_by_side("yes", "SELL")
+        self.assertAlmostEqual(buy_markout, -0.03)
+        self.assertAlmostEqual(sell_markout, -0.01)
+        self.assertIsNone(worker._cached_markout_60s_by_side("nope", "BUY"))
 
     def test_trade_history_is_time_bounded_not_last_fifty_bounded(self):
         worker = object.__new__(MarketMakerWorker)

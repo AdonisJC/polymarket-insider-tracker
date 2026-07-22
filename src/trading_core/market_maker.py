@@ -52,6 +52,8 @@ class MakerQuote:
     inventory_shares: float
     sigma: float
     reason: str
+    bid_half_spread: float = 0.0
+    ask_half_spread: float = 0.0
 
 
 class MarketMakerStrategy:
@@ -89,6 +91,10 @@ class MarketMakerStrategy:
         toxicity: float = 0.0,
         markout_60s: float | None = None,
         exit_half_spread: float = 0.0,
+        markout_60s_buy: float | None = None,
+        markout_60s_sell: float | None = None,
+        exit_half_spread_buy: float = 0.0,
+        exit_half_spread_sell: float = 0.0,
     ) -> MakerQuote | None:
         if not book.is_two_sided():
             return None
@@ -123,13 +129,27 @@ class MarketMakerStrategy:
             + (1.0 / gamma) * math.log(1.0 + gamma / arrival_sensitivity)
         )
         half_spread *= 1.0 + 2.0 * max(0.0, min(1.0, float(toxicity)))
+
+        legacy_adverse = 0.0
         if markout_60s is not None:
-            adverse_cost = max(0.0, -float(markout_60s) + float(exit_half_spread))
-            half_spread = max(half_spread, adverse_cost)
+            legacy_adverse = max(0.0, -float(markout_60s) + float(exit_half_spread))
+
+        bid_adverse = legacy_adverse
+        if markout_60s_buy is not None:
+            bid_adverse = max(bid_adverse, -float(markout_60s_buy) + float(exit_half_spread_buy))
+
+        ask_adverse = legacy_adverse
+        if markout_60s_sell is not None:
+            ask_adverse = max(ask_adverse, -float(markout_60s_sell) + float(exit_half_spread_sell))
+
+        half_spread = max(half_spread, bid_adverse, ask_adverse)
         half_spread = max(max(self.min_spread, tick * 2) / 2.0, min(self.max_spread / 2.0, half_spread))
 
-        bid_price = round(math.floor((reservation - half_spread) / tick + 1e-9) * tick, tick_decimals)
-        ask_price = round(math.ceil((reservation + half_spread) / tick - 1e-9) * tick, tick_decimals)
+        bid_extra = max(0.0, bid_adverse - half_spread)
+        ask_extra = max(0.0, ask_adverse - half_spread)
+
+        bid_price = round(math.floor((reservation - half_spread - bid_extra) / tick + 1e-9) * tick, tick_decimals)
+        ask_price = round(math.ceil((reservation + half_spread + ask_extra) / tick - 1e-9) * tick, tick_decimals)
 
         bid_price = min(bid_price, best_ask.price - tick)
         ask_price = max(ask_price, best_bid.price + tick)
@@ -175,6 +195,8 @@ class MarketMakerStrategy:
             inventory_shares=inventory,
             sigma=sigma,
             reason="avellaneda_stoikov_inventory_aware_touch",
+            bid_half_spread=half_spread + bid_extra,
+            ask_half_spread=half_spread + ask_extra,
         )
 
     def _skew_to_reduce(
