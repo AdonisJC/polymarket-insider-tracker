@@ -2,9 +2,11 @@
 
 一套以 Avellaneda-Stoikov 做市策略为核心的 Polymarket 自动化交易系统。
 
-系统不依赖方向预测作为主要收益来源，而是通过在 Polymarket CLOB 上提供 POST_ONLY 流动性争取 spread、返利和流动性奖励。报价基于库存、波动率、成交到达强度和订单流毒性动态调整。
+系统不依赖方向预测作为主要收益来源，而是通过在 Polymarket CLOB 上提供 POST_ONLY 流动性争取 spread、返利和流动性奖励。报价基于库存、波动率、成交到达强度、订单流毒性和 per-token 逆向选择证据动态调整。
 
 > 当前生产模式是 `shadow`。Shadow 使用真实盘口和真实公开成交，按价格穿透与队列前置量生成保守模拟 Fill；只有样本期、成交数、已闭合独立 event、日级与事件级收益下界、去最大赢家稳健性、回撤、账户真值、数据水位、用户成交频道和短时 arm 全部通过后，Live 才可能下单。
+
+> **Shadow 实证结论（10.5 天 / 1811 fills / v5.1.3–v5.1.8）：** 系统工程层面已验证稳定运行（334 tests、3 个 systemd 服务、0 个 ImmutableControlConflict 崩溃），但 Shadow PnL 仍为 **-$549 已实现亏损 + $524 未实现库存**（全生命周期 -$586）。5 个版本的 spread capture 从 -0.0301 改善到 -0.0197，但始终为负——系统在以 0.59 买入、0.56 卖出。详见下方 [Shadow 实证诊断](#shadow-实证诊断)。**在 PnL 持续转正之前不应投真实资金 Live。**
 
 ## 系统架构
 
@@ -16,6 +18,7 @@ Gamma API（市场发现）      →  ActiveMarketUniverse（目标 Token）
                            MarketMakerStrategy（Avellaneda-Stoikov）
                              · reservation_price = mid - γ·inventory·σ²/2
                              · half_spread = γ·σ²/2 + (1/γ)·ln(1+γ/k)
+                             · per-side markout floor (BUY/SELL 独立校准)
                                    ↓
                  MarketPhasePolicy + ConditionPlanner（YES/NO 联合风险）
                                    ↓
@@ -132,9 +135,63 @@ v5 控制台每 10 秒并行读取 `/api/maker-v5`、`/api/services`、`/api/wat
 系统健康。后端以 SQLite URI `mode=ro` 和 `PRAGMA query_only=ON` 打开数据库，并使用 5 秒
 只读缓存；它不会运行 Admission、写入证据、触发报价或改变交易状态。
 
+## Shadow 实证诊断
+
+> 以下结论基于 2026-07-12 至 2026-07-23 共 10.5 天的 Shadow 运行数据（1811 fills，6387 markout samples），覆盖 v5.1.3 至 v5.1.8 共 5 个版本迭代。
+
+### 版本迭代与 spread capture 改善
+
+| 版本 | 运行时间 | Fills | Spread capture | Net PnL | 每小时亏损 | 库存堆积 |
+|------|---------|-------|---------------|---------|-----------|---------|
+| pre-v5.1.7 | 19h | 1086 | -0.0301 | -$282.8 | -$14.9/h | +796 shares |
+| v5.1.7 (touch-join 移除 + markout 锚定) | 21h | 359 | -0.0273 | -$102.6 | -$4.9/h | +223 shares |
+| v5.1.8 (per-token 双侧 markout floor) | 23h | 366 | -0.0197 | -$163.2 | -$7.1/h | +503 shares |
+
+每次版本迭代确实改善了 spread capture（-0.0301 → -0.0273 → -0.0197），但 capture 始终为负。
+
+### 核心数学矛盾
+
+- 平均买入价 0.5915 > 平均卖出价 0.5645 — 系统在以 0.59 买入、0.56 卖出。
+- 需要总 spread > 0.0617 才能覆盖实测 adverse selection，但实际 spread capture 为 -0.0270（负值）。
+- 差距 0.0887 — 需要把 spread 扩大到当前水平的 4 倍才能盈亏平衡，但如此宽的 spread 下 fill rate 会趋近于零。
+
+### 逆向选择（adverse selection）证据
+
+- 6387 个 markout 样本：平均 signed_markout = -0.0207。
+- 80% 的 BUY fill 后价格下跌（系统在局部高点买入）；15.8% 的 fill 后价格暴跌 >5 cents。
+- BUY 侧 adverse（-0.0243）比 SELL 侧（-0.0174）严重 1.4 倍。
+- 37.4% 的 fill 是 adverse 的，只有 21% 是 favorable 的。
+
+### 盈利 token vs 亏损 token
+
+- 262 个 token 有 fills：61 个盈利（23%），200 个亏损（76%）。
+- 盈利 token 总贡献 +$75；亏损 token 总损失 -$623；盈亏比 0.12。
+- 即使有完美 foresight 只做盈利 token，10 天也只能赚 $75 — 不够覆盖运营成本。
+- 顶部四分位 token buy/sell ratio = 0.97（正常做市）；底部四分位 = 1.54（单向库存堆积）。
+
+### 库存堆积
+
+- 92 个 token 有 >5 shares 卡住，总计 1469 shares，成本 $475。
+- 平均入场价 0.32 — 多数库存是低价 token，流动性差，难以退出。
+- 库存从 v5.1.7 的 $10 增长到 v5.1.8 的 $14。
+
+### 系统工程质量
+
+系统工程层面已验证可靠：
+- 334 tests pass（1 skip），本地和远程均一致。
+- 3 个 systemd 服务稳定运行，v5.1.8 的 ImmutableControlConflict 从 40 次/19h 降到 0。
+- CLOB feed 稳定（80K mid samples / 10min），markout 证据收集正常（6387 samples）。
+- per-token markout floor 的代码实现干净、有测试覆盖。
+
+### 根因判断
+
+**这不是可修补的 bug，是策略与市场结构不匹配。** Polymarket 是 event-driven 市场（新闻、比赛、裁决驱动跳跃式价格变动），而 A-S 做市模型假设连续波动率（sigma 是正态扩散）。在 event-driven 市场上，informed traders 在信息公布前抢先吃做市商的 bid，价格跳跃后做市商在低价被迫卖出 — 系统性地高买低卖。
+
+5 个版本的迭代证明了改善是可能的（capture 改善了 33%），但要从 -0.02 改善到 0 需要再改善 100% — 边际收益递减，且每次改版后库存堆积更严重。
+
 ## 实盘边界
 
-系统无法保证盈利，也不会声称任何 shadow 结果证明未来收益。做市策略的 edge 来自提供流动性获得的价格补偿，但库存风险可能导致净 PnL 为负。
+系统无法保证盈利，也不会声称任何 shadow 结果证明未来收益。做市策略的 edge 来自提供流动性获得的价格补偿，但库存风险可能导致净 PnL 为负。**10.5 天 Shadow 实证已确认这一点：spread capture 始终为负，PnL 持续亏损。**
 
 `maker-lifecycle-r24` 在 r23 状态平面上补齐市场终态：CLOB `MARKET_RESOLVED` 被确定性投影为 payout vector，既支持显式 vector，也支持真实消息中的 `winning_outcome="Over: 0.5, Under: 0.5"` 等额拆分格式。解析器升级只追加版本化修正，不覆盖旧 REJECTED 审计记录。Shadow 库存幂等结算，Live 将经济结算与真实赎回现金严格分离。综合经济分只做排序/研究，Live BUY 还要求按同方向成交、队列、60 秒 markout、退出价差和样本误差得到的净 EV 单侧下界为正。候选订阅保留有界轮换探索，避免固定 Top 40 形成机会盲区。新结算与盈利门进入 evidence profile 指纹，旧 r23 指标不能混入新准入。当前结论仍是“可投产运行 Shadow”，不是“已证明可投真实资金 Live”。
 
@@ -170,7 +227,7 @@ python scripts/trading_core.py revoke-live
 
 ```text
 src/trading_core/   做市交易内核（策略、账本、执行、审计、API）
-src/tests/          测试套件（306 tests）
+src/tests/          测试套件（334 tests, 1 skip）
 dashboard/          前端静态资源（index.html / app.js / style.css）
 scripts/            运维入口（run_trading_core.sh / trading_core.py）
 ops/systemd/        systemd 服务模板

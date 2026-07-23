@@ -1,8 +1,9 @@
-# Polymarket 做市系统项目指南
+﻿# Polymarket 做市系统项目指南
 
-> 最后更新：2026-07-17
+> 最后更新：2026-07-23
 > 适用部署：神舟主机 `/srv/polymarket-insider-tracker`
-> 当前版本：maker-condition-v5（condition 联合风险、队列感知订单生命周期和事务执行闭环）
+> 当前版本：v5.1.8（per-token 双侧 markout floor + 不对称 spread 校准）
+> Shadow 实证：10.5 天 / 1811 fills / spread capture -0.0197 / PnL -$549 已实现 + -$524 未实现库存
 
 v5 的完整设计、不变量、研究/正式证据代际切换、回放与 Live 准入见 `docs/MAKER_V5_QUEUE_AWARE_CONTROL.md`。v4 章节保留为历史基线；v4 证据不得混入 v5。
 
@@ -28,17 +29,29 @@ v5 的完整设计、不变量、研究/正式证据代际切换、回放与 Liv
 reservation_price = mid_price - gamma * inventory_shares * sigma^2 / 2
 half_spread = gamma * sigma^2 / 2 + (1 / gamma) * ln(1 + gamma / k)
 
-bid_price = reservation_price - half_spread
-ask_price = reservation_price + half_spread
+# v5.1.8: per-token 双侧 markout floor
+bid_adverse = max(0, -markout_60s_buy + exit_half_spread_buy)
+ask_adverse = max(0, -markout_60s_sell + exit_half_spread_sell)
+half_spread = max(half_spread, bid_adverse, ask_adverse)
+
+bid_extra = max(0, bid_adverse - half_spread)   # 额外加宽 bid
+ask_extra = max(0, ask_adverse - half_spread)   # 额外加宽 ask
+
+bid_price = reservation_price - half_spread - bid_extra
+ask_price = reservation_price + half_spread + ask_extra
 ```
 
 其中：
 - `gamma` = 风险厌恶系数（配置：`POLYMARKET_CORE_MAKER_GAMMA`，默认 0.1）
 - `sigma` = 近期价格波动率（从 CLOB_TRADE 事件估算）
-- `k` = 订单到达率参数（默认 1.5）
+- `k` = 订单到达率参数（默认 25.0）
 - `inventory` = 当前持仓量（正=多头，负=空头）
+- `markout_60s_buy/sell` = 该 token BUY/SELL 侧的 60 秒 fill 后 mid 移动均值（per-token 逆向选择证据）
+- `exit_half_spread_buy/sell` = 退出库存时需要穿越的 bid/ask 半价差
 
 当库存超过 `max_inventory_usdc` 时，策略自动进入库存减少模式——只挂减仓方向的订单。
+
+v5.1.8 新增 `bid_half_spread` 和 `ask_half_spread` 字段到 `MakerQuote`，允许双侧独立加宽。当某侧 adverse selection 更严重时，该侧 spread 自动加宽，另一侧保持正常。
 
 ### 2.2 做市 Worker
 
@@ -256,13 +269,25 @@ curl http://localhost:8787/api/overview
 curl http://localhost:8787/api/maker-v5
 ```
 
-## 10. maker-condition-v5 当前结论
+## 10. v5.1.8 当前结论
 
-- 生产运行：CLOB、Dashboard、Maker Shadow 正常常驻，Maker Admission 定时器已启用；认证 Maker User Stream 在 Shadow 阶段按设计停用。
-- Shadow 行为：使用真实公开成交、下单时队列前置量和严格价格穿透规则，通过 `trade-through-queue-v2-atomic-application` 原子生成 Fill；禁止无库存裸 SELL，跨数据缺口订单不得补记 Fill。
-- 行情架构：广域目录与热执行宇宙分离；最多 40 个候选市场进入完整 CLOB 订阅。目录保留 event、`gameStartTime` 和官方接单状态；Maker 再按真实 Fill markout、成交到达率、队列、深度和到期阶段选择最多 20 个 condition。
-- 故障边界：当前连接 epoch 的 Token 快照、真实盘口新鲜度和双边深度同时通过才可报价；单市场异常只撤对应 YES/NO，账户/用户流/未知订单才触发全局 kill switch。
-- 性能与稳定性：WebSocket 事件使用 `0.5s / 1000 events / 500 frames` 有界微批并与 shard 水位单事务落库；REST 每分钟最多渐进补偿 6 个 Token、单请求 3 秒，不能拖住健康市场。稳定报价保留队列位置，默认每 `5s` 发起下一次检查。
-- 安全状态：Live 开关关闭；总资金占用仍有 `100 USDC` 硬上限，另有 `10 USDC/condition` 与 `40 USDC/portfolio` 的终局部分成交最坏损失上限。
-- 当前阻断：33 个历史外部持仓已经闭环且 `unlinked_positions=0`。v5 是新的队列感知证据代际，必须从零满足 28 天、500 Fill、50 个已闭合独立 event、日级和事件级正下界及去最大赢家后仍盈利；Research cohort 不计入生产准入。
-- 直接判断：系统已经具备可投产运行 Shadow 的风险、控制和证据闭环，但“真正赚钱”仍必须由干净的 v5 production cohort 和后续 tiny-live canary 证明，不能由测试通过或历史 PnL 推断。
+### 系统工程层面
+
+- 生产运行：CLOB、Dashboard、Maker Shadow 正常常驻（v5.1.8，23 小时 0 ImmutableControlConflict 崩溃）。
+- 334 tests pass（1 skip），本地和远程一致。
+- CLOB feed 稳定（80K mid samples / 10min），markout 证据积累正常（6387 samples / 69 tokens）。
+- per-token 双侧 markout floor 代码实现干净、有 6 个专项测试覆盖。
+- Shadow 行为：使用真实公开成交、下单时队列前置量和严格价格穿透规则，通过 `trade-through-queue-v2-atomic-application` 原子生成 Fill；禁止无库存裸 SELL。
+- 安全状态：Live 开关关闭；总资金占用 `100 USDC` 硬上限，另有 `10 USDC/condition` 与 `40 USDC/portfolio` 的终局部分成交最坏损失上限。
+
+### Shadow 实证结论（10.5 天 / 1811 fills）
+
+- **Spread capture 始终为负**：pre-v5.1.7 = -0.0301，v5.1.7 = -0.0273，v5.1.8 = -0.0197。每次改版都改善了 capture，但从未达到 0。
+- **PnL 持续亏损**：全生命周期已实现 -$549 + 未实现库存 $524（92 个 token 卡住 1469 shares）。
+- **逆向选择是结构性的**：80% 的 BUY fill 后价格下跌；BUY 侧 markout -0.0243 vs SELL 侧 -0.0174。
+- **盈亏结构不利**：61 个 token 盈利 +$75，200 个 token 亏损 -$623；盈亏比 0.12。
+- **根因**：Polymarket 是 event-driven 市场，A-S 连续做市模型的前提假设（连续波动率、对称信息）不成立。informed traders 在信息公布前抢先吃做市商的 bid，价格跳跃后做市商在低价被迫卖出。
+
+### 直接判断
+
+系统已经具备可投产运行 Shadow 的风险、控制和证据闭环。但 **Shadow 实证已证明当前策略在 Polymarket 市场结构下不可盈利**。这不是可以通过继续微调 spread 参数解决的问题——需要根本性的策略变更（如事件套利、resolution 套利、或转向其他市场结构）。在 PnL 持续转正之前不应投真实资金 Live。
